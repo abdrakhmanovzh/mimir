@@ -1,0 +1,16 @@
+{
+  "id": "auth-none",
+  "name": "Local No-Auth",
+  "version": "0.1.0",
+  "target": "server",
+  "entry": "init.luau",
+  "priority": 10,
+  "hooks": ["auth.resolve"],
+  "permissions": ["auth.provide"],
+  "config_schema": {
+    "owner_id": {
+      "type": "string",
+      "default": "local"
+    }
+  }
+}

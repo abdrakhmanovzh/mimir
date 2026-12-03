@@ -4,6 +4,7 @@ members = [
     "crates/sinus-protocol",
     "crates/sinus-core",
     "crates/sinus-storage",
+    "crates/sinus-plugin-rt",
 ]
 
 [workspace.package]
@@ -28,13 +29,16 @@ missing_panics_doc = "allow"
 async-trait = "0.1"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+mlua = { version = "0.12", features = ["luau", "async", "send", "serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+subtle = "2"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["fs", "macros", "rt", "rt-multi-thread"] }
+tokio = { version = "1", features = ["fs", "macros", "rt", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
 ulid = "1"
 sinus-protocol = { path = "crates/sinus-protocol" }
 sinus-core = { path = "crates/sinus-core" }
