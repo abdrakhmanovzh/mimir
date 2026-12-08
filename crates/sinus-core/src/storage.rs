@@ -205,6 +205,12 @@ pub trait JobStore: Send + Sync {
         next_run_after_ms: Option<i64>,
         now_ms: i64,
     ) -> CoreResult<()>;
+    async fn requeue_stuck_running(&self, now_ms: i64) -> CoreResult<u64>;
+    async fn cancel_queued_for_item(
+        &self,
+        item_id: &str,
+        plugin_id: Option<&str>,
+    ) -> CoreResult<u64>;
 }
 
 #[async_trait]

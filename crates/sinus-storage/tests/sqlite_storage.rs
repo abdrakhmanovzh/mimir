@@ -125,7 +125,10 @@ async fn enrichment_recompute_updates_resolved_fields_and_fts_index() {
         .unwrap();
 
     assert_eq!(resolved.resolved_kind, "article");
-    assert_eq!(resolved.resolved_title.as_deref(), Some("Async Traits in Rust"));
+    assert_eq!(
+        resolved.resolved_title.as_deref(),
+        Some("Async Traits in Rust")
+    );
     assert_eq!(resolved.resolved_category.as_deref(), Some("engineering"));
     assert_eq!(resolved.resolved_tags, vec!["research", "rust", "web"]);
 
@@ -182,9 +185,18 @@ async fn search_supports_has_blob_and_negated_tag_filters() {
 #[tokio::test]
 async fn search_cursor_pagination_walks_all_items_without_overlap() {
     let db = SqliteStorage::connect_in_memory().await.unwrap();
-    let i1 = db.create_item(item("local", None, Some("a"), &[], 1_000)).await.unwrap();
-    let i2 = db.create_item(item("local", None, Some("b"), &[], 2_000)).await.unwrap();
-    let i3 = db.create_item(item("local", None, Some("c"), &[], 3_000)).await.unwrap();
+    let i1 = db
+        .create_item(item("local", None, Some("a"), &[], 1_000))
+        .await
+        .unwrap();
+    let i2 = db
+        .create_item(item("local", None, Some("b"), &[], 2_000))
+        .await
+        .unwrap();
+    let i3 = db
+        .create_item(item("local", None, Some("c"), &[], 3_000))
+        .await
+        .unwrap();
 
     let first = db
         .search(
@@ -197,7 +209,11 @@ async fn search_cursor_pagination_walks_all_items_without_overlap() {
         .await
         .unwrap();
     assert_eq!(
-        first.items.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(),
+        first
+            .items
+            .iter()
+            .map(|x| x.id.as_str())
+            .collect::<Vec<_>>(),
         vec![i3.id.as_str(), i2.id.as_str()]
     );
     assert!(first.next_cursor.is_some());
@@ -214,7 +230,11 @@ async fn search_cursor_pagination_walks_all_items_without_overlap() {
         .await
         .unwrap();
     assert_eq!(
-        second.items.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(),
+        second
+            .items
+            .iter()
+            .map(|x| x.id.as_str())
+            .collect::<Vec<_>>(),
         vec![i1.id.as_str()]
     );
     assert_eq!(second.next_cursor, None);
@@ -228,7 +248,13 @@ async fn manual_and_smart_collections_filter_search_results() {
         .await
         .unwrap();
     let design_item = db
-        .create_item(item("local", None, Some("color palette"), &["design"], 2_000))
+        .create_item(item(
+            "local",
+            None,
+            Some("color palette"),
+            &["design"],
+            2_000,
+        ))
         .await
         .unwrap();
 
@@ -297,7 +323,10 @@ async fn manual_and_smart_collections_filter_search_results() {
 #[tokio::test]
 async fn job_store_claims_retries_and_completes_jobs() {
     let db = SqliteStorage::connect_in_memory().await.unwrap();
-    let created = db.create_item(item("local", None, Some("work"), &[], 1_000)).await.unwrap();
+    let created = db
+        .create_item(item("local", None, Some("work"), &[], 1_000))
+        .await
+        .unwrap();
 
     let job_id = db
         .enqueue(NewJob {
@@ -320,7 +349,9 @@ async fn job_store_claims_retries_and_completes_jobs() {
     assert_eq!(claimed.status, JobStatus::Running);
     assert_eq!(claimed.attempts, 1);
 
-    db.fail(&job_id, "transient error", Some(2_000), 1_050).await.unwrap();
+    db.fail(&job_id, "transient error", Some(2_000), 1_050)
+        .await
+        .unwrap();
     assert!(db.claim_next(1_500).await.unwrap().is_none());
 
     let retried = db.claim_next(2_000).await.unwrap().unwrap();
@@ -355,7 +386,10 @@ async fn plugin_kv_isolates_values_by_plugin_and_owner() {
 #[tokio::test]
 async fn update_item_updates_status_and_note() {
     let db = SqliteStorage::connect_in_memory().await.unwrap();
-    let created = db.create_item(item("local", None, Some("raw"), &[], 1_000)).await.unwrap();
+    let created = db
+        .create_item(item("local", None, Some("raw"), &[], 1_000))
+        .await
+        .unwrap();
 
     let updated = db
         .update_item(
@@ -455,11 +489,23 @@ async fn hard_delete_cascades_blobs_and_enrichments() {
 #[tokio::test]
 async fn domain_filter_escapes_sql_like_wildcards() {
     let db = SqliteStorage::connect_in_memory().await.unwrap();
-    db.create_item(item("local", Some("https://fooXbar.com/page"), None, &[], 1_000))
-        .await
-        .unwrap();
+    db.create_item(item(
+        "local",
+        Some("https://fooXbar.com/page"),
+        None,
+        &[],
+        1_000,
+    ))
+    .await
+    .unwrap();
     let exact = db
-        .create_item(item("local", Some("https://foo_bar.com/page"), None, &[], 2_000))
+        .create_item(item(
+            "local",
+            Some("https://foo_bar.com/page"),
+            None,
+            &[],
+            2_000,
+        ))
         .await
         .unwrap();
 
@@ -614,4 +660,129 @@ async fn soft_delete_hides_blobs_and_cancels_queued_jobs() {
 
     assert!(db.get_blob_meta("local", &blob_id).await.unwrap().is_none());
     assert!(db.claim_next(3_000).await.unwrap().is_none());
+}
+
+fn job(item_id: &str, stage: JobStage, plugin_id: Option<&str>, run_after: i64) -> NewJob {
+    NewJob {
+        id: new_id(),
+        owner_id: "local".into(),
+        item_id: item_id.to_string(),
+        stage,
+        plugin_id: plugin_id.map(str::to_string),
+        max_attempts: 3,
+        run_after,
+        created_at: run_after,
+    }
+}
+
+#[tokio::test]
+async fn requeue_stuck_running_resets_running_jobs_to_queued() {
+    let db = SqliteStorage::connect_in_memory().await.unwrap();
+    let created = db
+        .create_item(item("local", None, Some("stuck"), &[], 1_000))
+        .await
+        .unwrap();
+
+    let job_id = db
+        .enqueue(job(&created.id, JobStage::Extract, None, 1_000))
+        .await
+        .unwrap();
+    let claimed = db.claim_next(1_000).await.unwrap().unwrap();
+    assert_eq!(claimed.id, job_id);
+    assert!(db.claim_next(1_000).await.unwrap().is_none());
+
+    let requeued = db.requeue_stuck_running(2_000).await.unwrap();
+    assert_eq!(requeued, 1);
+
+    let reclaimed = db.claim_next(2_000).await.unwrap().unwrap();
+    assert_eq!((reclaimed.id, reclaimed.attempts), (job_id, 2));
+}
+
+#[tokio::test]
+async fn requeue_stuck_running_ignores_queued_and_completed_jobs() {
+    let db = SqliteStorage::connect_in_memory().await.unwrap();
+    let created = db
+        .create_item(item("local", None, Some("idle"), &[], 1_000))
+        .await
+        .unwrap();
+
+    let done_id = db
+        .enqueue(job(&created.id, JobStage::Extract, None, 1_000))
+        .await
+        .unwrap();
+    db.claim_next(1_000).await.unwrap().unwrap();
+    db.complete(&done_id, 1_100).await.unwrap();
+    db.enqueue(job(&created.id, JobStage::Classify, None, 5_000))
+        .await
+        .unwrap();
+
+    assert_eq!(db.requeue_stuck_running(2_000).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn cancel_queued_for_item_filters_by_plugin_id() {
+    let db = SqliteStorage::connect_in_memory().await.unwrap();
+    let created = db
+        .create_item(item("local", None, Some("cancel"), &[], 1_000))
+        .await
+        .unwrap();
+
+    db.enqueue(job(&created.id, JobStage::Extract, Some("alpha"), 1_000))
+        .await
+        .unwrap();
+    let beta_id = db
+        .enqueue(job(&created.id, JobStage::Extract, Some("beta"), 1_000))
+        .await
+        .unwrap();
+
+    let cancelled = db
+        .cancel_queued_for_item(&created.id, Some("alpha"))
+        .await
+        .unwrap();
+    assert_eq!(cancelled, 1);
+
+    let remaining = db.claim_next(1_000).await.unwrap().unwrap();
+    assert_eq!(remaining.id, beta_id);
+}
+
+#[tokio::test]
+async fn cancel_queued_for_item_without_plugin_removes_only_queued_jobs() {
+    let db = SqliteStorage::connect_in_memory().await.unwrap();
+    let created = db
+        .create_item(item("local", None, Some("cancel all"), &[], 1_000))
+        .await
+        .unwrap();
+    let other = db
+        .create_item(item("local", None, Some("other"), &[], 1_000))
+        .await
+        .unwrap();
+
+    let running_id = db
+        .enqueue(job(&created.id, JobStage::Extract, None, 1_000))
+        .await
+        .unwrap();
+    db.claim_next(1_000).await.unwrap().unwrap();
+    db.enqueue(job(&created.id, JobStage::Classify, Some("alpha"), 1_000))
+        .await
+        .unwrap();
+    db.enqueue(job(&created.id, JobStage::Post, None, 1_000))
+        .await
+        .unwrap();
+    let other_id = db
+        .enqueue(job(&other.id, JobStage::Extract, None, 1_000))
+        .await
+        .unwrap();
+
+    let cancelled = db.cancel_queued_for_item(&created.id, None).await.unwrap();
+    assert_eq!(cancelled, 2);
+
+    db.requeue_stuck_running(1_500).await.unwrap();
+    let mut claimed = Vec::new();
+    while let Some(next) = db.claim_next(2_000).await.unwrap() {
+        claimed.push(next.id);
+    }
+    claimed.sort();
+    let mut expected = vec![running_id, other_id];
+    expected.sort();
+    assert_eq!(claimed, expected);
 }

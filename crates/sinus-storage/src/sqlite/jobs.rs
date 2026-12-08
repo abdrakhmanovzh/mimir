@@ -104,6 +104,42 @@ impl JobStore for SqliteStorage {
         }
         Ok(())
     }
+
+    async fn requeue_stuck_running(&self, now_ms: i64) -> CoreResult<u64> {
+        let res = sqlx::query(
+            "UPDATE jobs SET status = 'queued', updated_at = ? WHERE status = 'running'",
+        )
+        .bind(now_ms)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        Ok(res.rows_affected())
+    }
+
+    async fn cancel_queued_for_item(
+        &self,
+        item_id: &str,
+        plugin_id: Option<&str>,
+    ) -> CoreResult<u64> {
+        let res = match plugin_id {
+            Some(pid) => sqlx::query(
+                "DELETE FROM jobs WHERE item_id = ? AND plugin_id = ? AND status = 'queued'",
+            )
+            .bind(item_id)
+            .bind(pid)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?,
+            None => sqlx::query("DELETE FROM jobs WHERE item_id = ? AND status = 'queued'")
+                .bind(item_id)
+                .execute(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?,
+        };
+
+        Ok(res.rows_affected())
+    }
 }
 
 fn row_to_job(row: &SqliteRow) -> CoreResult<JobRecord> {

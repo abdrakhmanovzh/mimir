@@ -81,6 +81,11 @@ pub struct UpdateCollectionRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddCollectionItemRequest {
+    pub item_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginInfo {
     pub id: String,
     pub name: String,
@@ -126,9 +131,52 @@ pub enum ServerEvent {
     },
 }
 
+impl ServerEvent {
+    #[must_use]
+    pub const fn event_name(&self) -> &'static str {
+        match self {
+            Self::ItemCreated { .. } => "item.created",
+            Self::ItemUpdated { .. } => "item.updated",
+            Self::ItemDeleted { .. } => "item.deleted",
+            Self::JobFailed { .. } => "job.failed",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod server_event {
+        use super::*;
+
+        #[test]
+        fn event_names_match_sse_event_types() {
+            let names = [
+                ServerEvent::ItemCreated {
+                    item_id: "a".into(),
+                    status: ItemStatus::Pending,
+                },
+                ServerEvent::ItemUpdated {
+                    item_id: "a".into(),
+                    status: ItemStatus::Ready,
+                },
+                ServerEvent::ItemDeleted {
+                    item_id: "a".into(),
+                },
+                ServerEvent::JobFailed {
+                    item_id: "a".into(),
+                    plugin_id: None,
+                    error: "boom".into(),
+                },
+            ]
+            .map(|event| event.event_name());
+            assert_eq!(
+                names,
+                ["item.created", "item.updated", "item.deleted", "job.failed"]
+            );
+        }
+    }
 
     mod patch_field {
         use super::*;
