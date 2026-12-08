@@ -6,6 +6,7 @@ members = [
     "crates/sinus-storage",
     "crates/sinus-plugin-rt",
     "crates/sinus-server",
+    "crates/sinus-client-sdk",
 ]
 
 [workspace.package]
@@ -31,7 +32,9 @@ async-trait = "0.1"
 axum = { version = "0.8", features = ["multipart"] }
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+futures-core = "0.3"
 mlua = { version = "0.12", features = ["luau", "async", "send", "serde"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "multipart", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -52,3 +55,4 @@ sinus-protocol = { path = "crates/sinus-protocol" }
 sinus-core = { path = "crates/sinus-core" }
 sinus-storage = { path = "crates/sinus-storage" }
 sinus-plugin-rt = { path = "crates/sinus-plugin-rt" }
+sinus-server = { path = "crates/sinus-server" }
