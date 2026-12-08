@@ -5,6 +5,7 @@ members = [
     "crates/sinus-core",
     "crates/sinus-storage",
     "crates/sinus-plugin-rt",
+    "crates/sinus-server",
 ]
 
 [workspace.package]
@@ -27,6 +28,7 @@ missing_panics_doc = "allow"
 
 [workspace.dependencies]
 async-trait = "0.1"
+axum = { version = "0.8", features = ["multipart"] }
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 mlua = { version = "0.12", features = ["luau", "async", "send", "serde"] }
@@ -38,8 +40,15 @@ subtle = "2"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "macros", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+toml = "0.8"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["trace"] }
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ulid = "1"
 url = "2"
 sinus-protocol = { path = "crates/sinus-protocol" }
 sinus-core = { path = "crates/sinus-core" }
+sinus-storage = { path = "crates/sinus-storage" }
+sinus-plugin-rt = { path = "crates/sinus-plugin-rt" }

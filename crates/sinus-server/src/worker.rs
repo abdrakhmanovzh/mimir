@@ -1,0 +1,371 @@
+use std::sync::Arc;
+
+use serde_json::Value;
+use sinus_core::{CoreError, CoreResult, EnrichmentInput, ItemPatch, JobRecord};
+use sinus_plugin_rt::{EnrichmentOutput, HookContext, PluginRegistry};
+use sinus_protocol::{EnrichmentRecord, ItemDetail, ItemStatus, JobStage, ServerEvent};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+use crate::pipeline::{enqueue_stage, next_stage_after, stage_plugins};
+use crate::state::AppState;
+use crate::time::now_ms;
+
+const MAX_BACKOFF_MS: u64 = 15 * 60 * 1000;
+const MAX_BACKOFF_SHIFT: u32 = 20;
+
+pub async fn run_startup_recovery(state: &AppState) -> CoreResult<u64> {
+    let requeued = state.jobs.requeue_stuck_running(now_ms()).await?;
+    if requeued > 0 {
+        tracing::info!(requeued, "requeued jobs left running by a previous process");
+        state.worker_notify.notify_one();
+    }
+    Ok(requeued)
+}
+
+#[must_use]
+pub fn spawn_worker(state: AppState, mut shutdown: watch::Receiver<bool>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let poll_interval = state.worker.poll_interval();
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+
+            drain(&state, &shutdown).await;
+
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+                () = state.worker_notify.notified() => {}
+                () = tokio::time::sleep(poll_interval) => {}
+            }
+        }
+        tracing::debug!("worker stopped");
+    })
+}
+
+async fn drain(state: &AppState, shutdown: &watch::Receiver<bool>) {
+    while !*shutdown.borrow() {
+        match process_next_job(state).await {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(err) => {
+                tracing::error!(error = %err, "worker failed to claim job");
+                break;
+            }
+        }
+    }
+}
+
+pub async fn run_ready_jobs(state: &AppState) -> CoreResult<usize> {
+    let mut processed = 0;
+    while process_next_job(state).await? {
+        processed += 1;
+    }
+    Ok(processed)
+}
+
+pub async fn process_next_job(state: &AppState) -> CoreResult<bool> {
+    let Some(job) = state.jobs.claim_next(now_ms()).await? else {
+        return Ok(false);
+    };
+
+    if let Err(err) = execute_job(state, &job).await {
+        tracing::error!(job = %job.id, item = %job.item_id, error = %err, "job execution failed");
+        handle_execution_error(state, &job, &err).await;
+    }
+
+    Ok(true)
+}
+
+async fn execute_job(state: &AppState, job: &JobRecord) -> CoreResult<()> {
+    let registry = state.registry();
+
+    let Some(mut detail) = state.items.get_item(&job.owner_id, &job.item_id).await? else {
+        state.jobs.complete(&job.id, now_ms()).await?;
+        return Ok(());
+    };
+
+    if detail.summary.status == ItemStatus::Pending {
+        detail.summary = set_status(state, job, ItemStatus::Processing).await?;
+    }
+
+    let targets = target_plugins(&registry, job, &detail);
+    let ctx = HookContext {
+        item: detail.summary,
+        blobs: detail.blobs,
+        enrichments: detail.enrichments,
+    };
+
+    let mut failures: Vec<(String, String)> = Vec::new();
+    for plugin_id in targets {
+        match registry
+            .run_enrichment_hook(&plugin_id, job.stage, &ctx)
+            .await
+        {
+            Ok(Some(output)) => {
+                state
+                    .items
+                    .upsert_enrichment(enrichment_input(job, &plugin_id, output, None))
+                    .await?;
+            }
+            Ok(None) => {
+                if has_errored_record(&ctx.enrichments, &plugin_id, job.stage) {
+                    state
+                        .items
+                        .upsert_enrichment(enrichment_input(
+                            job,
+                            &plugin_id,
+                            EnrichmentOutput::default(),
+                            None,
+                        ))
+                        .await?;
+                }
+            }
+            Err(err) => {
+                let message = err.to_string();
+                tracing::warn!(plugin = %plugin_id, item = %job.item_id, error = %message, "plugin stage failed");
+                state
+                    .items
+                    .upsert_enrichment(enrichment_input(
+                        job,
+                        &plugin_id,
+                        EnrichmentOutput::default(),
+                        Some(message.clone()),
+                    ))
+                    .await?;
+                failures.push((plugin_id, message));
+            }
+        }
+    }
+
+    state
+        .items
+        .recompute_resolved(&job.item_id, registry.enabled_ids(), now_ms())
+        .await?;
+
+    if failures.is_empty() {
+        state.jobs.complete(&job.id, now_ms()).await?;
+        return advance(state, &registry, job).await;
+    }
+
+    let summary = failures
+        .iter()
+        .map(|(pid, err)| format!("{pid}: {err}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+
+    if job.attempts < job.max_attempts {
+        let now = now_ms();
+        let retry_at = now.saturating_add(backoff_ms(state.worker.base_backoff_ms, job.attempts));
+        state
+            .jobs
+            .fail(&job.id, &summary, Some(retry_at), now)
+            .await?;
+        return Ok(());
+    }
+
+    state.jobs.fail(&job.id, &summary, None, now_ms()).await?;
+    for (plugin_id, error) in failures {
+        state.events.publish(
+            &job.owner_id,
+            ServerEvent::JobFailed {
+                item_id: job.item_id.clone(),
+                plugin_id: Some(plugin_id),
+                error,
+            },
+        );
+    }
+    advance(state, &registry, job).await
+}
+
+async fn advance(state: &AppState, registry: &PluginRegistry, job: &JobRecord) -> CoreResult<()> {
+    if let Some(next) = next_stage_after(registry, job.stage, job.plugin_id.as_deref()) {
+        enqueue_stage(
+            state,
+            &job.owner_id,
+            &job.item_id,
+            next,
+            job.plugin_id.clone(),
+            now_ms(),
+        )
+        .await?;
+        state.events.publish(
+            &job.owner_id,
+            ServerEvent::ItemUpdated {
+                item_id: job.item_id.clone(),
+                status: ItemStatus::Processing,
+            },
+        );
+        state.worker_notify.notify_one();
+        return Ok(());
+    }
+
+    finalize(state, job).await
+}
+
+async fn finalize(state: &AppState, job: &JobRecord) -> CoreResult<()> {
+    let Some(detail) = state.items.get_item(&job.owner_id, &job.item_id).await? else {
+        return Ok(());
+    };
+    let status = if detail.enrichments.iter().any(|e| e.error.is_some()) {
+        ItemStatus::Failed
+    } else {
+        ItemStatus::Ready
+    };
+    set_status(state, job, status).await?;
+    Ok(())
+}
+
+async fn set_status(
+    state: &AppState,
+    job: &JobRecord,
+    status: ItemStatus,
+) -> CoreResult<sinus_protocol::ItemSummary> {
+    let summary = state
+        .items
+        .update_item(
+            &job.owner_id,
+            &job.item_id,
+            ItemPatch {
+                status: Some(status),
+                updated_at: now_ms(),
+                ..ItemPatch::default()
+            },
+        )
+        .await?;
+    state.events.publish(
+        &job.owner_id,
+        ServerEvent::ItemUpdated {
+            item_id: job.item_id.clone(),
+            status,
+        },
+    );
+    Ok(summary)
+}
+
+async fn handle_execution_error(state: &AppState, job: &JobRecord, err: &CoreError) {
+    let now = now_ms();
+    let item_gone = matches!(
+        state.items.get_item(&job.owner_id, &job.item_id).await,
+        Ok(None)
+    );
+    if item_gone {
+        if let Err(complete_err) = state.jobs.complete(&job.id, now).await {
+            tracing::debug!(job = %job.id, error = %complete_err, "job for deleted item already removed");
+        }
+        return;
+    }
+
+    let message = err.to_string();
+    if job.attempts < job.max_attempts {
+        let retry_at = now.saturating_add(backoff_ms(state.worker.base_backoff_ms, job.attempts));
+        if let Err(fail_err) = state
+            .jobs
+            .fail(&job.id, &message, Some(retry_at), now)
+            .await
+        {
+            tracing::error!(job = %job.id, error = %fail_err, "failed to reschedule job");
+        }
+        return;
+    }
+
+    if let Err(fail_err) = state.jobs.fail(&job.id, &message, None, now).await {
+        tracing::error!(job = %job.id, error = %fail_err, "failed to mark job as failed");
+    }
+    state.events.publish(
+        &job.owner_id,
+        ServerEvent::JobFailed {
+            item_id: job.item_id.clone(),
+            plugin_id: job.plugin_id.clone(),
+            error: message,
+        },
+    );
+    if let Err(status_err) = set_status(state, job, ItemStatus::Failed).await {
+        tracing::error!(item = %job.item_id, error = %status_err, "failed to mark item as failed");
+    }
+}
+
+fn target_plugins(
+    registry: &Arc<PluginRegistry>,
+    job: &JobRecord,
+    detail: &ItemDetail,
+) -> Vec<String> {
+    let candidates = stage_plugins(registry, job.stage, job.plugin_id.as_deref());
+    if job.plugin_id.is_some() || job.attempts <= 1 {
+        return candidates;
+    }
+    candidates
+        .into_iter()
+        .filter(|pid| !has_successful_record(&detail.enrichments, pid, job.stage))
+        .collect()
+}
+
+fn has_successful_record(records: &[EnrichmentRecord], plugin_id: &str, stage: JobStage) -> bool {
+    records
+        .iter()
+        .any(|r| r.plugin_id == plugin_id && r.stage == stage && r.error.is_none())
+}
+
+fn has_errored_record(records: &[EnrichmentRecord], plugin_id: &str, stage: JobStage) -> bool {
+    records
+        .iter()
+        .any(|r| r.plugin_id == plugin_id && r.stage == stage && r.error.is_some())
+}
+
+fn enrichment_input(
+    job: &JobRecord,
+    plugin_id: &str,
+    output: EnrichmentOutput,
+    error: Option<String>,
+) -> EnrichmentInput {
+    EnrichmentInput {
+        item_id: job.item_id.clone(),
+        plugin_id: plugin_id.to_string(),
+        stage: job.stage,
+        detected_kind: output.detected_kind,
+        title: output.title,
+        summary: output.summary,
+        extracted_text: output.extracted_text,
+        category: output.category,
+        auto_tags: output.auto_tags,
+        confidence: output.confidence,
+        data: if output.data.is_null() {
+            Value::Object(serde_json::Map::new())
+        } else {
+            output.data
+        },
+        error,
+        updated_at: now_ms(),
+    }
+}
+
+#[must_use]
+pub fn backoff_ms(base_ms: u64, attempts: u32) -> i64 {
+    let shift = attempts.saturating_sub(1).min(MAX_BACKOFF_SHIFT);
+    let delay = base_ms.saturating_mul(1_u64 << shift).min(MAX_BACKOFF_MS);
+    i64::try_from(delay).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_doubles_per_attempt_and_caps() {
+        assert_eq!(
+            (
+                backoff_ms(2000, 1),
+                backoff_ms(2000, 2),
+                backoff_ms(2000, 3),
+                backoff_ms(2000, 40),
+                backoff_ms(0, 5),
+            ),
+            (2000, 4000, 8000, i64::try_from(MAX_BACKOFF_MS).unwrap(), 0)
+        );
+    }
+}
