@@ -42,14 +42,18 @@ pub fn resolve_enrichments(
         .map(|(idx, id)| (id.as_str(), idx))
         .collect();
 
-    let mut ordered: Vec<&EnrichmentRecord> = enrichments
-        .iter()
-        .filter(|e| e.error.is_none())
-        .collect();
+    let mut ordered: Vec<&EnrichmentRecord> =
+        enrichments.iter().filter(|e| e.error.is_none()).collect();
 
     ordered.sort_by(|a, b| {
-        let ra = rank.get(a.plugin_id.as_str()).copied().unwrap_or(usize::MAX);
-        let rb = rank.get(b.plugin_id.as_str()).copied().unwrap_or(usize::MAX);
+        let ra = rank
+            .get(a.plugin_id.as_str())
+            .copied()
+            .unwrap_or(usize::MAX);
+        let rb = rank
+            .get(b.plugin_id.as_str())
+            .copied()
+            .unwrap_or(usize::MAX);
         ra.cmp(&rb)
             .then_with(|| b.updated_at.cmp(&a.updated_at))
             .then_with(|| a.plugin_id.cmp(&b.plugin_id))

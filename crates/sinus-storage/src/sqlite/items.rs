@@ -7,7 +7,8 @@ use sinus_core::{
 };
 use sinus_protocol::{
     BlobRole, BlobSummary, CollectionKind, EnrichmentRecord, FilterTerm, ItemDetail, ItemStatus,
-    ItemSummary, JobStage, Page, SearchFilter, SearchQuery, Visibility, parse_search_query,
+    ItemSummary, JobStage, Page, PatchField, SearchFilter, SearchQuery, Visibility,
+    parse_search_query,
 };
 use sqlx::{QueryBuilder, Row, Sqlite, Transaction, sqlite::SqliteRow};
 
@@ -34,9 +35,11 @@ const SELECT_BLOBS_BY_ITEM: &str =
      FROM blobs WHERE item_id = ? AND owner_id = ? ORDER BY created_at ASC";
 
 const SELECT_BLOB_BY_ID: &str =
-    "SELECT id, owner_id, item_id, role, mime_type, byte_size, sha256,
-            filename, width, height, storage_key, created_at
-     FROM blobs WHERE id = ? AND owner_id = ?";
+    "SELECT b.id, b.owner_id, b.item_id, b.role, b.mime_type, b.byte_size, b.sha256,
+            b.filename, b.width, b.height, b.storage_key, b.created_at
+     FROM blobs b
+     INNER JOIN items i ON i.id = b.item_id AND i.owner_id = b.owner_id
+     WHERE b.id = ? AND b.owner_id = ? AND i.deleted_at IS NULL";
 
 enum CollectionScope {
     None,
@@ -49,18 +52,20 @@ impl ItemStore for SqliteStorage {
     async fn create_item(&self, item: NewItem) -> CoreResult<ItemSummary> {
         let user_tags = normalize_tags(&item.user_tags);
         let user_tags_json = encode_json(&user_tags, "user_tags")?;
+        let source_domain = item.source_url.as_deref().and_then(extract_domain);
 
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
 
         sqlx::query(
             "INSERT INTO items (
-                id, owner_id, source_url, raw_text, user_note, user_tags_json,
+                id, owner_id, source_url, source_domain, raw_text, user_note, user_tags_json,
                 visibility, status, resolved_kind, resolved_tags_json, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'unknown', ?, ?, ?)",
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'unknown', ?, ?, ?)",
         )
         .bind(&item.id)
         .bind(&item.owner_id)
         .bind(&item.source_url)
+        .bind(&source_domain)
         .bind(&item.raw_text)
         .bind(&item.user_note)
         .bind(&user_tags_json)
@@ -168,11 +173,13 @@ impl ItemStore for SqliteStorage {
         };
 
         let mut summary = row_to_item_summary(&existing_row)?;
-        let note_changed = patch.user_note.is_some();
+        let note_changed = !patch.user_note.is_missing();
         let tags_changed = patch.user_tags.is_some();
 
-        if let Some(note) = patch.user_note {
-            summary.user_note = note;
+        match patch.user_note {
+            PatchField::Missing => {}
+            PatchField::Null => summary.user_note = None,
+            PatchField::Value(note) => summary.user_note = Some(note),
         }
         if let Some(tags) = patch.user_tags {
             summary.user_tags = normalize_tags(&tags);
@@ -183,8 +190,10 @@ impl ItemStore for SqliteStorage {
         if let Some(status) = patch.status {
             summary.status = status;
         }
-        if let Some(preview_blob_id) = patch.preview_blob_id {
-            summary.preview_blob_id = preview_blob_id;
+        match patch.preview_blob_id {
+            PatchField::Missing => {}
+            PatchField::Null => summary.preview_blob_id = None,
+            PatchField::Value(blob_id) => summary.preview_blob_id = Some(blob_id),
         }
         summary.updated_at = patch.updated_at;
 
@@ -268,6 +277,17 @@ impl ItemStore for SqliteStorage {
                 .execute(&mut *tx)
                 .await
                 .map_err(map_sqlx_err)?;
+
+            if mode == DeleteMode::Soft {
+                sqlx::query(
+                    "DELETE FROM jobs WHERE item_id = ? AND owner_id = ? AND status = 'queued'",
+                )
+                .bind(id)
+                .bind(owner_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+            }
         }
 
         tx.commit().await.map_err(map_sqlx_err)?;
@@ -284,8 +304,7 @@ impl ItemStore for SqliteStorage {
                 item_id, plugin_id, stage, detected_kind, title, summary, extracted_text,
                 category, auto_tags_json, confidence, data_json, error, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(item_id, plugin_id) DO UPDATE SET
-                stage = excluded.stage,
+            ON CONFLICT(item_id, plugin_id, stage) DO UPDATE SET
                 detected_kind = excluded.detected_kind,
                 title = excluded.title,
                 summary = excluded.summary,
@@ -395,21 +414,18 @@ impl ItemStore for SqliteStorage {
     async fn search(&self, owner_id: &str, query: SearchQuery) -> CoreResult<Page<ItemSummary>> {
         let mut text_terms = query.text;
         let mut filters = query.filters;
-        let manual_collection_id = match resolve_collection_scope(
-            &self.pool,
-            owner_id,
-            query.collection_id.as_deref(),
-        )
-        .await?
-        {
-            CollectionScope::None => None,
-            CollectionScope::Manual(cid) => Some(cid),
-            CollectionScope::Smart(smart) => {
-                text_terms.extend(smart.text);
-                filters.extend(smart.filters);
-                None
-            }
-        };
+        let manual_collection_id =
+            match resolve_collection_scope(&self.pool, owner_id, query.collection_id.as_deref())
+                .await?
+            {
+                CollectionScope::None => None,
+                CollectionScope::Manual(cid) => Some(cid),
+                CollectionScope::Smart(smart) => {
+                    text_terms.extend(smart.text);
+                    filters.extend(smart.filters);
+                    None
+                }
+            };
 
         let limit = query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
         let fetch_limit = i64::from(limit) + 1;
@@ -458,7 +474,11 @@ impl ItemStore for SqliteStorage {
         qb.push(" ORDER BY i.created_at DESC, i.id DESC LIMIT ");
         qb.push_bind(fetch_limit);
 
-        let rows = qb.build().fetch_all(&self.pool).await.map_err(map_sqlx_err)?;
+        let rows = qb
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
 
         let mut items = Vec::with_capacity(rows.len());
         for row in &rows {
@@ -538,14 +558,13 @@ impl ItemStore for SqliteStorage {
     }
 
     async fn find_blob_by_sha(&self, owner_id: &str, sha256: &str) -> CoreResult<Option<String>> {
-        let row = sqlx::query(
-            "SELECT storage_key FROM blobs WHERE owner_id = ? AND sha256 = ? LIMIT 1",
-        )
-        .bind(owner_id)
-        .bind(sha256)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?;
+        let row =
+            sqlx::query("SELECT storage_key FROM blobs WHERE owner_id = ? AND sha256 = ? LIMIT 1")
+                .bind(owner_id)
+                .bind(sha256)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?;
 
         match row {
             Some(r) => Ok(Some(r.try_get("storage_key").map_err(map_sqlx_err)?)),
@@ -668,6 +687,12 @@ fn build_fts_query(terms: &[String]) -> String {
         .join(" AND ")
 }
 
+fn extract_domain(raw_url: &str) -> Option<String> {
+    url::Url::parse(raw_url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase))
+}
+
 fn escape_like(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
@@ -704,50 +729,31 @@ fn apply_filter(qb: &mut QueryBuilder<'_, Sqlite>, term: FilterTerm) -> CoreResu
         }
         SearchFilter::Tag(value) => {
             if term.negated {
-                qb.push(" AND NOT EXISTS (SELECT 1 FROM json_each(i.resolved_tags_json) WHERE value = ");
+                qb.push(
+                    " AND NOT EXISTS (SELECT 1 FROM json_each(i.resolved_tags_json) WHERE value = ",
+                );
             } else {
-                qb.push(" AND EXISTS (SELECT 1 FROM json_each(i.resolved_tags_json) WHERE value = ");
+                qb.push(
+                    " AND EXISTS (SELECT 1 FROM json_each(i.resolved_tags_json) WHERE value = ",
+                );
             }
             qb.push_bind(value);
             qb.push(")");
         }
         SearchFilter::Domain(domain) => {
-            let escaped = escape_like(&domain);
-            let exact_https = format!("https://{domain}");
-            let exact_http = format!("http://{domain}");
-            let path_https = format!("https://{escaped}/%");
-            let path_http = format!("http://{escaped}/%");
-            let sub_https = format!("https://%.{escaped}/%");
-            let sub_http = format!("http://%.{escaped}/%");
-            let sub_exact_https = format!("https://%.{escaped}");
-            let sub_exact_http = format!("http://%.{escaped}");
-
+            let sub_pattern = format!("%.{}", escape_like(&domain));
             if term.negated {
-                qb.push(" AND (i.source_url IS NULL OR NOT (");
+                qb.push(" AND (i.source_domain IS NULL OR NOT (i.source_domain = ");
+                qb.push_bind(domain);
+                qb.push(" OR i.source_domain LIKE ");
+                qb.push_bind(sub_pattern);
+                qb.push(" ESCAPE '\\'))");
             } else {
-                qb.push(" AND (");
-            }
-            qb.push("LOWER(i.source_url) = ");
-            qb.push_bind(exact_https);
-            qb.push(" OR LOWER(i.source_url) = ");
-            qb.push_bind(exact_http);
-            qb.push(" OR LOWER(i.source_url) LIKE ");
-            qb.push_bind(path_https);
-            qb.push(" ESCAPE '\\' OR LOWER(i.source_url) LIKE ");
-            qb.push_bind(path_http);
-            qb.push(" ESCAPE '\\' OR LOWER(i.source_url) LIKE ");
-            qb.push_bind(sub_https);
-            qb.push(" ESCAPE '\\' OR LOWER(i.source_url) LIKE ");
-            qb.push_bind(sub_http);
-            qb.push(" ESCAPE '\\' OR LOWER(i.source_url) LIKE ");
-            qb.push_bind(sub_exact_https);
-            qb.push(" ESCAPE '\\' OR LOWER(i.source_url) LIKE ");
-            qb.push_bind(sub_exact_http);
-            qb.push(" ESCAPE '\\'");
-            if term.negated {
-                qb.push("))");
-            } else {
-                qb.push(")");
+                qb.push(" AND (i.source_domain = ");
+                qb.push_bind(domain);
+                qb.push(" OR i.source_domain LIKE ");
+                qb.push_bind(sub_pattern);
+                qb.push(" ESCAPE '\\')");
             }
         }
         SearchFilter::HasBlob => {
@@ -791,7 +797,9 @@ fn parse_timestamp_ms(raw: &str) -> CoreResult<i64> {
     {
         return Ok(dt.and_utc().timestamp_millis());
     }
-    Err(CoreError::InvalidInput(format!("invalid date filter: {raw}")))
+    Err(CoreError::InvalidInput(format!(
+        "invalid date filter: {raw}"
+    )))
 }
 
 fn decode_cursor(cursor: &str) -> CoreResult<(i64, String)> {

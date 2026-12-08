@@ -3,7 +3,7 @@ use bytes::Bytes;
 use serde_json::Value;
 use sinus_protocol::{
     BlobRole, BlobSummary, CollectionKind, CollectionSummary, ItemDetail, ItemStatus, ItemSummary,
-    JobStage, JobStatus, Page, SearchQuery, Visibility,
+    JobStage, JobStatus, Page, PatchField, SearchQuery, Visibility,
 };
 
 use crate::error::CoreResult;
@@ -28,11 +28,11 @@ pub struct NewItem {
 
 #[derive(Debug, Clone, Default)]
 pub struct ItemPatch {
-    pub user_note: Option<Option<String>>,
+    pub user_note: PatchField<String>,
     pub user_tags: Option<Vec<String>>,
     pub visibility: Option<Visibility>,
     pub status: Option<ItemStatus>,
-    pub preview_blob_id: Option<Option<String>>,
+    pub preview_blob_id: PatchField<String>,
     pub updated_at: i64,
 }
 
@@ -90,7 +90,7 @@ pub struct NewCollection {
 #[derive(Debug, Clone, Default)]
 pub struct CollectionPatch {
     pub name: Option<String>,
-    pub query: Option<Option<String>>,
+    pub query: PatchField<String>,
     pub visibility: Option<Visibility>,
     pub updated_at: i64,
 }

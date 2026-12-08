@@ -99,13 +99,13 @@ export type SinusSdk = {
         constant_time_eq: (a: string, b: string) -> boolean,
     },
     kv: {
-        get: (owner_id: string, key: string) -> any?,
-        set: (owner_id: string, key: string, value: any) -> (),
-        delete: (owner_id: string, key: string) -> (),
+        get: (key: string) -> any?,
+        set: (key: string, value: any) -> (),
+        delete: (key: string) -> (),
     },
 }
 
-declare sinus: SinusSdk
+local sinus: SinusSdk = (nil :: any)
 
 return sinus
 "#;

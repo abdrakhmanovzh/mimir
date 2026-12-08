@@ -4,7 +4,7 @@ use sinus_core::{
     NewBlob, NewCollection, NewItem, NewJob, PluginKvStore, new_id,
 };
 use sinus_protocol::{
-    BlobRole, CollectionKind, ItemStatus, JobStage, JobStatus, SearchQuery, Visibility,
+    BlobRole, CollectionKind, ItemStatus, JobStage, JobStatus, PatchField, SearchQuery, Visibility,
     parse_search_query,
 };
 use sinus_storage::SqliteStorage;
@@ -362,7 +362,7 @@ async fn update_item_updates_status_and_note() {
             "local",
             &created.id,
             ItemPatch {
-                user_note: Some(Some("important finding".into())),
+                user_note: PatchField::Value("important finding".into()),
                 status: Some(ItemStatus::Ready),
                 updated_at: 1_500,
                 ..ItemPatch::default()
@@ -374,11 +374,25 @@ async fn update_item_updates_status_and_note() {
     assert_eq!(updated.status, ItemStatus::Ready);
     assert_eq!(updated.user_note.as_deref(), Some("important finding"));
 
+    let cleared = db
+        .update_item(
+            "local",
+            &created.id,
+            ItemPatch {
+                user_note: PatchField::Null,
+                updated_at: 1_600,
+                ..ItemPatch::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cleared.user_note, None);
+
     let found = db
         .search("local", parse_search_query("important"))
         .await
         .unwrap();
-    assert_eq!(found.items.len(), 1);
+    assert_eq!(found.items, []);
 }
 
 #[tokio::test]
@@ -456,4 +470,148 @@ async fn domain_filter_escapes_sql_like_wildcards() {
 
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].id, exact.id);
+}
+
+#[tokio::test]
+async fn domain_filter_matches_ports_and_queries_but_not_paths() {
+    let db = SqliteStorage::connect_in_memory().await.unwrap();
+    let with_port = db
+        .create_item(item(
+            "local",
+            Some("https://github.com:443/repo"),
+            None,
+            &[],
+            1_000,
+        ))
+        .await
+        .unwrap();
+    let with_query = db
+        .create_item(item(
+            "local",
+            Some("https://github.com?q=rust"),
+            None,
+            &[],
+            2_000,
+        ))
+        .await
+        .unwrap();
+    db.create_item(item(
+        "local",
+        Some("https://notes.example/archive/x.github.com/post"),
+        None,
+        &[],
+        3_000,
+    ))
+    .await
+    .unwrap();
+
+    let page = db
+        .search("local", parse_search_query("domain:github.com"))
+        .await
+        .unwrap();
+
+    let ids: Vec<&str> = page.items.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(ids, vec![with_query.id.as_str(), with_port.id.as_str()]);
+}
+
+#[tokio::test]
+async fn multi_stage_plugin_preserves_extract_and_classify_enrichments() {
+    let db = SqliteStorage::connect_in_memory().await.unwrap();
+    let created = db
+        .create_item(item("local", Some("https://example.com"), None, &[], 1_000))
+        .await
+        .unwrap();
+
+    db.upsert_enrichment(EnrichmentInput {
+        item_id: created.id.clone(),
+        plugin_id: "combo-plugin".into(),
+        stage: JobStage::Extract,
+        detected_kind: None,
+        title: Some("Combo Title".into()),
+        summary: None,
+        extracted_text: Some("body text".into()),
+        category: None,
+        auto_tags: vec![],
+        confidence: None,
+        data: json!({}),
+        error: None,
+        updated_at: 1_100,
+    })
+    .await
+    .unwrap();
+
+    db.upsert_enrichment(EnrichmentInput {
+        item_id: created.id.clone(),
+        plugin_id: "combo-plugin".into(),
+        stage: JobStage::Classify,
+        detected_kind: Some("article".into()),
+        title: None,
+        summary: Some("short summary".into()),
+        extracted_text: None,
+        category: Some("tech".into()),
+        auto_tags: vec!["rust".into()],
+        confidence: Some(0.9),
+        data: json!({}),
+        error: None,
+        updated_at: 1_200,
+    })
+    .await
+    .unwrap();
+
+    let detail = db.get_item("local", &created.id).await.unwrap().unwrap();
+    assert_eq!(detail.enrichments.len(), 2);
+
+    let resolved = db
+        .recompute_resolved(&created.id, &["combo-plugin".into()], 1_300)
+        .await
+        .unwrap();
+    assert_eq!(resolved.resolved_kind, "article");
+    assert_eq!(resolved.resolved_title.as_deref(), Some("Combo Title"));
+}
+
+#[tokio::test]
+async fn soft_delete_hides_blobs_and_cancels_queued_jobs() {
+    let db = SqliteStorage::connect_in_memory().await.unwrap();
+    let created = db
+        .create_item(item("local", None, Some("temp"), &[], 1_000))
+        .await
+        .unwrap();
+
+    let blob_id = new_id();
+    db.create_blob_meta(NewBlob {
+        id: blob_id.clone(),
+        owner_id: "local".into(),
+        item_id: created.id.clone(),
+        role: BlobRole::Original,
+        mime_type: "image/png".into(),
+        byte_size: 8,
+        sha256: "12345678".into(),
+        filename: None,
+        width: None,
+        height: None,
+        storage_key: "12/34/12345678".into(),
+        created_at: 1_000,
+    })
+    .await
+    .unwrap();
+
+    db.enqueue(NewJob {
+        id: new_id(),
+        owner_id: "local".into(),
+        item_id: created.id.clone(),
+        stage: JobStage::Extract,
+        plugin_id: None,
+        max_attempts: 3,
+        run_after: 1_000,
+        created_at: 1_000,
+    })
+    .await
+    .unwrap();
+
+    db.delete_item("local", &created.id, DeleteMode::Soft, 2_000)
+        .await
+        .unwrap();
+
+    assert!(db.get_blob_meta("local", &blob_id).await.unwrap().is_none());
+    assert!(db.claim_next(3_000).await.unwrap().is_none());
 }

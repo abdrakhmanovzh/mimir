@@ -20,6 +20,8 @@ pub enum PluginError {
         hook: String,
         message: String,
     },
+    #[error("host bridge error: {0}")]
+    Host(String),
 }
 
 pub type PluginResult<T> = Result<T, PluginError>;

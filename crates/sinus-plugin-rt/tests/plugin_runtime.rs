@@ -4,11 +4,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use mlua::Lua;
+use mlua::chunk::ChunkMode;
 use serde_json::{Map, Value, json};
-use sinus_core::CoreResult;
 use sinus_plugin_rt::{
     AuthRequest, DefaultHostBridge, HookContext, HostBridge, IngestDraft, PluginError,
-    PluginRegistry, RuntimeConfig, generate_luau_sdk,
+    PluginRegistry, PluginResult, RuntimeConfig, generate_luau_sdk,
 };
 use sinus_protocol::{Actor, ActorRole, ItemStatus, ItemSummary, JobStage, Visibility};
 use tempfile::tempdir;
@@ -42,7 +43,12 @@ impl HostBridge for MockHost {
         self.env.get(name).cloned()
     }
 
-    async fn kv_get(&self, plugin_id: &str, owner_id: &str, key: &str) -> CoreResult<Option<Value>> {
+    async fn kv_get(
+        &self,
+        plugin_id: &str,
+        owner_id: &str,
+        key: &str,
+    ) -> PluginResult<Option<Value>> {
         let guard = self.kv.lock().unwrap();
         Ok(guard
             .get(&(plugin_id.to_string(), owner_id.to_string(), key.to_string()))
@@ -55,7 +61,7 @@ impl HostBridge for MockHost {
         owner_id: &str,
         key: &str,
         value: Value,
-    ) -> CoreResult<()> {
+    ) -> PluginResult<()> {
         self.kv.lock().unwrap().insert(
             (plugin_id.to_string(), owner_id.to_string(), key.to_string()),
             value,
@@ -63,11 +69,12 @@ impl HostBridge for MockHost {
         Ok(())
     }
 
-    async fn kv_delete(&self, plugin_id: &str, owner_id: &str, key: &str) -> CoreResult<()> {
-        self.kv
-            .lock()
-            .unwrap()
-            .remove(&(plugin_id.to_string(), owner_id.to_string(), key.to_string()));
+    async fn kv_delete(&self, plugin_id: &str, owner_id: &str, key: &str) -> PluginResult<()> {
+        self.kv.lock().unwrap().remove(&(
+            plugin_id.to_string(),
+            owner_id.to_string(),
+            key.to_string(),
+        ));
         Ok(())
     }
 }
@@ -311,7 +318,7 @@ async fn aborts_infinite_loop_with_timeout_error() {
 }
 
 #[tokio::test]
-async fn ingest_before_and_classify_hooks_run_with_kv_access() {
+async fn ingest_before_and_classify_hooks_run_with_host_bound_kv_and_nil_options() {
     let dir = tempdir().unwrap();
     write_plugin(
         dir.path(),
@@ -326,12 +333,18 @@ async fn ingest_before_and_classify_hooks_run_with_kv_access() {
         }"#,
         r#"return {
             ["item.ingest.before"] = function(draft)
+                if draft.raw_text ~= nil then
+                    error("expected None raw_text to be nil")
+                end
                 table.insert(draft.user_tags, "ingested")
                 return draft
             end,
             ["item.classify"] = function(ctx)
-                sinus.kv.set(ctx.item.owner_id, "last_id", ctx.item.id)
-                local seen = sinus.kv.get(ctx.item.owner_id, "last_id")
+                if ctx.item.user_note ~= nil then
+                    error("expected None user_note to be nil")
+                end
+                sinus.kv.set("last_id", ctx.item.id)
+                local seen = sinus.kv.get("last_id")
                 return {
                     detected_kind = "note",
                     title = "Classified " .. seen,
@@ -353,7 +366,7 @@ async fn ingest_before_and_classify_hooks_run_with_kv_access() {
     let draft = registry
         .run_ingest_before(IngestDraft {
             owner_id: "local".into(),
-            raw_text: Some("hello".into()),
+            source_url: Some("https://example.com".into()),
             ..IngestDraft::default()
         })
         .await
@@ -371,14 +384,18 @@ async fn ingest_before_and_classify_hooks_run_with_kv_access() {
 }
 
 #[test]
-fn luau_sdk_contains_core_type_definitions() {
-    let sdk = generate_luau_sdk();
-    assert!(sdk.contains("export type SinusSdk"));
-    assert!(sdk.contains("export type EnrichmentOutput"));
+fn luau_sdk_compiles_cleanly_in_luau_runtime() {
+    let lua = Lua::new();
+    let result = lua
+        .load(generate_luau_sdk())
+        .set_name("sinus.luau")
+        .set_mode(ChunkMode::Text)
+        .eval::<mlua::Value>();
+    assert!(result.is_ok(), "SDK failed to compile: {result:?}");
 }
 
 #[tokio::test]
-async fn sandbox_strips_io_and_prevents_global_tampering() {
+async fn sandbox_strips_io_require_and_prevents_global_tampering() {
     let dir = tempdir().unwrap();
     write_plugin(
         dir.path(),
@@ -393,7 +410,7 @@ async fn sandbox_strips_io_and_prevents_global_tampering() {
         }"#,
         r#"return {
             ["item.classify"] = function(_ctx)
-                if io ~= nil or dofile ~= nil then
+                if io ~= nil or dofile ~= nil or require ~= nil then
                     error("unsafe stdlib exposed")
                 end
                 local ok = pcall(function()
@@ -483,6 +500,36 @@ async fn rejects_unknown_config_override_keys() {
 }
 
 #[tokio::test]
+async fn disabled_plugin_with_missing_required_config_does_not_fail_load() {
+    let dir = tempdir().unwrap();
+    write_plugin(
+        dir.path(),
+        "needs-secret",
+        r#"{
+            "id": "needs-secret",
+            "name": "Needs Secret",
+            "version": "0.1.0",
+            "target": "server",
+            "hooks": ["item.classify"],
+            "permissions": ["items.enrich"],
+            "config_schema": {
+                "api_key": { "type": "string", "required": true }
+            }
+        }"#,
+        "return {}",
+    );
+
+    let config = RuntimeConfig {
+        plugin_dirs: vec![dir.path().to_path_buf()],
+        enabled: Some(vec![]),
+        ..RuntimeConfig::default()
+    };
+
+    let registry = PluginRegistry::load(config, Arc::new(DefaultHostBridge)).unwrap();
+    assert_eq!(registry.list_plugins().len(), 1);
+}
+
+#[tokio::test]
 async fn blocks_kv_access_when_permission_is_missing() {
     let dir = tempdir().unwrap();
     write_plugin(
@@ -497,8 +544,8 @@ async fn blocks_kv_access_when_permission_is_missing() {
             "permissions": ["items.enrich"]
         }"#,
         r#"return {
-            ["item.classify"] = function(ctx)
-                local _ = sinus.kv.get(ctx.item.owner_id, "k")
+            ["item.classify"] = function(_ctx)
+                local _ = sinus.kv.get("k")
                 return nil
             end
         }"#,

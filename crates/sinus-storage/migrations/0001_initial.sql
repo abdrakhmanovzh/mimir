@@ -2,6 +2,7 @@ CREATE TABLE items (
     id                 TEXT PRIMARY KEY,
     owner_id           TEXT NOT NULL,
     source_url         TEXT,
+    source_domain      TEXT,
     raw_text           TEXT,
     user_note          TEXT,
     user_tags_json     TEXT NOT NULL DEFAULT '[]',
@@ -20,6 +21,7 @@ CREATE TABLE items (
 
 CREATE INDEX idx_items_owner_created ON items (owner_id, created_at DESC, id DESC) WHERE deleted_at IS NULL;
 CREATE INDEX idx_items_owner_kind ON items (owner_id, resolved_kind) WHERE deleted_at IS NULL;
+CREATE INDEX idx_items_owner_domain ON items (owner_id, source_domain) WHERE deleted_at IS NULL;
 
 CREATE TABLE blobs (
     id          TEXT PRIMARY KEY,
@@ -53,7 +55,7 @@ CREATE TABLE item_enrichments (
     data_json      TEXT NOT NULL DEFAULT '{}',
     error          TEXT,
     updated_at     INTEGER NOT NULL,
-    PRIMARY KEY (item_id, plugin_id)
+    PRIMARY KEY (item_id, plugin_id, stage)
 );
 
 CREATE TABLE collections (
