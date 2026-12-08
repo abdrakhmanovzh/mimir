@@ -1266,7 +1266,6 @@ dependencies = [
  "mlua",
  "serde",
  "serde_json",
- "sinus-core",
  "sinus-protocol",
  "subtle",
  "tempfile",
@@ -1298,6 +1297,7 @@ dependencies = [
  "sqlx",
  "tempfile",
  "tokio",
+ "url",
 ]
 
 [[package]]

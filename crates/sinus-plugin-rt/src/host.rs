@@ -3,8 +3,9 @@ use std::collections::BTreeMap;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sinus_core::CoreResult;
 use sinus_protocol::{BlobSummary, EnrichmentRecord, ItemSummary, Visibility};
+
+use crate::error::PluginResult;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AuthRequest {
@@ -59,7 +60,12 @@ pub trait HostBridge: Send + Sync {
         }
     }
 
-    async fn kv_get(&self, _plugin_id: &str, _owner_id: &str, _key: &str) -> CoreResult<Option<Value>> {
+    async fn kv_get(
+        &self,
+        _plugin_id: &str,
+        _owner_id: &str,
+        _key: &str,
+    ) -> PluginResult<Option<Value>> {
         Ok(None)
     }
 
@@ -69,11 +75,11 @@ pub trait HostBridge: Send + Sync {
         _owner_id: &str,
         _key: &str,
         _value: Value,
-    ) -> CoreResult<()> {
+    ) -> PluginResult<()> {
         Ok(())
     }
 
-    async fn kv_delete(&self, _plugin_id: &str, _owner_id: &str, _key: &str) -> CoreResult<()> {
+    async fn kv_delete(&self, _plugin_id: &str, _owner_id: &str, _key: &str) -> PluginResult<()> {
         Ok(())
     }
 }

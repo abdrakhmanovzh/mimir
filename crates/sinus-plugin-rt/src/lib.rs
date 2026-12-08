@@ -5,7 +5,9 @@ pub mod runtime;
 pub mod sdk;
 
 pub use error::{PluginError, PluginResult};
-pub use host::{AuthRequest, DefaultHostBridge, EnrichmentOutput, HookContext, HostBridge, IngestDraft};
+pub use host::{
+    AuthRequest, DefaultHostBridge, EnrichmentOutput, HookContext, HostBridge, IngestDraft,
+};
 pub use manifest::{
     ConfigFieldSpec, ConfigFieldType, HookName, LoadedManifest, MANIFEST_FILENAME, Permission,
     PluginManifest, PluginTarget,

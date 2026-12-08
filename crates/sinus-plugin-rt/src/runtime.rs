@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use mlua::chunk::ChunkMode;
+use mlua::serde::SerializeOptions;
 use mlua::{Function, Lua, LuaOptions, LuaSerdeExt, StdLib, Table, Value as LuaValue, VmState};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -18,6 +20,10 @@ use crate::manifest::{HookName, LoadedManifest, MANIFEST_FILENAME, Permission, P
 const DEFAULT_MEMORY_LIMIT: usize = 32 * 1024 * 1024;
 const DEFAULT_SYNC_TIMEOUT: Duration = Duration::from_millis(200);
 const DEFAULT_ASYNC_TIMEOUT: Duration = Duration::from_secs(30);
+
+const fn lua_serialize_options() -> SerializeOptions {
+    SerializeOptions::new().serialize_none_to_null(false)
+}
 
 #[derive(Debug, Error)]
 enum HostTrap {
@@ -97,10 +103,19 @@ impl PluginRegistry {
                 .as_ref()
                 .is_none_or(|set| set.contains(id.as_str()));
 
-            let overrides = config.plugin_configs.get(&id);
-            let resolved_config = loaded.resolve_config(overrides)?;
-            let source = std::fs::read_to_string(&loaded.entry_path)
-                .map_err(|e| PluginError::Io(format!("{}: {e}", loaded.entry_path.display())))?;
+            let resolved_config = if is_enabled {
+                let overrides = config.plugin_configs.get(&id);
+                loaded.resolve_config(overrides)?
+            } else {
+                Value::Object(Map::new())
+            };
+
+            let source = if is_enabled {
+                std::fs::read_to_string(&loaded.entry_path)
+                    .map_err(|e| PluginError::Io(format!("{}: {e}", loaded.entry_path.display())))?
+            } else {
+                String::new()
+            };
 
             let plugin = LoadedPlugin {
                 loaded,
@@ -191,6 +206,7 @@ impl PluginRegistry {
         self.invoke_hook(
             plugin,
             HookName::AuthResolve,
+            None,
             request,
             self.config.sync_timeout,
         )
@@ -206,6 +222,7 @@ impl PluginRegistry {
                 .invoke_hook(
                     plugin,
                     HookName::ItemIngestBefore,
+                    Some(&expected_owner),
                     &draft,
                     self.config.sync_timeout,
                 )
@@ -240,8 +257,14 @@ impl PluginRegistry {
             return Ok(None);
         }
 
-        self.invoke_hook(plugin, hook, ctx, self.config.async_timeout)
-            .await
+        self.invoke_hook(
+            plugin,
+            hook,
+            Some(&ctx.item.owner_id),
+            ctx,
+            self.config.async_timeout,
+        )
+        .await
     }
 
     pub async fn run_deleted_hooks(
@@ -263,6 +286,7 @@ impl PluginRegistry {
                 .invoke_hook(
                     plugin,
                     HookName::ItemDeleted,
+                    Some(owner_id),
                     &payload,
                     self.config.async_timeout,
                 )
@@ -289,6 +313,7 @@ impl PluginRegistry {
         &self,
         plugin: &LoadedPlugin,
         hook: HookName,
+        owner_id: Option<&str>,
         arg: &A,
         timeout: Duration,
     ) -> PluginResult<Option<R>>
@@ -303,6 +328,7 @@ impl PluginRegistry {
         let lua = build_sandboxed_vm(
             plugin,
             &self.host,
+            owner_id,
             self.config.memory_limit_bytes,
             deadline,
         )?;
@@ -316,10 +342,11 @@ impl PluginRegistry {
         };
 
         let lua_arg = lua
-            .to_value(arg)
+            .to_value_with(arg, lua_serialize_options())
             .map_err(|e| map_lua_err(plugin_id, hook_name, &e))?;
 
-        let raw_result = tokio::time::timeout(timeout, func.call_async::<LuaValue>(lua_arg))
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let raw_result = tokio::time::timeout(remaining, func.call_async::<LuaValue>(lua_arg))
             .await
             .map_err(|_| PluginError::Timeout {
                 plugin: plugin_id.clone(),
@@ -345,8 +372,8 @@ impl PluginRegistry {
 
 fn discover_plugin_dirs(root: &Path) -> PluginResult<Vec<PathBuf>> {
     let mut dirs = Vec::new();
-    let entries = std::fs::read_dir(root)
-        .map_err(|e| PluginError::Io(format!("{}: {e}", root.display())))?;
+    let entries =
+        std::fs::read_dir(root).map_err(|e| PluginError::Io(format!("{}: {e}", root.display())))?;
 
     for entry in entries {
         let entry = entry.map_err(|e| PluginError::Io(e.to_string()))?;
@@ -377,7 +404,7 @@ fn verify_plugin_loads(
     timeout: Duration,
 ) -> PluginResult<()> {
     let deadline = Instant::now() + timeout;
-    let lua = build_sandboxed_vm(plugin, host, memory_limit, deadline)?;
+    let lua = build_sandboxed_vm(plugin, host, None, memory_limit, deadline)?;
     let _ = load_hooks_table(&lua, plugin)?;
     Ok(())
 }
@@ -387,6 +414,7 @@ fn load_hooks_table(lua: &Lua, plugin: &LoadedPlugin) -> PluginResult<Table> {
     let value: LuaValue = lua
         .load(plugin.source.as_str())
         .set_name(plugin.loaded.manifest.entry.as_str())
+        .set_mode(ChunkMode::Text)
         .eval()
         .map_err(|e| map_lua_err(plugin_id, "init", &e))?;
 
@@ -403,11 +431,12 @@ fn load_hooks_table(lua: &Lua, plugin: &LoadedPlugin) -> PluginResult<Table> {
 fn build_sandboxed_vm(
     plugin: &LoadedPlugin,
     host: &Arc<dyn HostBridge>,
+    owner_id: Option<&str>,
     memory_limit: usize,
     deadline: Instant,
 ) -> PluginResult<Lua> {
     let plugin_id = &plugin.loaded.manifest.id;
-    build_sandboxed_vm_inner(plugin, host, memory_limit, deadline).map_err(|e| {
+    build_sandboxed_vm_inner(plugin, host, owner_id, memory_limit, deadline).map_err(|e| {
         PluginError::Runtime {
             plugin: plugin_id.clone(),
             message: e.to_string(),
@@ -418,6 +447,7 @@ fn build_sandboxed_vm(
 fn build_sandboxed_vm_inner(
     plugin: &LoadedPlugin,
     host: &Arc<dyn HostBridge>,
+    owner_id: Option<&str>,
     memory_limit: usize,
     deadline: Instant,
 ) -> mlua::Result<Lua> {
@@ -432,8 +462,10 @@ fn build_sandboxed_vm_inner(
         }
     });
 
-    let sinus_table = build_sinus_global(&lua, plugin, host)?;
-    lua.globals().set("sinus", sinus_table)?;
+    let sinus_table = build_sinus_global(&lua, plugin, host, owner_id)?;
+    let globals = lua.globals();
+    globals.set("require", LuaValue::Nil)?;
+    globals.set("sinus", sinus_table)?;
     lua.sandbox(true)?;
 
     Ok(lua)
@@ -443,12 +475,16 @@ fn build_sinus_global(
     lua: &Lua,
     plugin: &LoadedPlugin,
     host: &Arc<dyn HostBridge>,
+    owner_id: Option<&str>,
 ) -> mlua::Result<Table> {
     let plugin_id = plugin.loaded.manifest.id.as_str();
     let sinus = lua.create_table()?;
 
     sinus.set("plugin_id", plugin_id)?;
-    sinus.set("config", lua.to_value(plugin.config.as_ref())?)?;
+    sinus.set(
+        "config",
+        lua.to_value_with(plugin.config.as_ref(), lua_serialize_options())?,
+    )?;
     sinus.set("log", build_log_table(lua, plugin_id, host)?)?;
     sinus.set("crypto", build_crypto_table(lua)?)?;
     sinus.set(
@@ -460,6 +496,7 @@ fn build_sinus_global(
         build_kv_table(
             lua,
             plugin_id,
+            owner_id,
             plugin.loaded.has_permission(Permission::Kv),
             host,
         )?,
@@ -494,11 +531,7 @@ fn build_crypto_table(lua: &Lua) -> mlua::Result<Table> {
     Ok(table)
 }
 
-fn build_env_table(
-    lua: &Lua,
-    allowed: bool,
-    host: &Arc<dyn HostBridge>,
-) -> mlua::Result<Table> {
+fn build_env_table(lua: &Lua, allowed: bool, host: &Arc<dyn HostBridge>) -> mlua::Result<Table> {
     let table = lua.create_table()?;
     let host_clone = Arc::clone(host);
     let get_fn = lua.create_function(move |_, name: String| {
@@ -516,15 +549,20 @@ fn build_env_table(
 fn build_kv_table(
     lua: &Lua,
     plugin_id: &str,
+    owner_id: Option<&str>,
     allowed: bool,
     host: &Arc<dyn HostBridge>,
 ) -> mlua::Result<Table> {
     let table = lua.create_table()?;
+    let bound_plugin: Arc<str> = Arc::from(plugin_id);
+    let bound_owner: Option<Arc<str>> = owner_id.map(Arc::from);
 
-    let pid_get = plugin_id.to_string();
+    let pid_get = Arc::clone(&bound_plugin);
+    let owner_get = bound_owner.clone();
     let host_get = Arc::clone(host);
-    let get_fn = lua.create_async_function(move |lua, (owner_id, key): (String, String)| {
-        let pid = pid_get.clone();
+    let get_fn = lua.create_async_function(move |lua, key: String| {
+        let pid = Arc::clone(&pid_get);
+        let owner = owner_get.clone();
         let host = Arc::clone(&host_get);
         async move {
             if !allowed {
@@ -532,38 +570,54 @@ fn build_kv_table(
                     Permission::Kv,
                 )));
             }
+            let Some(owner) = owner else {
+                return Err(mlua::Error::RuntimeError(
+                    "kv requires an authenticated owner scope".to_string(),
+                ));
+            };
             let value = host
-                .kv_get(&pid, &owner_id, &key)
+                .kv_get(&pid, &owner, &key)
                 .await
                 .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-            value.map_or_else(|| Ok(LuaValue::Nil), |v| lua.to_value(&v))
+            value.map_or_else(
+                || Ok(LuaValue::Nil),
+                |v| lua.to_value_with(&v, lua_serialize_options()),
+            )
         }
     })?;
 
-    let pid_set = plugin_id.to_string();
+    let pid_set = Arc::clone(&bound_plugin);
+    let owner_set = bound_owner.clone();
     let host_set = Arc::clone(host);
-    let set_fn =
-        lua.create_async_function(move |lua, (owner_id, key, val): (String, String, LuaValue)| {
-            let pid = pid_set.clone();
-            let host = Arc::clone(&host_set);
-            async move {
-                if !allowed {
-                    return Err(mlua::Error::external(HostTrap::PermissionDenied(
-                        Permission::Kv,
-                    )));
-                }
-                let json: Value = lua.from_value(val)?;
-                host.kv_set(&pid, &owner_id, &key, json)
-                    .await
-                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-                Ok(())
+    let set_fn = lua.create_async_function(move |lua, (key, val): (String, LuaValue)| {
+        let pid = Arc::clone(&pid_set);
+        let owner = owner_set.clone();
+        let host = Arc::clone(&host_set);
+        async move {
+            if !allowed {
+                return Err(mlua::Error::external(HostTrap::PermissionDenied(
+                    Permission::Kv,
+                )));
             }
-        })?;
+            let Some(owner) = owner else {
+                return Err(mlua::Error::RuntimeError(
+                    "kv requires an authenticated owner scope".to_string(),
+                ));
+            };
+            let json: Value = lua.from_value(val)?;
+            host.kv_set(&pid, &owner, &key, json)
+                .await
+                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+            Ok(())
+        }
+    })?;
 
-    let pid_del = plugin_id.to_string();
+    let pid_del = bound_plugin;
+    let owner_del = bound_owner;
     let host_del = Arc::clone(host);
-    let del_fn = lua.create_async_function(move |_, (owner_id, key): (String, String)| {
-        let pid = pid_del.clone();
+    let del_fn = lua.create_async_function(move |_, key: String| {
+        let pid = Arc::clone(&pid_del);
+        let owner = owner_del.clone();
         let host = Arc::clone(&host_del);
         async move {
             if !allowed {
@@ -571,7 +625,12 @@ fn build_kv_table(
                     Permission::Kv,
                 )));
             }
-            host.kv_delete(&pid, &owner_id, &key)
+            let Some(owner) = owner else {
+                return Err(mlua::Error::RuntimeError(
+                    "kv requires an authenticated owner scope".to_string(),
+                ));
+            };
+            host.kv_delete(&pid, &owner, &key)
                 .await
                 .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
             Ok(())

@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use sinus_core::{CollectionPatch, CollectionStore, CoreError, CoreResult, NewCollection};
-use sinus_protocol::{CollectionKind, CollectionSummary, Visibility};
+use sinus_protocol::{CollectionKind, CollectionSummary, PatchField, Visibility};
 use sqlx::{Row, sqlite::SqliteRow};
 
 use crate::sqlite::{SqliteStorage, map_sqlx_err};
@@ -97,8 +97,10 @@ impl CollectionStore for SqliteStorage {
         if let Some(name) = patch.name {
             summary.name = name;
         }
-        if let Some(query) = patch.query {
-            summary.query = query;
+        match patch.query {
+            PatchField::Missing => {}
+            PatchField::Null => summary.query = None,
+            PatchField::Value(query) => summary.query = Some(query),
         }
         if let Some(visibility) = patch.visibility {
             summary.visibility = visibility;
@@ -190,14 +192,13 @@ impl CollectionStore for SqliteStorage {
             return Err(CoreError::NotFound(format!("collection {collection_id}")));
         }
 
-        let res = sqlx::query(
-            "DELETE FROM collection_items WHERE collection_id = ? AND item_id = ?",
-        )
-        .bind(collection_id)
-        .bind(item_id)
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?;
+        let res =
+            sqlx::query("DELETE FROM collection_items WHERE collection_id = ? AND item_id = ?")
+                .bind(collection_id)
+                .bind(item_id)
+                .execute(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?;
 
         Ok(res.rows_affected() > 0)
     }

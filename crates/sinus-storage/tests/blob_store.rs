@@ -43,7 +43,10 @@ async fn rejects_parent_traversal_key() {
     let dir = tempdir().unwrap();
     let store = LocalFsBlobStore::new(dir.path());
 
-    let err = store.put("../escape", Bytes::from_static(b"x")).await.unwrap_err();
+    let err = store
+        .put("../escape", Bytes::from_static(b"x"))
+        .await
+        .unwrap_err();
 
     assert!(matches!(err, CoreError::InvalidInput(_)));
 }

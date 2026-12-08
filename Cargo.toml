@@ -40,5 +40,6 @@ thiserror = "2"
 tokio = { version = "1", features = ["fs", "macros", "rt", "rt-multi-thread", "sync", "time"] }
 tracing = "0.1"
 ulid = "1"
+url = "2"
 sinus-protocol = { path = "crates/sinus-protocol" }
 sinus-core = { path = "crates/sinus-core" }
