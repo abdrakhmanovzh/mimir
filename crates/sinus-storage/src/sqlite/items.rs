@@ -54,7 +54,7 @@ impl ItemStore for SqliteStorage {
         let user_tags_json = encode_json(&user_tags, "user_tags")?;
         let source_domain = item.source_url.as_deref().and_then(extract_domain);
 
-        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let mut tx = self.begin_write().await?;
 
         sqlx::query(
             "INSERT INTO items (
@@ -159,7 +159,7 @@ impl ItemStore for SqliteStorage {
         id: &str,
         patch: ItemPatch,
     ) -> CoreResult<ItemSummary> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let mut tx = self.begin_write().await?;
 
         let existing_row = sqlx::query(SELECT_ITEM_BY_ID_AND_OWNER)
             .bind(id)
@@ -246,7 +246,7 @@ impl ItemStore for SqliteStorage {
         mode: DeleteMode,
         now_ms: i64,
     ) -> CoreResult<bool> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let mut tx = self.begin_write().await?;
 
         let affected = match mode {
             DeleteMode::Soft => sqlx::query(
@@ -363,7 +363,7 @@ impl ItemStore for SqliteStorage {
         plugin_priority: &[String],
         now_ms: i64,
     ) -> CoreResult<ItemSummary> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let mut tx = self.begin_write().await?;
 
         let row = sqlx::query(SELECT_ITEM_BY_ID)
             .bind(item_id)
