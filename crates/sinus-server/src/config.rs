@@ -267,7 +267,8 @@ pub fn data_dir_from(xdg_data_home: Option<PathBuf>, home: Option<PathBuf>) -> P
     )
 }
 
-fn home_dir() -> Option<PathBuf> {
+#[must_use]
+pub fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)

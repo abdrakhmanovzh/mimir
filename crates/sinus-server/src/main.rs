@@ -1,10 +1,11 @@
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use sinus_core::BlobStore;
-use sinus_plugin_rt::{PluginRegistry, PluginTarget, RuntimeConfig};
+use sinus_plugin_rt::{PluginRegistry, PluginTarget, RuntimeConfig, generate_luau_sdk};
+use sinus_server::config::{expand_home, home_dir};
 use sinus_server::{
     AppSettings, AppState, ServerConfig, ServerHostBridge, Stores, build_router,
     run_startup_recovery, spawn_worker,
@@ -12,13 +13,15 @@ use sinus_server::{
 use sinus_storage::{LocalFsBlobStore, SqliteStorage};
 use tracing_subscriber::EnvFilter;
 
-const USAGE: &str = "Usage: sinus-server [--config <path>] [--bind <addr>] [--data-dir <dir>]";
+const USAGE: &str = "Usage: sinus-server [--config <path>] [--bind <addr>] [--data-dir <dir>]
+       sinus-server --emit-sdk <path>";
 
 #[derive(Debug, Default)]
 struct CliArgs {
     config: Option<PathBuf>,
     bind: Option<SocketAddr>,
     data_dir: Option<PathBuf>,
+    emit_sdk: Option<PathBuf>,
     help: bool,
 }
 
@@ -51,6 +54,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<CliArgs, String>
                 );
             }
             "--data-dir" => parsed.data_dir = Some(PathBuf::from(value("--data-dir")?)),
+            "--emit-sdk" => parsed.emit_sdk = Some(PathBuf::from(value("--emit-sdk")?)),
             "--help" | "-h" => parsed.help = true,
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -79,7 +83,11 @@ async fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    match run(args).await {
+    let result = match &args.emit_sdk {
+        Some(path) => emit_sdk(&expand_home(path, home_dir().as_deref())),
+        None => run(args).await,
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             tracing::error!("{err}");
@@ -87,6 +95,15 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn emit_sdk(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    std::fs::write(path, generate_luau_sdk())
+        .map_err(|e| format!("failed to write {}: {e}", path.display()))
 }
 
 async fn run(args: CliArgs) -> Result<(), String> {
@@ -222,14 +239,16 @@ mod tests {
             "--bind=0.0.0.0:8080",
             "--data-dir",
             "/srv/sinus",
+            "--emit-sdk=~/plugins/demo/sinus.luau",
         ]))
         .unwrap();
         assert_eq!(
-            (parsed.config, parsed.bind, parsed.data_dir),
+            (parsed.config, parsed.bind, parsed.data_dir, parsed.emit_sdk),
             (
                 Some(PathBuf::from("/etc/sinus.toml")),
                 Some("0.0.0.0:8080".parse().unwrap()),
                 Some(PathBuf::from("/srv/sinus")),
+                Some(PathBuf::from("~/plugins/demo/sinus.luau")),
             )
         );
     }
@@ -239,5 +258,17 @@ mod tests {
         assert!(parse_args(args(&["--nope"])).is_err());
         assert!(parse_args(args(&["--bind"])).is_err());
         assert!(parse_args(args(&["--bind", "not-an-addr"])).is_err());
+        assert!(parse_args(args(&["--emit-sdk"])).is_err());
+    }
+
+    #[test]
+    fn emit_sdk_writes_generated_source_and_creates_missing_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("plugins/demo/sinus.luau");
+        emit_sdk(&target).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(target).unwrap(),
+            generate_luau_sdk()
+        );
     }
 }

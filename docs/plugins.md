@@ -1,0 +1,747 @@
+# Writing Sinus Plugins
+
+Sinus plugins are small Luau programs that authenticate requests, rewrite captures, and enrich saved items. Each plugin is a directory with a JSON manifest and an entry script. The script returns a table of hook functions and talks to the host through one injected global, `sinus`.
+
+This guide describes the behavior of the current `sinus-server` build. For the system around it, see [architecture.md](architecture.md).
+
+## 1. Directory Layout & Quick Start
+
+```text
+plugins/reading-time/
+├── sinus-plugin.json
+├── init.luau
+└── sinus.luau
+```
+
+| File | Required | Purpose |
+|---|---|---|
+| `sinus-plugin.json` | yes | Manifest: identity, hooks, permissions, config schema |
+| `init.luau` | yes | Entry script (rename it with `entry`) |
+| `sinus.luau` | no | Generated type reference for people, editors, and coding agents |
+
+### Generate the SDK types
+
+```bash
+sinus-server --emit-sdk ./plugins/reading-time/sinus.luau
+```
+
+From a source checkout, use `cargo run -p sinus-server -- --emit-sdk ./plugins/reading-time/sinus.luau`. The command expands a leading `~/`, creates missing parent directories, overwrites an existing file, and exits without reading `sinus.toml`, opening the database, or starting the server. Run it again after upgrading Sinus.
+
+The runtime never loads `sinus.luau`. **Do not write `require("sinus")`**: `require` is `nil` in the sandbox and `sinus` is already a global. To stop Luau tooling from reporting an unknown global, put this `.luaurc` next to your plugin:
+
+```json
+{ "globals": ["sinus"] }
+```
+
+### Discovery and overriding
+
+- `[plugins].dirs` defaults to `["./plugins", "~/.config/sinus/plugins"]`. Relative paths resolve against the server's working directory, and missing directories are skipped.
+- Each direct subdirectory containing `sinus-plugin.json` is a plugin. Its identity is the manifest `id`, not the directory name.
+- Directories are scanned in the listed order, and subdirectories in sorted order. When two plugins share an `id`, **the last one found wins** and replaces the earlier one completely, including its permissions and defaults. To override a built-in plugin, put a plugin with the same `id` in a later directory.
+- An invalid manifest stops the server from starting, even if that plugin is not enabled.
+- Plugins load once at startup. `plugins.hot_reload` is accepted but not supported by this build, so restart the server after every change.
+
+### Enable and configure
+
+```toml
+[auth]
+plugin = "auth-none"
+
+[plugins]
+dirs = ["./plugins", "~/.config/sinus/plugins"]
+enabled = ["auth-none", "extractor-web", "classifier-llm", "reading-time"]
+
+[plugins.config.reading-time]
+words_per_minute = 200
+```
+
+- When `enabled` is **omitted**, only the configured auth plugin and `extractor-web` are enabled. Everything else, including the bundled `classifier-llm` and your own plugins, is opt-in.
+- When `enabled` is **present**, it is the complete list. Include the auth plugin, or the server refuses to start.
+- An `enabled` entry that matches no discovered plugin is silently ignored. Check `GET /v1/plugins`, which lists every discovered plugin with its `enabled` flag, hooks, and permissions.
+- Keys under `[plugins.config.<id>]` must exist in that plugin's `config_schema`.
+
+## 2. Manifest Schema (`sinus-plugin.json`)
+
+```json
+{
+  "id": "reading-time",
+  "name": "Reading Time",
+  "version": "0.1.0",
+  "target": "server",
+  "entry": "init.luau",
+  "priority": 90,
+  "hooks": ["item.post"],
+  "permissions": ["items.read", "items.enrich"],
+  "allowed_hosts": [],
+  "config_schema": {
+    "words_per_minute": { "type": "number", "default": 220 }
+  }
+}
+```
+
+| Field | Type | Default | Rules |
+|---|---|---|---|
+| `id` | string | required | `^[a-z0-9][a-z0-9-]{1,39}$`: 2–40 lowercase ASCII letters, digits, or dashes, not starting with a dash |
+| `name` | string | required | Not blank |
+| `version` | string | required | Not blank; the format is not checked |
+| `target` | string | required | `server`, `client`, or `both`. `sinus-server` skips `client` plugins |
+| `entry` | string | `"init.luau"` | Relative path inside the plugin directory. No `./` prefix, `..`, backslashes, absolute paths, or symlinks that leave the directory |
+| `priority` | integer | `100` | **Lower number = higher precedence** |
+| `hooks` | string[] | `[]` | Names from [section 3](#3-hook-lifecycle--contracts). Unknown names are rejected |
+| `permissions` | string[] | `[]` | Names from [section 4](#4-permissions--sandbox-model). Unknown names are rejected |
+| `allowed_hosts` | string[] | `[]` | Outbound host allowlist for `sinus.http` and `sinus.ai`. Empty means no host restriction |
+| `config_schema` | object | `{}` | Config keys mapped to field specs |
+
+Unknown top-level fields are ignored, so check spelling: a misspelled `permissions` grants nothing and reports nothing.
+
+Hooks have two permission requirements, checked at load: `auth.resolve` needs `auth.provide`, and `item.extract` or `item.classify` needs `items.enrich`.
+
+### Priority
+
+Priority sets the order in which plugins run within a hook and which plugin wins when several set the same item field. Ties are broken by `id`, ascending.
+
+| Plugin | Priority |
+|---|---|
+| `auth-none`, `auth-token` | 10 |
+| `classifier-llm` | 50 |
+| `extractor-web` | 80 |
+| Unspecified | 100 |
+
+For example, a title from `classifier-llm` (50) beats one from `extractor-web` (80). To beat both, use a number below 50. Priority never moves a plugin across stages: all `item.extract` hooks run before any `item.classify` hook.
+
+### `allowed_hosts` matching
+
+| Pattern | Matches | Does not match |
+|---|---|---|
+| `example.com` | `example.com` and every subdomain | `evilexample.com` |
+| `*.example.com` or `.example.com` | Subdomains at any depth | `example.com` |
+| `10.0.0.5`, `[::1]` | That exact IP address | Anything else |
+
+Matching ignores case and port. Patterns are bare hosts, so an entry with a scheme, port, or path never matches. `*` alone is not a wildcard for every host. `sinus.http` checks the list again on every redirect.
+
+### `config_schema`
+
+```json
+{
+  "endpoint": { "type": "string", "required": true },
+  "limit": { "type": "number", "default": 10 },
+  "dry_run": { "type": "boolean", "default": false },
+  "labels": { "type": "string_array", "default": ["inbox"] }
+}
+```
+
+| Property | Meaning |
+|---|---|
+| `type` | `string`, `number`, `boolean`, or `string_array` |
+| `default` | Used when `sinus.toml` does not set the key. Must match `type` |
+| `required` | Defaults to `false`. With no configured value and no `default`, loading fails |
+
+Resolved values are available as `sinus.config.<key>`. An optional key with neither a value nor a default is `nil`. For an enabled plugin, an unknown key, a wrong type, or a missing required key stops the server from starting. Disabled plugins are not config-checked.
+
+Do not put secrets in config. Store the *name* of an environment variable, as `auth-token` does with `token_env`, and read it with `sinus.env.get`.
+
+## 3. Hook Lifecycle & Contracts
+
+The entry script must return a table whose keys are hook names:
+
+```lua
+return {
+	["item.classify"] = function(ctx)
+		return { detected_kind = "note" }
+	end,
+}
+```
+
+A hook runs only if it is **both** listed in the manifest and present in the table. A mismatch in either direction is silently skipped.
+
+| Hook | Runs | Time limit | Returns | On error |
+|---|---|---|---|---|
+| `auth.resolve` | Every authenticated API request | 200 ms | `Actor` or `nil` | HTTP 500 |
+| `item.ingest.before` | Before a new item is saved | 200 ms | `IngestDraft` or `nil` | Capture rejected |
+| `item.extract` | Background stage 1 | 30 s | `EnrichmentOutput` or `nil` | Recorded and retried |
+| `item.classify` | Background stage 2 | 30 s | `EnrichmentOutput` or `nil` | Recorded and retried |
+| `item.post` | Background stage 3 | 30 s | `EnrichmentOutput` or `nil` | Recorded and retried |
+| `item.deleted` | After an item is deleted | 30 s | Ignored | Logged only |
+
+### Execution model
+
+Every invocation creates a fresh VM and runs the entry script again, and that time counts toward the limit. This has three consequences:
+
+- Globals and upvalues do not survive between calls. Persist state with `sinus.kv`.
+- Top-level code also runs once at startup to validate the plugin, under the 200 ms limit. Keep it to constants and function definitions.
+- `sinus.kv`, `sinus.http`, `sinus.ai`, `sinus.html`, `sinus.image`, and `sinus.blobs` are asynchronous. Call them like normal functions from inside a hook. They fail at the top level of the script and do not work inside coroutines you create yourself. `pcall` around them works.
+
+Absent optional fields are `nil`, not a null value. The exception is a JSON `null` nested inside `data` or a stored KV value, which arrives as a non-`nil` userdata sentinel. Check `type(value) == "string"` there rather than `value ~= nil`.
+
+### `auth.resolve`
+
+```lua
+type AuthRequest = {
+	method: string,
+	path: string,
+	headers: { [string]: string },
+}
+
+type Actor = {
+	id: string,
+	role: "owner" | "member",
+}
+```
+
+- Only the plugin named by `[auth].plugin` is called, even if other auth plugins are enabled.
+- Header names are lowercase, repeated headers are joined with `", "`, and headers that are not plain visible text are omitted. `path` has no query string.
+- `Actor.id` becomes the `owner_id` for all data the request touches.
+- `nil` gives HTTP 401. An error, timeout, or malformed actor gives HTTP 500.
+- There is no owner yet, so `sinus.kv` and `sinus.blobs` raise an error here.
+- Compare secrets with `sinus.crypto.constant_time_eq`, never `==`.
+
+### `item.ingest.before`
+
+```lua
+type IngestDraft = {
+	owner_id: string,
+	source_url: string?,
+	raw_text: string?,
+	user_note: string?,
+	user_tags: { string },
+	visibility: "private" | "unlisted" | "public",
+}
+```
+
+- Plugins run in priority order, each receiving the previous plugin's draft.
+- Return the **whole** draft. `owner_id`, `user_tags`, and `visibility` are mandatory, and an omitted optional field is cleared. Changing the table without returning it has no effect. `nil` keeps the draft as it was.
+- **`owner_id` cannot be changed.** Returning a different value fails the capture.
+- To reject a capture, call `error("reason")`. The client gets HTTP 400 with code `ingest_rejected`. A timeout, missing permission, or malformed draft gives HTTP 500 with code `plugin_error`. Nothing is saved in either case, so wrap optional work in `pcall`.
+- Uploaded files are not visible in the draft. The item does not exist yet, so `sinus.blobs.write` raises an error.
+- The server validates `source_url` after this hook. Editing an existing item does not run it.
+
+```lua
+return {
+	["item.ingest.before"] = function(draft)
+		if draft.source_url ~= nil then
+			draft.source_url = string.gsub(draft.source_url, "#.*$", "")
+		end
+		return draft
+	end,
+}
+```
+
+### `item.extract`, `item.classify`, `item.post`
+
+All three stages receive the same `HookContext` and return the same `EnrichmentOutput`:
+
+```lua
+type HookContext = {
+	item: ItemSummary,
+	blobs: { BlobSummary },
+	enrichments: { EnrichmentRecord },
+}
+
+type ItemSummary = {
+	id: string,
+	owner_id: string,
+	source_url: string?,
+	raw_text: string?,
+	user_note: string?,
+	user_tags: { string },
+	visibility: string,
+	status: string,
+	resolved_kind: string,
+	resolved_title: string?,
+	resolved_summary: string?,
+	resolved_category: string?,
+	resolved_tags: { string },
+	preview_blob_id: string?,
+	created_at: number,
+	updated_at: number,
+}
+
+type BlobSummary = {
+	id: string,
+	item_id: string,
+	role: "original" | "preview" | "archive" | "attachment",
+	mime_type: string,
+	byte_size: number,
+	sha256: string,
+	filename: string?,
+	width: number?,
+	height: number?,
+	created_at: number,
+}
+
+type EnrichmentRecord = {
+	item_id: string,
+	plugin_id: string,
+	stage: "extract" | "classify" | "post",
+	detected_kind: string?,
+	title: string?,
+	summary: string?,
+	extracted_text: string?,
+	category: string?,
+	auto_tags: { string },
+	confidence: number?,
+	data: any,
+	error: string?,
+	updated_at: number,
+}
+
+type EnrichmentOutput = {
+	detected_kind: string?,
+	title: string?,
+	summary: string?,
+	extracted_text: string?,
+	category: string?,
+	auto_tags: { string }?,
+	confidence: number?,
+	data: any?,
+}
+```
+
+Timestamps are Unix milliseconds. `status` is `pending`, `processing`, `ready`, or `failed`. `resolved_kind` is `"unknown"` until a plugin sets a kind.
+
+Use each stage for its purpose: `item.extract` fetches and reads content, `item.classify` labels it, and `item.post` does follow-up work such as archiving or notifying.
+
+**Reading earlier output.** Extracted text is on `ctx.enrichments`, not on `ctx.item`. Skip records whose `error` is set. Plugins in the same stage share one snapshot and cannot see each other's output from that stage; later stages can.
+
+**How output is stored.**
+
+- There is one record per item, plugin, and stage. A new result replaces the whole record.
+- Text fields must be valid UTF-8, and `data` must be JSON-compatible. Binary strings cause an invalid output error. Store bytes with `sinus.blobs.write`.
+- Unknown output fields are dropped without warning. Put custom values in `data`.
+- Plugins never overwrite what the user entered.
+
+**How records become the item view.** Successful records are ordered by plugin priority. The first non-blank `detected_kind`, `title`, `summary`, and `category` win, with kind and category lowercased. User tags come first, followed by every plugin's `auto_tags`, trimmed, lowercased, and deduplicated. All `extracted_text` is indexed for search. `confidence` is stored but does not affect ranking.
+
+**Errors and retries.**
+
+- An error, timeout, or invalid output replaces the plugin's record for that stage with one containing only `error`. Other plugins in the stage still run and keep their results.
+- The stage is attempted up to `worker.max_attempts` times (default 3). The delay starts at `worker.base_backoff_ms` (default 2000), doubles each time, and is capped at 15 minutes. The next stage waits for these attempts.
+- A retry skips plugins that already have a successful record for the stage. A plugin that returned `nil` has no record, so **it runs again**. Make external side effects idempotent.
+- After the last attempt the server emits a `job.failed` event for each failed plugin and continues with the next stage. An item with any remaining error ends as `failed`; otherwise it ends as `ready`.
+- Return `nil` when the plugin does not apply to an item. Raise an error only when a retry could help or the user should see the failure.
+
+To run the pipeline again for one item, send `POST /v1/items/{id}/reprocess`. Add `{"plugin_id": "reading-time"}` to rerun a single plugin.
+
+### `item.deleted`
+
+```lua
+type DeletedPayload = {
+	item_id: string,
+	owner_id: string,
+}
+```
+
+Runs in the background after a soft or hard delete, once and without retries. The item is already gone: `sinus.blobs.read` returns `nil` for its blobs and `sinus.blobs.write` raises an error. Use this hook to clean up `sinus.kv` keys or external copies.
+
+## 4. Permissions & Sandbox Model
+
+### Permissions
+
+| Permission | Effect |
+|---|---|
+| `auth.provide` | Required to declare `auth.resolve` |
+| `items.enrich` | Required to declare `item.extract` or `item.classify` |
+| `env.read` | `sinus.env.get` for **any** server environment variable |
+| `kv` | `sinus.kv.*` |
+| `network` | `sinus.http.*` |
+| `ai.call` | `sinus.ai.structured` |
+| `blobs.read` | `sinus.blobs.read` |
+| `blobs.write` | `sinus.blobs.write` |
+| `items.read` | Declarative: states that the plugin reads item context. Not enforced, since pipeline hooks always receive `ctx` |
+| `items.write` | Reserved: no host function uses it yet |
+| `ui.commands`, `ui.preview`, `ui.slot`, `clipboard.read`, `clipboard.write` | Reserved for client plugins. No effect in `sinus-server` |
+
+`sinus.plugin_id`, `sinus.config`, `sinus.log`, `sinus.crypto`, `sinus.html`, and `sinus.image` need no permission.
+
+Permissions are checked when a function is called. Without `pcall`, a missing permission fails the hook with `permission denied for plugin <id>: missing <permission>`. Request only what you call. As a convention, also declare `items.read` when you read `ctx`, and `items.enrich` when `item.post` returns output.
+
+### Limits
+
+| Limit | Value |
+|---|---|
+| VM memory per invocation | 32 MiB, including HTTP bodies and blob bytes held as strings |
+| Startup load, `auth.resolve`, `item.ingest.before` | 200 ms wall clock |
+| `item.extract`, `item.classify`, `item.post`, `item.deleted` | 30 s wall clock, including all host calls |
+
+These are not configurable in `sinus.toml`. Running past a limit fails the hook, and `pcall` cannot be used to keep running after a timeout.
+
+### Luau environment
+
+- The entry script is loaded as text (`ChunkMode::Text`). Precompiled bytecode is rejected.
+- `require`, `io`, `os.execute`, `dofile`, `loadfile`, and `package` do not exist. A plugin is a single script.
+- `os` has only `clock`, `date`, `difftime`, and `time`.
+- The standard Lua `debug` library is not available. Luau's introspection-only `debug.info` and `debug.traceback` remain; do not depend on them.
+- Standard libraries and the top level of `sinus` are read-only.
+
+### Network access
+
+| | `sinus.http` | `sinus.ai.structured` |
+|---|---|---|
+| Permission | `network` | `ai.call` |
+| `allowed_hosts` | Enforced on every hop | Enforced |
+| Private and local addresses | **Blocked** | **Allowed**, so Ollama, vLLM, and llama.cpp work |
+| Redirects | Up to 5 | Not followed |
+| Schemes | `http`, `https` | `http`, `https` |
+| Proxy environment variables | Ignored | Ignored |
+
+For `sinus.http`, the host resolves the name, rejects the request if **any** address is loopback, private, link-local, or otherwise reserved, and then connects only to the addresses it checked. Listing a private host in `allowed_hosts` does not lift this block.
+
+Redirects to another origin drop the `Authorization`, `Cookie`, and `Proxy-Authorization` headers. Custom headers such as `X-Api-Key` **are forwarded**, so set `allowed_hosts` when you send one.
+
+> **Security: treat `ai.call` as a powerful permission.** `api_key_env` can name any server environment variable, does not need `env.read`, and is sent as a bearer token to whatever `base_url` the plugin chooses, including internal addresses. A plugin with `ai.call` and an empty `allowed_hosts` can therefore send server secrets to any host. Pin `allowed_hosts` to your model provider, for example `["api.openai.com"]` or `["localhost"]`, and review this pair first when installing someone else's plugin. The bundled `classifier-llm` leaves `allowed_hosts` empty because its `base_url` is user-configurable.
+
+### Host-bound scope
+
+The host fixes `owner_id` and `item_id` for each invocation, and no API accepts them as arguments.
+
+| Hook | `sinus.kv` | `sinus.blobs.read` | `sinus.blobs.write` |
+|---|---|---|---|
+| `auth.resolve` | Error | Error | Error |
+| `item.ingest.before` | Owner | Owner | Error |
+| `item.extract`, `item.classify`, `item.post` | Owner | Owner | Current item |
+| `item.deleted` | Owner | Owner | Error |
+
+KV data is separate for each plugin and owner. Blob reads can reach any of the owner's blobs, not only those of the current item, and never another owner's.
+
+## 5. Host API Reference (`sinus` global)
+
+`sinus-server --emit-sdk` writes these signatures as Luau types. Failures raise errors rather than returning them, so use `pcall` for work that may fail:
+
+```lua
+local ok, result = pcall(sinus.http.get, "https://example.com/feed.json")
+if not ok then
+	sinus.log.warn(`feed unavailable: {tostring(result)}`)
+	return nil
+end
+```
+
+Caught errors may be userdata, so convert them with `tostring`.
+
+### Identity and config
+
+```lua
+sinus.plugin_id: string
+sinus.config: { [string]: any }
+```
+
+### `sinus.log`
+
+```lua
+sinus.log.debug(message: string) -> ()
+sinus.log.info(message: string) -> ()
+sinus.log.warn(message: string) -> ()
+sinus.log.error(message: string) -> ()
+```
+
+Writes to the server log, tagged with the plugin id. The default level is `info`; start the server with `RUST_LOG=debug` to see debug messages. Never log secrets.
+
+### `sinus.env`
+
+```lua
+sinus.env.get(name: string) -> string?
+```
+
+Requires `env.read`. Returns `nil` when the variable is unset.
+
+### `sinus.crypto`
+
+```lua
+sinus.crypto.constant_time_eq(a: string, b: string) -> boolean
+```
+
+Both arguments must be valid UTF-8.
+
+### `sinus.kv`
+
+```lua
+sinus.kv.get(key: string) -> any?
+sinus.kv.set(key: string, value: any) -> ()
+sinus.kv.delete(key: string) -> ()
+```
+
+Requires `kv` and an owner scope. Values are any JSON-compatible value and persist across restarts. `get` returns `nil` for a missing key. Use `delete` to remove a key instead of setting it to `nil`.
+
+### `sinus.http`
+
+```lua
+sinus.http.get(url: string, options: HttpOptions?) -> HttpResponse
+sinus.http.head(url: string, options: HttpOptions?) -> HttpResponse
+sinus.http.request(options: HttpRequestOptions) -> HttpResponse
+
+type HttpOptions = {
+	headers: { [string]: string }?,
+	timeout_ms: number?,
+	max_bytes: number?,
+}
+
+type HttpRequestOptions = {
+	url: string,
+	method: string?,
+	headers: { [string]: string }?,
+	body: string?,
+	timeout_ms: number?,
+	max_bytes: number?,
+}
+
+type HttpResponse = {
+	status: number,
+	url: string,
+	headers: { [string]: string },
+	body: string,
+}
+```
+
+Requires `network`.
+
+- **Any HTTP status is a normal return, including 404 and 500.** Check `response.status`. Only transport, policy, and limit failures raise errors.
+- `method` defaults to `GET` and may be `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, or `OPTIONS`.
+- `timeout_ms` defaults to and is capped at 15000, and never exceeds the hook's remaining time.
+- `max_bytes` defaults to and is capped at 10485760 (10 MiB). A larger body raises an error; it is not truncated.
+- `response.url` is the final URL after redirects. Response header names are lowercase, and repeated headers are joined with `", "`.
+- `Host`, `Connection`, `Content-Length`, `TE`, `Trailer`, `Transfer-Encoding`, and `Upgrade` are managed by the host, and setting one raises an error.
+- There is no JSON encoder or decoder in the sandbox.
+
+### `sinus.html`
+
+```lua
+sinus.html.extract(html: string, base_url: string?) -> HtmlExtract
+
+type HtmlExtract = {
+	title: string?,
+	description: string?,
+	canonical_url: string?,
+	og_image: string?,
+	site_name: string?,
+	author: string?,
+	text: string,
+}
+```
+
+`text` is the readable content of the longest suitable `<article>`, then `<main>`, then the whole body, without scripts, navigation, headers, footers, and asides. It may be empty. With `base_url`, relative `canonical_url` and `og_image` values become absolute. Pass `response.url`, not the URL you requested. Documents that take longer than 5 seconds to parse raise an error.
+
+### `sinus.image`
+
+```lua
+sinus.image.inspect(bytes: string) -> ImageInfo
+sinus.image.thumbnail(bytes: string, options: ThumbnailOptions?) -> Thumbnail
+
+type ImageInfo = {
+	format: "png" | "jpeg" | "webp" | "gif",
+	mime_type: string,
+	width: number,
+	height: number,
+}
+
+type ThumbnailOptions = {
+	max_width: number?,
+	max_height: number?,
+	format: ("png" | "jpeg" | "webp")?,
+}
+
+type Thumbnail = {
+	bytes: string,
+	format: "png" | "jpeg" | "webp",
+	mime_type: string,
+	width: number,
+	height: number,
+}
+```
+
+Input may be PNG, JPEG, WebP, or GIF, up to 16384 pixels per side and 64 MiB of decode memory. Thumbnails keep the aspect ratio, apply EXIF orientation, and are never enlarged. `max_width` and `max_height` default to 512 and are clamped to 1–4096. `format` defaults to `"png"`; `"jpg"` is not accepted. JPEG output places transparent pixels on white.
+
+### `sinus.blobs`
+
+```lua
+sinus.blobs.read(blob_id: string) -> BlobData?
+sinus.blobs.write(options: BlobWriteOptions) -> BlobSummary
+
+type BlobData = BlobSummary & {
+	bytes: string,
+}
+
+type BlobWriteOptions = {
+	role: ("preview" | "archive" | "attachment")?,
+	mime_type: string,
+	bytes: string,
+	filename: string?,
+	width: number?,
+	height: number?,
+}
+```
+
+- `read` requires `blobs.read`. It returns `nil` if the blob is missing or belongs to another owner. Check `byte_size` before reading, because the bytes count toward the 32 MiB limit.
+- `write` requires `blobs.write` and attaches the blob to the current item. `role` defaults to `"preview"`, and `"original"` is rejected.
+- Writing a `preview` also sets the item's `preview_blob_id`, so the last preview written is the one shown.
+
+```lua
+local thumbnail = sinus.image.thumbnail(bytes, { max_width = 320, format = "webp" })
+local preview = sinus.blobs.write({
+	role = "preview",
+	mime_type = thumbnail.mime_type,
+	bytes = thumbnail.bytes,
+	width = thumbnail.width,
+	height = thumbnail.height,
+})
+```
+
+### `sinus.ai.structured`
+
+```lua
+sinus.ai.structured(options: AiStructuredOptions) -> { [string]: any }
+
+type AiStructuredOptions = {
+	base_url: string,
+	model: string,
+	prompt: string,
+	schema: AiSchema,
+	system: string?,
+	api_key_env: string?,
+	temperature: number?,
+	max_tokens: number?,
+	timeout_ms: number?,
+}
+
+type AiSchema = { [string]: any }
+```
+
+Requires `ai.call`. Sends a request to `<base_url>/chat/completions` on any OpenAI-compatible server and returns an object that has been validated against `schema`.
+
+- `base_url` includes the version prefix, such as `http://localhost:11434/v1`.
+- `api_key_env` is the **name** of an environment variable, not the key. `nil` or `""` sends no key. If the named variable is unset or blank, the call raises an error.
+- `timeout_ms` is capped at 30000 and never exceeds the hook's remaining time.
+- The host requests strict JSON Schema output first. If the server answers 400 or 422, it retries once in JSON object mode with the schema added to the system prompt.
+- A non-2xx status, invalid JSON, or output that does not match the schema raises an error.
+
+#### Schema DSL
+
+| Syntax | Meaning |
+|---|---|
+| `"string"`, `"number"`, `"integer"`, `"boolean"` | Required primitive |
+| `"string?"`, `"number?"`, `"integer?"`, `"boolean?"` | Optional primitive object field |
+| `{ "string" }` | Array with exactly one item type |
+| `{ name = "string" }` | Nested object |
+| `{ { name = "string" } }` | Array of objects |
+
+```lua
+local result = sinus.ai.structured({
+	base_url = "http://localhost:11434/v1",
+	model = "qwen2.5:7b",
+	prompt = text,
+	schema = {
+		title = "string",
+		year = "integer?",
+		topics = { "string" },
+		authors = { { name = "string", affiliation = "string?" } },
+	},
+})
+```
+
+- The top level must be a non-empty object, and nested objects must not be empty.
+- `?` works only on primitive object fields. Arrays, nested objects, and array items cannot be optional; ask for an empty array instead.
+- Missing or null optional fields are `nil` in the result. Missing required fields and unexpected fields are errors.
+- The DSL has no enums, ranges, or descriptions. State those rules in `system` and check the values yourself, for example with `math.clamp(result.confidence, 0, 1)`.
+- Captured content is untrusted. Put it in `prompt`, keep instructions in `system`, and tell the model to treat the content as data.
+
+## 6. Minimal End-to-End Example
+
+`reading-time` estimates how long an item takes to read and tags long ones.
+
+`plugins/reading-time/sinus-plugin.json`:
+
+```json
+{
+  "id": "reading-time",
+  "name": "Reading Time",
+  "version": "0.1.0",
+  "target": "server",
+  "entry": "init.luau",
+  "priority": 90,
+  "hooks": ["item.post"],
+  "permissions": ["items.read", "items.enrich"],
+  "config_schema": {
+    "words_per_minute": { "type": "number", "default": 220 },
+    "long_read_minutes": { "type": "number", "default": 10 }
+  }
+}
+```
+
+`plugins/reading-time/init.luau`:
+
+```lua
+local function find_text(ctx)
+	for _, enrichment in ctx.enrichments do
+		if enrichment.error == nil and enrichment.extracted_text ~= nil then
+			return enrichment.extracted_text
+		end
+	end
+	return ctx.item.raw_text
+end
+
+local function count_words(text)
+	local _, count = string.gsub(text, "%S+", "")
+	return count
+end
+
+return {
+	["item.post"] = function(ctx)
+		local text = find_text(ctx)
+		if text == nil then
+			return nil
+		end
+
+		local words = count_words(text)
+		local minutes = math.ceil(words / sinus.config.words_per_minute)
+		local tags = {}
+		if minutes >= sinus.config.long_read_minutes then
+			table.insert(tags, "long-read")
+		end
+
+		return {
+			auto_tags = tags,
+			data = { words = words, minutes = minutes },
+		}
+	end,
+}
+```
+
+`sinus.toml`:
+
+```toml
+[plugins]
+enabled = ["auth-none", "extractor-web", "reading-time"]
+
+[plugins.config.reading-time]
+words_per_minute = 2
+long_read_minutes = 3
+```
+
+The low thresholds make a short note count as a long read. Start the server, save a note, and read it back using the `id` from the first response:
+
+```bash
+sinus-server --config sinus.toml
+```
+
+```bash
+curl -s http://127.0.0.1:7420/v1/items \
+  -H 'content-type: application/json' \
+  -d '{"raw_text": "one two three four five six"}'
+
+curl -s http://127.0.0.1:7420/v1/items/ITEM_ID
+```
+
+Once `status` is `ready`, `resolved_tags` contains `long-read`, and `enrichments` has a `reading-time` record with `"data": {"minutes": 3, "words": 6}`.
+
+### Checklist for coding agents
+
+1. Run `sinus-server --emit-sdk <plugin-dir>/sinus.luau` and use only the functions it lists.
+2. Use the `sinus` global. Never call `require`.
+3. Keep the plugin in one script, with only constants and functions at the top level.
+4. Make the manifest `hooks` match the keys of the returned table exactly.
+5. Declare every permission you use, and set `allowed_hosts` whenever you use `network` or `ai.call` with known hosts.
+6. Remember that a lower `priority` number wins, and choose it relative to 50 (`classifier-llm`) and 80 (`extractor-web`).
+7. Read extracted text from `ctx.enrichments`, and skip records with an `error`.
+8. Return `nil` for items that do not apply. Return the full draft from `item.ingest.before`.
+9. Check `response.status`, and wrap optional host calls in `pcall`.
+10. Make external side effects idempotent, because stages can be retried.
+11. Keep returned text valid UTF-8, and store binary data with `sinus.blobs.write`.
+12. Add the plugin to `[plugins].enabled` alongside the auth plugin, restart the server, and confirm it in `GET /v1/plugins`.
