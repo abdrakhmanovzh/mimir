@@ -270,7 +270,7 @@ pub trait PluginKvStore: Send + Sync {
 
 ### Plugin Package Structure
 
-Every plugin is a directory discovered from the built-in plugins directory and the user's configured `plugins/` directory:
+The built-in plugins are compiled into `sinus-server`, so the binary works from any directory. Every other plugin is a directory discovered from `[plugins].dirs`, and a directory with the same `id` as a built-in plugin replaces it:
 
 ```text
 plugins/classifier-llm/

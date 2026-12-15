@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod builtin;
 pub mod config;
 pub mod error;
 pub mod events;
@@ -10,6 +11,7 @@ pub mod time;
 pub mod worker;
 
 pub use auth::AuthenticatedActor;
+pub use builtin::bundled_plugins;
 pub use config::{ConfigError, ServerConfig, WorkerSettings};
 pub use error::ApiError;
 pub use events::{EventBus, ScopedEvent};

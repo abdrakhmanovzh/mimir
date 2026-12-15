@@ -18,8 +18,8 @@ pub use host::{
 pub use html::HtmlExtract;
 pub use image_ops::{ImageInfo, ThumbnailFormat, ThumbnailOptions, ThumbnailResult};
 pub use manifest::{
-    ConfigFieldSpec, ConfigFieldType, HookName, LoadedManifest, MANIFEST_FILENAME, Permission,
-    PluginManifest, PluginTarget,
+    ConfigFieldSpec, ConfigFieldType, EmbeddedPlugin, HookName, LoadedManifest, MANIFEST_FILENAME,
+    Permission, PluginManifest, PluginSource, PluginTarget,
 };
 pub use runtime::{PluginRegistry, RuntimeConfig};
 pub use sdk::generate_luau_sdk;
