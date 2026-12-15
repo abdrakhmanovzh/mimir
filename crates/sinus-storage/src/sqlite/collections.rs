@@ -79,7 +79,7 @@ impl CollectionStore for SqliteStorage {
         id: &str,
         patch: CollectionPatch,
     ) -> CoreResult<CollectionSummary> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let mut tx = self.begin_write().await?;
 
         let row = sqlx::query(SELECT_COLLECTION_BY_ID)
             .bind(id)

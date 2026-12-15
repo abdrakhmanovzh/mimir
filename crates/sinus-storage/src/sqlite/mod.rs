@@ -55,6 +55,13 @@ impl SqliteStorage {
     pub const fn pool(&self) -> &SqlitePool {
         &self.pool
     }
+
+    pub(crate) async fn begin_write(&self) -> CoreResult<sqlx::Transaction<'static, sqlx::Sqlite>> {
+        self.pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(map_sqlx_err)
+    }
 }
 
 #[expect(

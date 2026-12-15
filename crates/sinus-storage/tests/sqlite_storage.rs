@@ -786,3 +786,53 @@ async fn cancel_queued_for_item_without_plugin_removes_only_queued_jobs() {
     expected.sort();
     assert_eq!(claimed, expected);
 }
+
+#[tokio::test]
+async fn concurrent_wal_write_transactions_do_not_hit_busy_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("concurrent.db");
+    let url = format!("sqlite://{}", db_path.display());
+    let db = SqliteStorage::connect(&url).await.unwrap();
+
+    let mut ids = Vec::new();
+    for i in 0..8 {
+        let created = db
+            .create_item(item(
+                "local",
+                None,
+                Some(&format!("seed {i}")),
+                &[],
+                1_000 + i,
+            ))
+            .await
+            .unwrap();
+        ids.push(created.id);
+    }
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for (idx, item_id) in ids.into_iter().enumerate() {
+        let db = db.clone();
+        tasks.spawn(async move {
+            let base = i64::try_from(idx).unwrap() * 100;
+            for step in 0..10 {
+                let ts = 2_000 + base + step;
+                db.update_item(
+                    "local",
+                    &item_id,
+                    ItemPatch {
+                        user_note: PatchField::Value(format!("note {idx}-{step}")),
+                        updated_at: ts,
+                        ..ItemPatch::default()
+                    },
+                )
+                .await
+                .unwrap();
+                db.recompute_resolved(&item_id, &[], ts + 1).await.unwrap();
+            }
+        });
+    }
+
+    while let Some(result) = tasks.join_next().await {
+        result.unwrap();
+    }
+}
