@@ -13,6 +13,9 @@ use sinus_protocol::{Actor, JobStage, PluginInfo};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 
+use crate::bindings::{
+    HookScope, build_blobs_table, build_html_table, build_http_table, build_image_table,
+};
 use crate::error::{PluginError, PluginResult};
 use crate::host::{AuthRequest, EnrichmentOutput, HookContext, HostBridge, IngestDraft};
 use crate::manifest::{HookName, LoadedManifest, MANIFEST_FILENAME, Permission, PluginTarget};
@@ -20,13 +23,16 @@ use crate::manifest::{HookName, LoadedManifest, MANIFEST_FILENAME, Permission, P
 const DEFAULT_MEMORY_LIMIT: usize = 32 * 1024 * 1024;
 const DEFAULT_SYNC_TIMEOUT: Duration = Duration::from_millis(200);
 const DEFAULT_ASYNC_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_HTTP_MAX_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
+const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_HTTP_MAX_REDIRECTS: usize = 5;
 
-const fn lua_serialize_options() -> SerializeOptions {
+pub(crate) const fn lua_serialize_options() -> SerializeOptions {
     SerializeOptions::new().serialize_none_to_null(false)
 }
 
 #[derive(Debug, Error)]
-enum HostTrap {
+pub(crate) enum HostTrap {
     #[error("plugin execution timed out")]
     Timeout,
     #[error("permission denied: {}", .0.as_str())]
@@ -42,6 +48,10 @@ pub struct RuntimeConfig {
     pub sync_timeout: Duration,
     pub async_timeout: Duration,
     pub memory_limit_bytes: usize,
+    pub http_max_response_bytes: usize,
+    pub http_timeout: Duration,
+    pub http_max_redirects: usize,
+    pub allow_private_ips: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -54,6 +64,10 @@ impl Default for RuntimeConfig {
             sync_timeout: DEFAULT_SYNC_TIMEOUT,
             async_timeout: DEFAULT_ASYNC_TIMEOUT,
             memory_limit_bytes: DEFAULT_MEMORY_LIMIT,
+            http_max_response_bytes: DEFAULT_HTTP_MAX_RESPONSE_BYTES,
+            http_timeout: DEFAULT_HTTP_TIMEOUT,
+            http_max_redirects: DEFAULT_HTTP_MAX_REDIRECTS,
+            allow_private_ips: false,
         }
     }
 }
@@ -125,12 +139,7 @@ impl PluginRegistry {
             };
 
             if is_enabled {
-                verify_plugin_loads(
-                    &plugin,
-                    &host,
-                    config.memory_limit_bytes,
-                    config.sync_timeout,
-                )?;
+                verify_plugin_loads(&plugin, &host, &config)?;
                 enabled_entries.push((plugin.loaded.manifest.priority, id.clone()));
             }
 
@@ -206,9 +215,12 @@ impl PluginRegistry {
         self.invoke_hook(
             plugin,
             HookName::AuthResolve,
-            None,
+            HookScope {
+                owner_id: None,
+                item_id: None,
+                deadline: Instant::now() + self.config.sync_timeout,
+            },
             request,
-            self.config.sync_timeout,
         )
         .await
     }
@@ -222,9 +234,12 @@ impl PluginRegistry {
                 .invoke_hook(
                     plugin,
                     HookName::ItemIngestBefore,
-                    Some(&expected_owner),
+                    HookScope {
+                        owner_id: Some(&expected_owner),
+                        item_id: None,
+                        deadline: Instant::now() + self.config.sync_timeout,
+                    },
                     &draft,
-                    self.config.sync_timeout,
                 )
                 .await?;
             if let Some(next) = updated {
@@ -260,9 +275,12 @@ impl PluginRegistry {
         self.invoke_hook(
             plugin,
             hook,
-            Some(&ctx.item.owner_id),
+            HookScope {
+                owner_id: Some(&ctx.item.owner_id),
+                item_id: Some(&ctx.item.id),
+                deadline: Instant::now() + self.config.async_timeout,
+            },
             ctx,
-            self.config.async_timeout,
         )
         .await
     }
@@ -286,9 +304,12 @@ impl PluginRegistry {
                 .invoke_hook(
                     plugin,
                     HookName::ItemDeleted,
-                    Some(owner_id),
+                    HookScope {
+                        owner_id: Some(owner_id),
+                        item_id: None,
+                        deadline: Instant::now() + self.config.async_timeout,
+                    },
                     &payload,
-                    self.config.async_timeout,
                 )
                 .await;
             if let Err(err) = res {
@@ -313,9 +334,8 @@ impl PluginRegistry {
         &self,
         plugin: &LoadedPlugin,
         hook: HookName,
-        owner_id: Option<&str>,
+        scope: HookScope<'_>,
         arg: &A,
-        timeout: Duration,
     ) -> PluginResult<Option<R>>
     where
         A: Serialize + Sync,
@@ -323,15 +343,8 @@ impl PluginRegistry {
     {
         let plugin_id = &plugin.loaded.manifest.id;
         let hook_name = hook.as_str();
-        let deadline = Instant::now() + timeout;
 
-        let lua = build_sandboxed_vm(
-            plugin,
-            &self.host,
-            owner_id,
-            self.config.memory_limit_bytes,
-            deadline,
-        )?;
+        let lua = build_sandboxed_vm(plugin, &self.host, &self.config, scope)?;
 
         let hooks_table = load_hooks_table(&lua, plugin)?;
         let Some(func) = hooks_table
@@ -345,7 +358,7 @@ impl PluginRegistry {
             .to_value_with(arg, lua_serialize_options())
             .map_err(|e| map_lua_err(plugin_id, hook_name, &e))?;
 
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = scope.deadline.saturating_duration_since(Instant::now());
         let raw_result = tokio::time::timeout(remaining, func.call_async::<LuaValue>(lua_arg))
             .await
             .map_err(|_| PluginError::Timeout {
@@ -400,11 +413,14 @@ const fn target_matches(plugin_target: PluginTarget, host_target: PluginTarget) 
 fn verify_plugin_loads(
     plugin: &LoadedPlugin,
     host: &Arc<dyn HostBridge>,
-    memory_limit: usize,
-    timeout: Duration,
+    config: &RuntimeConfig,
 ) -> PluginResult<()> {
-    let deadline = Instant::now() + timeout;
-    let lua = build_sandboxed_vm(plugin, host, None, memory_limit, deadline)?;
+    let scope = HookScope {
+        owner_id: None,
+        item_id: None,
+        deadline: Instant::now() + config.sync_timeout,
+    };
+    let lua = build_sandboxed_vm(plugin, host, config, scope)?;
     let _ = load_hooks_table(&lua, plugin)?;
     Ok(())
 }
@@ -431,29 +447,26 @@ fn load_hooks_table(lua: &Lua, plugin: &LoadedPlugin) -> PluginResult<Table> {
 fn build_sandboxed_vm(
     plugin: &LoadedPlugin,
     host: &Arc<dyn HostBridge>,
-    owner_id: Option<&str>,
-    memory_limit: usize,
-    deadline: Instant,
+    config: &RuntimeConfig,
+    scope: HookScope<'_>,
 ) -> PluginResult<Lua> {
     let plugin_id = &plugin.loaded.manifest.id;
-    build_sandboxed_vm_inner(plugin, host, owner_id, memory_limit, deadline).map_err(|e| {
-        PluginError::Runtime {
-            plugin: plugin_id.clone(),
-            message: e.to_string(),
-        }
+    build_sandboxed_vm_inner(plugin, host, config, scope).map_err(|e| PluginError::Runtime {
+        plugin: plugin_id.clone(),
+        message: e.to_string(),
     })
 }
 
 fn build_sandboxed_vm_inner(
     plugin: &LoadedPlugin,
     host: &Arc<dyn HostBridge>,
-    owner_id: Option<&str>,
-    memory_limit: usize,
-    deadline: Instant,
+    config: &RuntimeConfig,
+    scope: HookScope<'_>,
 ) -> mlua::Result<Lua> {
     let lua = Lua::new_with(StdLib::ALL_SAFE, LuaOptions::default())?;
-    lua.set_memory_limit(memory_limit)?;
+    lua.set_memory_limit(config.memory_limit_bytes)?;
 
+    let deadline = scope.deadline;
     lua.set_interrupt(move |_| {
         if Instant::now() >= deadline {
             Err(mlua::Error::external(HostTrap::Timeout))
@@ -462,7 +475,7 @@ fn build_sandboxed_vm_inner(
         }
     });
 
-    let sinus_table = build_sinus_global(&lua, plugin, host, owner_id)?;
+    let sinus_table = build_sinus_global(&lua, plugin, host, config, scope)?;
     let globals = lua.globals();
     globals.set("require", LuaValue::Nil)?;
     globals.set("sinus", sinus_table)?;
@@ -475,7 +488,8 @@ fn build_sinus_global(
     lua: &Lua,
     plugin: &LoadedPlugin,
     host: &Arc<dyn HostBridge>,
-    owner_id: Option<&str>,
+    config: &RuntimeConfig,
+    scope: HookScope<'_>,
 ) -> mlua::Result<Table> {
     let plugin_id = plugin.loaded.manifest.id.as_str();
     let sinus = lua.create_table()?;
@@ -496,10 +510,20 @@ fn build_sinus_global(
         build_kv_table(
             lua,
             plugin_id,
-            owner_id,
+            scope.owner_id,
             plugin.loaded.has_permission(Permission::Kv),
             host,
         )?,
+    )?;
+    sinus.set(
+        "http",
+        build_http_table(lua, &plugin.loaded, host, config, scope.deadline)?,
+    )?;
+    sinus.set("html", build_html_table(lua)?)?;
+    sinus.set("image", build_image_table(lua)?)?;
+    sinus.set(
+        "blobs",
+        build_blobs_table(lua, &plugin.loaded, host, scope)?,
     )?;
 
     Ok(sinus)

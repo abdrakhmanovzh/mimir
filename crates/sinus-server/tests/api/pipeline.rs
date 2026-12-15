@@ -1,12 +1,14 @@
+use std::io::Cursor;
 use std::time::Duration;
 
 use crate::common::{
-    TestApp, classify_plugin, extract_plugin, failing_plugin, flaky_plugin, ingest_plugin,
-    post_plugin,
+    Part, TestApp, classify_plugin, extract_plugin, failing_plugin, flaky_plugin, ingest_plugin,
+    post_plugin, preview_plugin,
 };
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
+use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 use serde_json::{Value, json};
-use sinus_protocol::{ItemDetail, ItemStatus, ItemSummary, JobStage, Page, ServerEvent};
+use sinus_protocol::{BlobRole, ItemDetail, ItemStatus, ItemSummary, JobStage, Page, ServerEvent};
 use sinus_server::{WorkerSettings, run_startup_recovery, spawn_worker};
 use tokio::sync::broadcast::Receiver;
 
@@ -42,6 +44,26 @@ fn drain_events(rx: &mut Receiver<sinus_server::ScopedEvent>) -> Vec<ServerEvent
 
 fn id_of(value: &Value) -> String {
     value["id"].as_str().unwrap().to_string()
+}
+
+async fn upload_png(app: &TestApp, width: u32, height: u32) -> String {
+    let mut png = Cursor::new(Vec::new());
+    DynamicImage::ImageRgb8(RgbImage::from_pixel(width, height, Rgb([20, 120, 220])))
+        .write_to(&mut png, ImageFormat::Png)
+        .unwrap();
+    let response = app
+        .multipart(
+            "/v1/items",
+            &[Part::File {
+                name: "file",
+                filename: "shot.png",
+                content_type: "image/png",
+                bytes: png.get_ref(),
+            }],
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::CREATED);
+    id_of(&response.value())
 }
 
 #[tokio::test]
@@ -575,5 +597,56 @@ async fn spawned_worker_processes_jobs_and_stops_on_shutdown() {
     assert_eq!(
         (status, stopped.is_ok_and(|joined| joined.is_ok())),
         (ItemStatus::Ready, true)
+    );
+}
+
+#[tokio::test]
+async fn extract_plugin_generates_downloadable_preview_from_uploaded_png() {
+    let app = TestApp::builder().plugin(preview_plugin()).build().await;
+    let id = upload_png(&app, 320, 160).await;
+
+    app.run_jobs().await;
+    let item = detail(&app, &id).await;
+    let preview_id = item.summary.preview_blob_id.clone().unwrap();
+    let download = app.get(&format!("/v1/blobs/{preview_id}")).await;
+    let decoded = image::load_from_memory(&download.body).unwrap();
+
+    assert_eq!(
+        (
+            item.summary.status,
+            item.enrichments[0].data.clone(),
+            download.status,
+            download.header(header::CONTENT_TYPE),
+            (decoded.width(), decoded.height()),
+        ),
+        (
+            ItemStatus::Ready,
+            json!({ "width": 320, "height": 160, "preview": preview_id }),
+            StatusCode::OK,
+            Some("image/webp"),
+            (64, 32),
+        )
+    );
+}
+
+#[tokio::test]
+async fn preview_generation_keeps_the_original_blob() {
+    let app = TestApp::builder().plugin(preview_plugin()).build().await;
+    let id = upload_png(&app, 320, 160).await;
+
+    app.run_jobs().await;
+    let mut blobs: Vec<(&str, Option<u32>, Option<u32>)> = Vec::new();
+    let item = detail(&app, &id).await;
+    for blob in &item.blobs {
+        blobs.push((blob.role.as_str(), blob.width, blob.height));
+    }
+    blobs.sort_unstable();
+
+    assert_eq!(
+        blobs,
+        vec![
+            (BlobRole::Original.as_str(), None, None),
+            (BlobRole::Preview.as_str(), Some(64), Some(32)),
+        ]
     );
 }

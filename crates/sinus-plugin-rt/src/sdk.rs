@@ -83,6 +83,72 @@ export type EnrichmentOutput = {
     data: any?,
 }
 
+export type HttpOptions = {
+    headers: { [string]: string }?,
+    timeout_ms: number?,
+    max_bytes: number?,
+}
+
+export type HttpRequestOptions = {
+    url: string,
+    method: string?,
+    headers: { [string]: string }?,
+    body: string?,
+    timeout_ms: number?,
+    max_bytes: number?,
+}
+
+export type HttpResponse = {
+    status: number,
+    url: string,
+    headers: { [string]: string },
+    body: string,
+}
+
+export type HtmlExtract = {
+    title: string?,
+    description: string?,
+    canonical_url: string?,
+    og_image: string?,
+    site_name: string?,
+    author: string?,
+    text: string,
+}
+
+export type ImageInfo = {
+    format: "png" | "jpeg" | "webp" | "gif",
+    mime_type: string,
+    width: number,
+    height: number,
+}
+
+export type ThumbnailOptions = {
+    max_width: number?,
+    max_height: number?,
+    format: ("png" | "jpeg" | "webp")?,
+}
+
+export type Thumbnail = {
+    bytes: string,
+    format: "png" | "jpeg" | "webp",
+    mime_type: string,
+    width: number,
+    height: number,
+}
+
+export type BlobData = BlobSummary & {
+    bytes: string,
+}
+
+export type BlobWriteOptions = {
+    role: ("preview" | "archive" | "attachment")?,
+    mime_type: string,
+    bytes: string,
+    filename: string?,
+    width: number?,
+    height: number?,
+}
+
 export type SinusSdk = {
     plugin_id: string,
     config: { [string]: any },
@@ -102,6 +168,22 @@ export type SinusSdk = {
         get: (key: string) -> any?,
         set: (key: string, value: any) -> (),
         delete: (key: string) -> (),
+    },
+    http: {
+        get: (url: string, options: HttpOptions?) -> HttpResponse,
+        head: (url: string, options: HttpOptions?) -> HttpResponse,
+        request: (options: HttpRequestOptions) -> HttpResponse,
+    },
+    html: {
+        extract: (html: string, base_url: string?) -> HtmlExtract,
+    },
+    image: {
+        inspect: (bytes: string) -> ImageInfo,
+        thumbnail: (bytes: string, options: ThumbnailOptions?) -> Thumbnail,
+    },
+    blobs: {
+        read: (blob_id: string) -> BlobData?,
+        write: (options: BlobWriteOptions) -> BlobSummary,
     },
 }
 

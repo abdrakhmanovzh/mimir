@@ -236,6 +236,44 @@ return {
     }
 }
 
+pub fn preview_plugin() -> TestPlugin {
+    TestPlugin {
+        id: "test-preview",
+        manifest: json!({
+            "id": "test-preview",
+            "name": "Test Preview Generator",
+            "version": "0.1.0",
+            "target": "server",
+            "priority": 20,
+            "hooks": ["item.extract"],
+            "permissions": ["items.enrich", "blobs.read", "blobs.write"]
+        }),
+        source: r#"
+return {
+    ["item.extract"] = function(ctx)
+        local blob = sinus.blobs.read(ctx.blobs[1].id)
+        local source = sinus.image.inspect(blob.bytes)
+        local thumb = sinus.image.thumbnail(blob.bytes, {
+            max_width = 64,
+            max_height = 64,
+            format = "webp",
+        })
+        local preview = sinus.blobs.write({
+            mime_type = thumb.mime_type,
+            bytes = thumb.bytes,
+            width = thumb.width,
+            height = thumb.height,
+        })
+        return {
+            detected_kind = "image",
+            data = { width = source.width, height = source.height, preview = preview.id },
+        }
+    end,
+}
+"#,
+    }
+}
+
 pub struct TestAppBuilder {
     auth_plugin: String,
     plugins: Vec<TestPlugin>,
@@ -306,8 +344,7 @@ impl TestAppBuilder {
             Arc::new(LocalFsBlobStore::new(dir.path().join("blobs")));
         let stores = Stores::from_sqlite(&db, blob_store);
 
-        let host =
-            Arc::new(ServerHostBridge::new(Arc::clone(&stores.kv)).with_env_overrides(self.env));
+        let host = Arc::new(ServerHostBridge::new(&stores).with_env_overrides(self.env));
         let registry = PluginRegistry::load(
             RuntimeConfig {
                 plugin_dirs: vec![workspace_plugins_dir(), plugin_root],

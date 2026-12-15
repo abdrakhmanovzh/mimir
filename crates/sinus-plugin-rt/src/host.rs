@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sinus_protocol::{BlobSummary, EnrichmentRecord, ItemSummary, Visibility};
+use sinus_protocol::{BlobRole, BlobSummary, EnrichmentRecord, ItemSummary, Visibility};
 
-use crate::error::PluginResult;
+use crate::error::{PluginError, PluginResult};
+use crate::http;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AuthRequest {
@@ -45,6 +47,48 @@ pub struct EnrichmentOutput {
     pub data: Value,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpRequest {
+    pub method: String,
+    pub url: String,
+    pub headers: BTreeMap<String, String>,
+    pub body: Option<Vec<u8>>,
+    pub timeout: Duration,
+    pub max_bytes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub url: String,
+    pub headers: BTreeMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpPolicy {
+    pub allowed_hosts: Vec<String>,
+    pub max_redirects: usize,
+    pub allow_private_ips: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobData {
+    pub summary: BlobSummary,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobWriteRequest {
+    pub item_id: String,
+    pub role: BlobRole,
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+    pub filename: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
 #[async_trait]
 pub trait HostBridge: Send + Sync {
     fn env_var(&self, name: &str) -> Option<String> {
@@ -81,6 +125,28 @@ pub trait HostBridge: Send + Sync {
 
     async fn kv_delete(&self, _plugin_id: &str, _owner_id: &str, _key: &str) -> PluginResult<()> {
         Ok(())
+    }
+
+    async fn http_request(
+        &self,
+        req: HttpRequest,
+        policy: &HttpPolicy,
+    ) -> PluginResult<HttpResponse> {
+        http::execute(req, policy).await
+    }
+
+    async fn blob_read(&self, _owner_id: &str, _blob_id: &str) -> PluginResult<Option<BlobData>> {
+        Ok(None)
+    }
+
+    async fn blob_write(
+        &self,
+        _owner_id: &str,
+        _req: BlobWriteRequest,
+    ) -> PluginResult<BlobSummary> {
+        Err(PluginError::Host(
+            "blob storage is not configured".to_string(),
+        ))
     }
 }
 
