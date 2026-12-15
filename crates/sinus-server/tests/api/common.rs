@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -6,10 +7,12 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use bytes::Bytes;
+use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sinus_core::BlobStore;
 use sinus_plugin_rt::{PluginRegistry, PluginTarget, RuntimeConfig};
+use sinus_protocol::ItemDetail;
 use sinus_server::{
     AppSettings, AppState, ServerHostBridge, Stores, WorkerSettings, build_router, run_ready_jobs,
 };
@@ -29,6 +32,24 @@ pub fn workspace_plugins_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .join("plugins")
+}
+
+pub fn sample_png(width: u32, height: u32) -> Vec<u8> {
+    let mut png = Cursor::new(Vec::new());
+    DynamicImage::ImageRgb8(RgbImage::from_pixel(width, height, Rgb([20, 120, 220])))
+        .write_to(&mut png, ImageFormat::Png)
+        .unwrap();
+    png.into_inner()
+}
+
+pub fn id_of(value: &Value) -> String {
+    value["id"].as_str().unwrap().to_string()
+}
+
+pub async fn detail(app: &TestApp, id: &str) -> ItemDetail {
+    let response = app.get(&format!("/v1/items/{id}")).await;
+    assert_eq!(response.status, StatusCode::OK);
+    response.json()
 }
 
 pub fn multi_user_auth() -> TestPlugin {
@@ -277,6 +298,8 @@ return {
 pub struct TestAppBuilder {
     auth_plugin: String,
     plugins: Vec<TestPlugin>,
+    builtins: Vec<String>,
+    allow_private_ips: bool,
     env: HashMap<String, String>,
     worker: WorkerSettings,
     max_upload_bytes: usize,
@@ -292,6 +315,16 @@ impl TestAppBuilder {
 
     pub fn plugin(mut self, plugin: TestPlugin) -> Self {
         self.plugins.push(plugin);
+        self
+    }
+
+    pub fn builtin(mut self, id: &str) -> Self {
+        self.builtins.push(id.to_string());
+        self
+    }
+
+    pub const fn allow_private_ips(mut self) -> Self {
+        self.allow_private_ips = true;
         self
     }
 
@@ -324,6 +357,7 @@ impl TestAppBuilder {
         std::fs::create_dir_all(&plugin_root).unwrap();
 
         let mut enabled = vec![self.auth_plugin.clone()];
+        enabled.extend(self.builtins);
         for plugin in &self.plugins {
             let plugin_dir = plugin_root.join(plugin.id);
             std::fs::create_dir_all(&plugin_dir).unwrap();
@@ -350,6 +384,7 @@ impl TestAppBuilder {
                 plugin_dirs: vec![workspace_plugins_dir(), plugin_root],
                 enabled: Some(enabled),
                 target: PluginTarget::Server,
+                allow_private_ips: self.allow_private_ips,
                 ..RuntimeConfig::default()
             },
             host,
@@ -416,6 +451,8 @@ impl TestApp {
         TestAppBuilder {
             auth_plugin: "auth-none".to_string(),
             plugins: Vec::new(),
+            builtins: Vec::new(),
+            allow_private_ips: false,
             env: HashMap::new(),
             worker: WorkerSettings {
                 poll_interval_ms: 50,

@@ -9,6 +9,7 @@ use thiserror::Error;
 
 pub const DEFAULT_CONFIG_FILENAME: &str = "sinus.toml";
 pub const DEFAULT_MAX_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
+const DEFAULT_PIPELINE_PLUGINS: [&str; 1] = ["extractor-web"];
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -204,6 +205,22 @@ impl ServerConfig {
     }
 
     #[must_use]
+    pub fn effective_enabled_plugins(&self) -> Vec<String> {
+        if let Some(enabled) = &self.plugins.enabled {
+            return enabled.clone();
+        }
+        let auth_plugin = self.auth.plugin.as_str();
+        std::iter::once(auth_plugin)
+            .chain(
+                DEFAULT_PIPELINE_PLUGINS
+                    .into_iter()
+                    .filter(|id| *id != auth_plugin),
+            )
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[must_use]
     pub fn database_path(&self) -> PathBuf {
         self.server.data_dir.join("sinus.db")
     }
@@ -268,14 +285,14 @@ mod tests {
                 config.server.bind.to_string(),
                 config.auth.plugin.as_str(),
                 config.server.max_upload_bytes,
-                config.plugins.enabled.is_none(),
+                config.effective_enabled_plugins(),
                 config.worker,
             ),
             (
                 "127.0.0.1:7420".to_string(),
                 "auth-none",
                 DEFAULT_MAX_UPLOAD_BYTES,
-                true,
+                vec!["auth-none".to_string(), "extractor-web".to_string()],
                 WorkerSettings::default(),
             )
         );
@@ -316,17 +333,17 @@ mod tests {
         assert_eq!(
             (
                 config.server.bind.port(),
+                config.effective_enabled_plugins(),
                 config.server.data_dir,
                 config.auth.plugin,
-                config.plugins.enabled,
                 config.plugins.config["classifier-llm"]["model"].clone(),
                 config.worker.max_attempts,
             ),
             (
                 9000,
+                vec!["auth-token".to_string(), "classifier-llm".to_string()],
                 PathBuf::from("/srv/sinus"),
                 "auth-token".to_string(),
-                Some(vec!["auth-token".to_string(), "classifier-llm".to_string()]),
                 Value::String("qwen2.5:7b".into()),
                 5,
             )

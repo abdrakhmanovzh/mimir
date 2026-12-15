@@ -1,0 +1,32 @@
+{
+  "id": "extractor-web",
+  "name": "Web & Media Extractor",
+  "version": "0.1.0",
+  "target": "server",
+  "entry": "init.luau",
+  "priority": 80,
+  "hooks": ["item.extract"],
+  "permissions": ["items.read", "items.enrich", "blobs.read", "blobs.write", "network"],
+  "config_schema": {
+    "thumbnail_max_width": {
+      "type": "number",
+      "default": 512
+    },
+    "thumbnail_max_height": {
+      "type": "number",
+      "default": 512
+    },
+    "thumbnail_format": {
+      "type": "string",
+      "default": "webp"
+    },
+    "fetch_og_image": {
+      "type": "boolean",
+      "default": true
+    },
+    "max_extracted_chars": {
+      "type": "number",
+      "default": 100000
+    }
+  }
+}
