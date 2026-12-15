@@ -118,10 +118,11 @@ async fn run(args: CliArgs) -> Result<(), String> {
     }
 
     let host = Arc::new(ServerHostBridge::new(&stores));
+    let enabled = config.effective_enabled_plugins();
     let registry = PluginRegistry::load(
         RuntimeConfig {
             plugin_dirs: config.plugins.dirs,
-            enabled: config.plugins.enabled,
+            enabled: Some(enabled),
             target: PluginTarget::Server,
             plugin_configs: config.plugins.config,
             ..RuntimeConfig::default()

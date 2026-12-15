@@ -1,13 +1,11 @@
-use std::io::Cursor;
 use std::time::Duration;
 
 use crate::common::{
-    Part, TestApp, classify_plugin, extract_plugin, failing_plugin, flaky_plugin, ingest_plugin,
-    post_plugin, preview_plugin,
+    Part, TestApp, classify_plugin, detail, extract_plugin, failing_plugin, flaky_plugin, id_of,
+    ingest_plugin, post_plugin, preview_plugin, sample_png,
 };
 use axum::http::{StatusCode, header};
-use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
-use serde_json::{Value, json};
+use serde_json::json;
 use sinus_protocol::{BlobRole, ItemDetail, ItemStatus, ItemSummary, JobStage, Page, ServerEvent};
 use sinus_server::{WorkerSettings, run_startup_recovery, spawn_worker};
 use tokio::sync::broadcast::Receiver;
@@ -19,12 +17,6 @@ async fn full_pipeline_app() -> TestApp {
         .plugin(post_plugin())
         .build()
         .await
-}
-
-async fn detail(app: &TestApp, id: &str) -> ItemDetail {
-    let response = app.get(&format!("/v1/items/{id}")).await;
-    assert_eq!(response.status, StatusCode::OK);
-    response.json()
 }
 
 async fn counter(app: &TestApp, plugin: &str) -> f64 {
@@ -42,15 +34,8 @@ fn drain_events(rx: &mut Receiver<sinus_server::ScopedEvent>) -> Vec<ServerEvent
     out
 }
 
-fn id_of(value: &Value) -> String {
-    value["id"].as_str().unwrap().to_string()
-}
-
 async fn upload_png(app: &TestApp, width: u32, height: u32) -> String {
-    let mut png = Cursor::new(Vec::new());
-    DynamicImage::ImageRgb8(RgbImage::from_pixel(width, height, Rgb([20, 120, 220])))
-        .write_to(&mut png, ImageFormat::Png)
-        .unwrap();
+    let png = sample_png(width, height);
     let response = app
         .multipart(
             "/v1/items",
@@ -58,7 +43,7 @@ async fn upload_png(app: &TestApp, width: u32, height: u32) -> String {
                 name: "file",
                 filename: "shot.png",
                 content_type: "image/png",
-                bytes: png.get_ref(),
+                bytes: &png,
             }],
         )
         .await;

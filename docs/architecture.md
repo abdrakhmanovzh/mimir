@@ -489,7 +489,7 @@ All built-in plugins use the exact same `sinus-plugin-rt` interface as third-par
 
 ## 9. Configuration (`sinus.toml`)
 
-Running `sinus-server` with no config file works out of the box using local defaults. When customization is desired, `sinus.toml` configures storage, server binding, and plugins:
+Running `sinus-server` with no config file works out of the box using local defaults. When `[plugins].enabled` is omitted, only the configured auth plugin and `extractor-web` are enabled; every other plugin must be listed explicitly. When customization is desired, `sinus.toml` configures storage, server binding, and plugins:
 
 ```toml
 [server]
