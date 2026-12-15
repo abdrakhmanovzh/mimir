@@ -117,7 +117,7 @@ async fn run(args: CliArgs) -> Result<(), String> {
         );
     }
 
-    let host = Arc::new(ServerHostBridge::new(Arc::clone(&stores.kv)));
+    let host = Arc::new(ServerHostBridge::new(&stores));
     let registry = PluginRegistry::load(
         RuntimeConfig {
             plugin_dirs: config.plugins.dirs,

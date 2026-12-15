@@ -180,8 +180,7 @@ impl ServerBuilder {
         let blob_store: Arc<dyn BlobStore> =
             Arc::new(LocalFsBlobStore::new(dir.path().join("blobs")));
         let stores = Stores::from_sqlite(&db, blob_store);
-        let host =
-            Arc::new(ServerHostBridge::new(Arc::clone(&stores.kv)).with_env_overrides(self.env));
+        let host = Arc::new(ServerHostBridge::new(&stores).with_env_overrides(self.env));
         let registry = PluginRegistry::load(
             RuntimeConfig {
                 plugin_dirs: vec![workspace_plugins_dir(), plugin_root],

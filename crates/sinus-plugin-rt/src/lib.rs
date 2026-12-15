@@ -1,13 +1,20 @@
+mod bindings;
 pub mod error;
 pub mod host;
+pub mod html;
+pub mod http;
+pub mod image_ops;
 pub mod manifest;
 pub mod runtime;
 pub mod sdk;
 
 pub use error::{PluginError, PluginResult};
 pub use host::{
-    AuthRequest, DefaultHostBridge, EnrichmentOutput, HookContext, HostBridge, IngestDraft,
+    AuthRequest, BlobData, BlobWriteRequest, DefaultHostBridge, EnrichmentOutput, HookContext,
+    HostBridge, HttpPolicy, HttpRequest, HttpResponse, IngestDraft,
 };
+pub use html::HtmlExtract;
+pub use image_ops::{ImageInfo, ThumbnailFormat, ThumbnailOptions, ThumbnailResult};
 pub use manifest::{
     ConfigFieldSpec, ConfigFieldType, HookName, LoadedManifest, MANIFEST_FILENAME, Permission,
     PluginManifest, PluginTarget,
