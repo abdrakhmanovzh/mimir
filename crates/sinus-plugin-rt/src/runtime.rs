@@ -19,7 +19,9 @@ use crate::bindings::{
 };
 use crate::error::{PluginError, PluginResult};
 use crate::host::{AuthRequest, EnrichmentOutput, HookContext, HostBridge, IngestDraft};
-use crate::manifest::{HookName, LoadedManifest, MANIFEST_FILENAME, Permission, PluginTarget};
+use crate::manifest::{
+    EmbeddedPlugin, HookName, LoadedManifest, MANIFEST_FILENAME, Permission, PluginTarget,
+};
 
 const DEFAULT_MEMORY_LIMIT: usize = 32 * 1024 * 1024;
 const DEFAULT_SYNC_TIMEOUT: Duration = Duration::from_millis(200);
@@ -42,6 +44,7 @@ pub(crate) enum HostTrap {
 
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
+    pub embedded_plugins: Vec<EmbeddedPlugin>,
     pub plugin_dirs: Vec<PathBuf>,
     pub enabled: Option<Vec<String>>,
     pub target: PluginTarget,
@@ -58,6 +61,7 @@ pub struct RuntimeConfig {
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
+            embedded_plugins: Vec::new(),
             plugin_dirs: Vec::new(),
             enabled: None,
             target: PluginTarget::Server,
@@ -91,6 +95,13 @@ pub struct PluginRegistry {
 impl PluginRegistry {
     pub fn load(config: RuntimeConfig, host: Arc<dyn HostBridge>) -> PluginResult<Self> {
         let mut discovered: HashMap<String, LoadedManifest> = HashMap::new();
+
+        for plugin in &config.embedded_plugins {
+            let loaded = LoadedManifest::from_embedded(plugin)?;
+            if target_matches(loaded.manifest.target, config.target) {
+                discovered.insert(loaded.manifest.id.clone(), loaded);
+            }
+        }
 
         for dir in &config.plugin_dirs {
             if !dir.is_dir() {
@@ -126,8 +137,7 @@ impl PluginRegistry {
             };
 
             let source = if is_enabled {
-                std::fs::read_to_string(&loaded.entry_path)
-                    .map_err(|e| PluginError::Io(format!("{}: {e}", loaded.entry_path.display())))?
+                loaded.source.read()?
             } else {
                 String::new()
             };

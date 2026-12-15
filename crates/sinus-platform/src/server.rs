@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use reqwest::{Client, StatusCode};
@@ -50,6 +50,13 @@ impl ManagedServer {
     #[must_use]
     pub const fn is_owned(&self) -> bool {
         self.child.is_some()
+    }
+
+    pub async fn wait_exited(&mut self) -> Option<io::Result<ExitStatus>> {
+        let child = self.child.as_mut()?;
+        let status = child.wait().await;
+        self.child = None;
+        Some(status)
     }
 
     pub async fn shutdown(mut self) -> PlatformResult<()> {

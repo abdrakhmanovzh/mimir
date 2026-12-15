@@ -1,4 +1,5 @@
 mod auth;
+mod builtin;
 mod classifier;
 mod collections;
 mod common;

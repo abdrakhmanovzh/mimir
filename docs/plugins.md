@@ -37,7 +37,7 @@ The runtime never loads `sinus.luau`. **Do not write `require("sinus")`**: `requ
 
 - `[plugins].dirs` defaults to `["./plugins", "~/.config/sinus/plugins"]`. Relative paths resolve against the server's working directory, and missing directories are skipped.
 - Each direct subdirectory containing `sinus-plugin.json` is a plugin. Its identity is the manifest `id`, not the directory name.
-- Directories are scanned in the listed order, and subdirectories in sorted order. When two plugins share an `id`, **the last one found wins** and replaces the earlier one completely, including its permissions and defaults. To override a built-in plugin, put a plugin with the same `id` in a later directory.
+- Directories are scanned in the listed order, and subdirectories in sorted order. When two plugins share an `id`, **the last one found wins** and replaces the earlier one completely, including its permissions and defaults. The built-in plugins are embedded in `sinus-server` and load before any directory. To override one, put a plugin with the same `id` in any listed directory.
 - An invalid manifest stops the server from starting, even if that plugin is not enabled.
 - Plugins load once at startup. `plugins.hot_reload` is accepted but not supported by this build, so restart the server after every change.
 

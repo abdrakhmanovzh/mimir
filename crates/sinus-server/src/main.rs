@@ -7,7 +7,7 @@ use sinus_core::BlobStore;
 use sinus_plugin_rt::{PluginRegistry, PluginTarget, RuntimeConfig, generate_luau_sdk};
 use sinus_server::config::{expand_home, home_dir};
 use sinus_server::{
-    AppSettings, AppState, ServerConfig, ServerHostBridge, Stores, build_router,
+    AppSettings, AppState, ServerConfig, ServerHostBridge, Stores, build_router, bundled_plugins,
     run_startup_recovery, spawn_worker,
 };
 use sinus_storage::{LocalFsBlobStore, SqliteStorage};
@@ -138,6 +138,7 @@ async fn run(args: CliArgs) -> Result<(), String> {
     let enabled = config.effective_enabled_plugins();
     let registry = PluginRegistry::load(
         RuntimeConfig {
+            embedded_plugins: bundled_plugins(),
             plugin_dirs: config.plugins.dirs,
             enabled: Some(enabled),
             target: PluginTarget::Server,

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
@@ -162,11 +163,45 @@ const fn default_priority() -> i32 {
     100
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbeddedPlugin {
+    pub manifest_json: Cow<'static, str>,
+    pub source: Cow<'static, str>,
+}
+
+impl EmbeddedPlugin {
+    #[must_use]
+    pub fn new(
+        manifest_json: impl Into<Cow<'static, str>>,
+        source: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        Self {
+            manifest_json: manifest_json.into(),
+            source: source.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginSource {
+    Disk { dir: PathBuf, entry_path: PathBuf },
+    Embedded(Cow<'static, str>),
+}
+
+impl PluginSource {
+    pub fn read(&self) -> PluginResult<String> {
+        match self {
+            Self::Disk { entry_path, .. } => std::fs::read_to_string(entry_path)
+                .map_err(|e| PluginError::Io(format!("{}: {e}", entry_path.display()))),
+            Self::Embedded(source) => Ok(source.to_string()),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LoadedManifest {
     pub manifest: PluginManifest,
-    pub dir: PathBuf,
-    pub entry_path: PathBuf,
+    pub source: PluginSource,
     pub permissions: HashSet<Permission>,
     pub hooks: HashSet<HookName>,
 }
@@ -177,13 +212,7 @@ impl LoadedManifest {
         let raw = std::fs::read_to_string(&manifest_path)
             .map_err(|e| PluginError::Io(format!("{}: {e}", manifest_path.display())))?;
 
-        let manifest: PluginManifest =
-            serde_json::from_str(&raw).map_err(|e| PluginError::Manifest {
-                plugin: dir.display().to_string(),
-                message: e.to_string(),
-            })?;
-
-        validate_manifest(&manifest)?;
+        let manifest = parse_manifest(&raw, || dir.display().to_string())?;
 
         let entry_path = dir.join(&manifest.entry);
         if !entry_path.is_file() {
@@ -204,16 +233,32 @@ impl LoadedManifest {
             });
         }
 
-        let permissions: HashSet<Permission> = manifest.permissions.iter().copied().collect();
-        let hooks: HashSet<HookName> = manifest.hooks.iter().copied().collect();
-
-        Ok(Self {
+        Ok(Self::new(
             manifest,
-            dir: canon_dir,
-            entry_path: canon_entry,
+            PluginSource::Disk {
+                dir: canon_dir,
+                entry_path: canon_entry,
+            },
+        ))
+    }
+
+    pub fn from_embedded(plugin: &EmbeddedPlugin) -> PluginResult<Self> {
+        let manifest = parse_manifest(&plugin.manifest_json, || "embedded".to_string())?;
+        Ok(Self::new(
+            manifest,
+            PluginSource::Embedded(plugin.source.clone()),
+        ))
+    }
+
+    fn new(manifest: PluginManifest, source: PluginSource) -> Self {
+        let permissions = manifest.permissions.iter().copied().collect();
+        let hooks = manifest.hooks.iter().copied().collect();
+        Self {
+            manifest,
+            source,
             permissions,
             hooks,
-        })
+        }
     }
 
     #[must_use]
@@ -286,6 +331,15 @@ impl LoadedManifest {
                 .collect(),
         }
     }
+}
+
+fn parse_manifest(raw: &str, origin: impl FnOnce() -> String) -> PluginResult<PluginManifest> {
+    let manifest = serde_json::from_str(raw).map_err(|e| PluginError::Manifest {
+        plugin: origin(),
+        message: e.to_string(),
+    })?;
+    validate_manifest(&manifest)?;
+    Ok(manifest)
 }
 
 fn validate_manifest(manifest: &PluginManifest) -> PluginResult<()> {
