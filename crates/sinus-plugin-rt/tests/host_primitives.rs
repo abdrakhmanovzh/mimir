@@ -273,6 +273,18 @@ impl HostBridge for BlobHost {
     }
 }
 
+struct SecretHost;
+
+impl HostBridge for SecretHost {
+    fn env_var(&self, name: &str) -> Option<String> {
+        match name {
+            "LLM_KEY" => Some("sk-secret".into()),
+            "BLANK_KEY" => Some("  ".into()),
+            _ => None,
+        }
+    }
+}
+
 fn denied_permission(result: PluginResult<Value>) -> String {
     match result {
         Err(PluginError::PermissionDenied { permission, .. }) => permission,
@@ -288,7 +300,7 @@ fn runtime_message(result: PluginResult<Value>) -> String {
 }
 
 #[tokio::test]
-async fn permissions_gate_network_and_blob_apis() {
+async fn permissions_gate_network_blob_and_ai_apis() {
     let net_get = Probe::default()
         .run(r#"sinus.http.get("https://example.com")"#)
         .await;
@@ -307,11 +319,18 @@ async fn permissions_gate_network_and_blob_apis() {
     }
     .run(r#"sinus.blobs.write({ mime_type = "image/png", bytes = "x" })"#)
     .await;
+    let ai_call = Probe {
+        permissions: &["network", "env.read"],
+        ..Probe::default()
+    }
+    .run("sinus.ai.structured({})")
+    .await;
 
     assert_eq!(denied_permission(net_get), "network");
     assert_eq!(denied_permission(net_req), "network");
     assert_eq!(denied_permission(blob_read), "blobs.read");
     assert_eq!(denied_permission(blob_write), "blobs.write");
+    assert_eq!(denied_permission(ai_call), "ai.call");
 }
 
 #[tokio::test]
@@ -692,5 +711,99 @@ async fn image_and_blob_bindings_enforce_scope_reject_original_and_preserve_bina
     assert_eq!(
         (writes[0].1.width, writes[0].1.height),
         (Some(30), Some(15))
+    );
+}
+
+#[tokio::test]
+async fn ai_structured_guards_credentials_hosts_and_schemas_before_calling_out() {
+    let redirect_target = TestServer::start(vec![]).await;
+    let completion =
+        json!({ "choices": [{ "message": { "content": r#"{"kind":"note"}"# } }] }).to_string();
+    let server = TestServer::start(vec![
+        (
+            "/v1/chat/completions",
+            response("200 OK", &[], completion.as_bytes()),
+        ),
+        (
+            "/moved/chat/completions",
+            response(
+                "307 Temporary Redirect",
+                &[("Location", &redirect_target.url("/"))],
+                b"",
+            ),
+        ),
+        (
+            "/denied/chat/completions",
+            response(
+                "401 Unauthorized",
+                &[],
+                br#"{"error":{"message":"bad key sk-secret"}}"#,
+            ),
+        ),
+    ])
+    .await;
+    let call = async |allowed_host: &str, path: &str, api_key_env: &str, schema: &str| {
+        Probe {
+            permissions: &["ai.call"],
+            allowed_hosts: &[allowed_host],
+            host: Arc::new(SecretHost),
+            ..Probe::default()
+        }
+        .run(&format!(
+            r#"return {{ data = sinus.ai.structured({{
+                base_url = "{}", model = "m", prompt = "p",
+                api_key_env = "{api_key_env}", schema = {schema},
+            }}) }}"#,
+            server.url(path)
+        ))
+        .await
+    };
+    let valid = r#"{ kind = "string" }"#;
+
+    let rejected = [
+        (
+            "127.0.0.1",
+            "MISSING_KEY",
+            valid,
+            "missing api key in environment variable MISSING_KEY",
+        ),
+        (
+            "127.0.0.1",
+            "BLANK_KEY",
+            valid,
+            "missing api key in environment variable BLANK_KEY",
+        ),
+        (
+            "api.example.com",
+            "LLM_KEY",
+            valid,
+            "not in allowed_hosts: 127.0.0.1",
+        ),
+        ("127.0.0.1", "LLM_KEY", "{}", "invalid schema"),
+        (
+            "127.0.0.1",
+            "LLM_KEY",
+            r#"{ "string", kind = "string" }"#,
+            "invalid schema",
+        ),
+    ];
+    for (allowed_host, api_key_env, schema, expected) in rejected {
+        let message = runtime_message(call(allowed_host, "/v1", api_key_env, schema).await);
+        assert!(message.contains(expected), "{message} vs {expected}");
+    }
+    assert_eq!(server.requests(), Vec::<String>::new());
+
+    let output = call("127.0.0.1", "/v1/", "LLM_KEY", valid).await.unwrap();
+    assert_eq!(output, json!({ "kind": "note" }));
+    assert!(server.requests()[0].contains("authorization: bearer sk-secret"));
+
+    let redirected = runtime_message(call("127.0.0.1", "/moved", "LLM_KEY", valid).await);
+    assert!(redirected.contains("HTTP 307"), "{redirected}");
+    assert_eq!(redirect_target.requests(), Vec::<String>::new());
+
+    let denied = runtime_message(call("127.0.0.1", "/denied", "LLM_KEY", valid).await);
+    assert!(
+        denied.contains("HTTP 401: bad key [redacted]") && !denied.contains("sk-secret"),
+        "{denied}"
     );
 }

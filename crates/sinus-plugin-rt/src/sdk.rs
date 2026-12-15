@@ -105,6 +105,20 @@ export type HttpResponse = {
     body: string,
 }
 
+export type AiSchema = { [string]: any }
+
+export type AiStructuredOptions = {
+    base_url: string,
+    model: string,
+    prompt: string,
+    schema: AiSchema,
+    system: string?,
+    api_key_env: string?,
+    temperature: number?,
+    max_tokens: number?,
+    timeout_ms: number?,
+}
+
 export type HtmlExtract = {
     title: string?,
     description: string?,
@@ -173,6 +187,9 @@ export type SinusSdk = {
         get: (url: string, options: HttpOptions?) -> HttpResponse,
         head: (url: string, options: HttpOptions?) -> HttpResponse,
         request: (options: HttpRequestOptions) -> HttpResponse,
+    },
+    ai: {
+        structured: (options: AiStructuredOptions) -> { [string]: any },
     },
     html: {
         extract: (html: string, base_url: string?) -> HtmlExtract,

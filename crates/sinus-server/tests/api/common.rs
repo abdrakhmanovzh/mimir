@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,7 +9,7 @@ use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use bytes::Bytes;
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sinus_core::BlobStore;
 use sinus_plugin_rt::{PluginRegistry, PluginTarget, RuntimeConfig};
 use sinus_protocol::ItemDetail;
@@ -299,6 +299,7 @@ pub struct TestAppBuilder {
     auth_plugin: String,
     plugins: Vec<TestPlugin>,
     builtins: Vec<String>,
+    plugin_configs: BTreeMap<String, Map<String, Value>>,
     allow_private_ips: bool,
     env: HashMap<String, String>,
     worker: WorkerSettings,
@@ -320,6 +321,11 @@ impl TestAppBuilder {
 
     pub fn builtin(mut self, id: &str) -> Self {
         self.builtins.push(id.to_string());
+        self
+    }
+
+    pub fn plugin_config(mut self, id: &str, config: Map<String, Value>) -> Self {
+        self.plugin_configs.insert(id.to_string(), config);
         self
     }
 
@@ -384,6 +390,7 @@ impl TestAppBuilder {
                 plugin_dirs: vec![workspace_plugins_dir(), plugin_root],
                 enabled: Some(enabled),
                 target: PluginTarget::Server,
+                plugin_configs: self.plugin_configs,
                 allow_private_ips: self.allow_private_ips,
                 ..RuntimeConfig::default()
             },
@@ -452,6 +459,7 @@ impl TestApp {
             auth_plugin: "auth-none".to_string(),
             plugins: Vec::new(),
             builtins: Vec::new(),
+            plugin_configs: BTreeMap::new(),
             allow_private_ips: false,
             env: HashMap::new(),
             worker: WorkerSettings {

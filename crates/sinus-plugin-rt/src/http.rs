@@ -17,7 +17,7 @@ use url::{Host, Url};
 use crate::error::{PluginError, PluginResult};
 use crate::host::{HttpPolicy, HttpRequest, HttpResponse};
 
-const USER_AGENT: &str = concat!("sinus/", env!("CARGO_PKG_VERSION"));
+pub(crate) const USER_AGENT: &str = concat!("sinus/", env!("CARGO_PKG_VERSION"));
 
 const SUPPORTED_METHODS: [Method; 7] = [
     Method::GET,
@@ -49,7 +49,7 @@ const ENTITY_HEADERS: [HeaderName; 4] = [
 ];
 
 #[derive(Debug, Error)]
-enum HttpError {
+pub(crate) enum HttpError {
     #[error("unsupported http method: {0}")]
     UnsupportedMethod(String),
     #[error("invalid url: {0}")]
@@ -227,14 +227,22 @@ fn redirect_target(current: &Url, response: &Response) -> Result<Option<Url>, Ht
     Ok(Some(target))
 }
 
-async fn client_for(url: &Url, policy: &HttpPolicy) -> Result<Client, HttpError> {
+pub(crate) fn ensure_allowed_url<'a>(
+    url: &'a Url,
+    allowed_hosts: &[String],
+) -> Result<Host<&'a str>, HttpError> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err(HttpError::UnsupportedScheme(url.scheme().to_string()));
     }
     let host = url.host().ok_or(HttpError::MissingHost)?;
-    if !policy.allowed_hosts.is_empty() && !is_allowed_host(&host, &policy.allowed_hosts) {
+    if !allowed_hosts.is_empty() && !is_allowed_host(&host, allowed_hosts) {
         return Err(HttpError::HostNotAllowed(host.to_string()));
     }
+    Ok(host)
+}
+
+async fn client_for(url: &Url, policy: &HttpPolicy) -> Result<Client, HttpError> {
+    let host = ensure_allowed_url(url, &policy.allowed_hosts)?;
 
     let mut builder = Client::builder()
         .redirect(Policy::none())
@@ -358,20 +366,30 @@ fn matches_pattern(host: &Host<&str>, pattern: &str) -> bool {
     }
 }
 
-async fn read_response(
+async fn read_response(response: Response, max_bytes: usize) -> Result<HttpResponse, HttpError> {
+    let status = response.status().as_u16();
+    let url = response.url().to_string();
+    let headers = collect_headers(response.headers());
+    let body = read_body(response, max_bytes).await?;
+
+    Ok(HttpResponse {
+        status,
+        url,
+        headers,
+        body,
+    })
+}
+
+pub(crate) async fn read_body(
     mut response: Response,
     max_bytes: usize,
-) -> Result<HttpResponse, HttpError> {
+) -> Result<Vec<u8>, HttpError> {
     let advertised_too_large = response
         .content_length()
         .is_some_and(|length| usize::try_from(length).map_or(true, |length| length > max_bytes));
     if advertised_too_large {
         return Err(HttpError::BodyTooLarge(max_bytes));
     }
-
-    let status = response.status().as_u16();
-    let url = response.url().to_string();
-    let headers = collect_headers(response.headers());
 
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await? {
@@ -380,13 +398,7 @@ async fn read_response(
         }
         body.extend_from_slice(&chunk);
     }
-
-    Ok(HttpResponse {
-        status,
-        url,
-        headers,
-        body,
-    })
+    Ok(body)
 }
 
 fn collect_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
