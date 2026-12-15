@@ -1,3 +1,4 @@
+pub mod ai;
 mod bindings;
 pub mod error;
 pub mod host;
@@ -8,6 +9,7 @@ pub mod manifest;
 pub mod runtime;
 pub mod sdk;
 
+pub use ai::{AiPolicy, AiStructuredRequest, SchemaField, SchemaSpec};
 pub use error::{PluginError, PluginResult};
 pub use host::{
     AuthRequest, BlobData, BlobWriteRequest, DefaultHostBridge, EnrichmentOutput, HookContext,

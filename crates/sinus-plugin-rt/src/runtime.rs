@@ -14,7 +14,8 @@ use subtle::ConstantTimeEq;
 use thiserror::Error;
 
 use crate::bindings::{
-    HookScope, build_blobs_table, build_html_table, build_http_table, build_image_table,
+    HookScope, build_ai_table, build_blobs_table, build_html_table, build_http_table,
+    build_image_table,
 };
 use crate::error::{PluginError, PluginResult};
 use crate::host::{AuthRequest, EnrichmentOutput, HookContext, HostBridge, IngestDraft};
@@ -518,6 +519,10 @@ fn build_sinus_global(
     sinus.set(
         "http",
         build_http_table(lua, &plugin.loaded, host, config, scope.deadline)?,
+    )?;
+    sinus.set(
+        "ai",
+        build_ai_table(lua, &plugin.loaded, host, config, scope.deadline)?,
     )?;
     sinus.set("html", build_html_table(lua)?)?;
     sinus.set("image", build_image_table(lua)?)?;

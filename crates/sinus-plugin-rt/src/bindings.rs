@@ -2,9 +2,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use mlua::serde::DeserializeOptions;
 use mlua::{Lua, LuaSerdeExt, LuaString, Table, Value as LuaValue};
+use serde_json::Value;
 use sinus_protocol::BlobRole;
 
+use crate::ai::{AiPolicy, AiStructuredRequest, SchemaSpec};
 use crate::error::PluginError;
 use crate::host::{BlobWriteRequest, HostBridge, HttpPolicy, HttpRequest};
 use crate::html;
@@ -64,15 +67,7 @@ impl HttpBinding {
         options: Option<&Table>,
     ) -> mlua::Result<Table> {
         self.access.ensure()?;
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(mlua::Error::external(HostTrap::Timeout));
-        }
-
-        let timeout = optional_field::<u64>(options, "timeout_ms")?
-            .map_or(self.max_timeout, Duration::from_millis)
-            .min(self.max_timeout)
-            .min(remaining);
+        let timeout = clamped_timeout(options, self.max_timeout, self.deadline)?;
         let max_bytes = optional_field::<usize>(options, "max_bytes")?
             .map_or(self.max_bytes, |requested| requested.min(self.max_bytes));
         let request = HttpRequest {
@@ -148,6 +143,87 @@ pub fn build_http_table(
     })?;
     table.set("request", request_fn)?;
 
+    Ok(table)
+}
+
+struct AiBinding {
+    access: Access,
+    host: Arc<dyn HostBridge>,
+    policy: AiPolicy,
+    max_timeout: Duration,
+    deadline: Instant,
+}
+
+impl AiBinding {
+    async fn structured(&self, lua: &Lua, options: &Table) -> mlua::Result<LuaValue> {
+        self.access.ensure()?;
+        let request = AiStructuredRequest {
+            base_url: options.get("base_url")?,
+            model: options.get("model")?,
+            api_key: self.resolve_api_key(options.get("api_key_env")?)?,
+            system: options.get("system")?,
+            prompt: options.get("prompt")?,
+            schema: schema_spec(lua, options.get("schema")?)?,
+            temperature: options.get("temperature")?,
+            max_tokens: options.get("max_tokens")?,
+            timeout: clamped_timeout(Some(options), self.max_timeout, self.deadline)?,
+        };
+        let output = self
+            .host
+            .ai_structured(request, &self.policy)
+            .await
+            .map_err(|e| host_error(&e))?;
+        lua.to_value_with(&output, lua_serialize_options())
+    }
+
+    fn resolve_api_key(&self, env_name: Option<String>) -> mlua::Result<Option<String>> {
+        let env_name = env_name.unwrap_or_default();
+        let env_name = env_name.trim();
+        if env_name.is_empty() {
+            return Ok(None);
+        }
+        let secret = self.host.env_var(env_name).unwrap_or_default();
+        let secret = secret.trim();
+        if secret.is_empty() {
+            return Err(mlua::Error::RuntimeError(format!(
+                "missing api key in environment variable {env_name}"
+            )));
+        }
+        Ok(Some(secret.to_string()))
+    }
+}
+
+fn schema_spec(lua: &Lua, schema: LuaValue) -> mlua::Result<SchemaSpec> {
+    let options = DeserializeOptions::new().detect_mixed_tables(true);
+    let raw: Value = lua
+        .from_value_with(schema, options)
+        .map_err(|e| mlua::Error::RuntimeError(format!("invalid schema: {e}")))?;
+    SchemaSpec::parse(&raw).map_err(|e| host_error(&e))
+}
+
+pub fn build_ai_table(
+    lua: &Lua,
+    manifest: &LoadedManifest,
+    host: &Arc<dyn HostBridge>,
+    config: &RuntimeConfig,
+    deadline: Instant,
+) -> mlua::Result<Table> {
+    let binding = Arc::new(AiBinding {
+        access: Access::of(manifest, Permission::AiCall),
+        host: Arc::clone(host),
+        policy: AiPolicy {
+            allowed_hosts: manifest.manifest.allowed_hosts.clone(),
+            max_response_bytes: config.http_max_response_bytes,
+        },
+        max_timeout: config.async_timeout,
+        deadline,
+    });
+    let table = lua.create_table()?;
+    let structured_fn = lua.create_async_function(move |lua, options: Table| {
+        let binding = Arc::clone(&binding);
+        async move { binding.structured(&lua, &options).await }
+    })?;
+    table.set("structured", structured_fn)?;
     Ok(table)
 }
 
@@ -303,6 +379,21 @@ fn derived_blob_role(raw: Option<String>) -> mlua::Result<BlobRole> {
             "unknown blob role: {raw}"
         ))),
     }
+}
+
+fn clamped_timeout(
+    options: Option<&Table>,
+    max_timeout: Duration,
+    deadline: Instant,
+) -> mlua::Result<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(mlua::Error::external(HostTrap::Timeout));
+    }
+    Ok(optional_field::<u64>(options, "timeout_ms")?
+        .map_or(max_timeout, Duration::from_millis)
+        .min(max_timeout)
+        .min(remaining))
 }
 
 fn optional_field<T: mlua::FromLua>(
