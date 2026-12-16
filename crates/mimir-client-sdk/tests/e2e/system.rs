@@ -1,7 +1,10 @@
-use mimir_client_sdk::protocol::{Actor, ActorRole};
-use mimir_client_sdk::{ClientAuth, ClientConfig, ClientError, MimirClient};
+use std::time::Duration;
 
-use crate::common::{API_TOKEN, LiveServer};
+use mimir_client_sdk::protocol::{Actor, ActorRole, PluginActionResponse};
+use mimir_client_sdk::{ClientAuth, ClientConfig, ClientError, MimirClient};
+use serde_json::{Value, json};
+
+use crate::common::{API_TOKEN, LiveServer, action_plugin, create_text};
 
 async fn token_server() -> LiveServer {
     LiveServer::builder()
@@ -114,4 +117,52 @@ async fn base_url_with_path_prefix_reports_route_not_found() {
     let err = client.health().await.unwrap_err();
 
     assert!(err.is_not_found(), "unexpected: {err:?}");
+}
+
+#[tokio::test]
+async fn run_plugin_action_round_trips_input_and_encodes_path_segments() {
+    let server = LiveServer::builder().plugin(action_plugin()).start().await;
+    let client = server.client();
+    create_text(&client, "quokka sighting").await;
+    create_text(&client, "grocery list").await;
+
+    let action = "count/all items?";
+    let response = client
+        .run_plugin_action("test-action", action, &json!({ "q": "quokka" }))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        response,
+        PluginActionResponse {
+            plugin_id: "test-action".to_string(),
+            action: action.to_string(),
+            result: json!({ "action": action, "found": 1 }),
+        }
+    );
+    let missing = client
+        .run_plugin_action("not-installed", "count", &Value::Null)
+        .await
+        .unwrap_err();
+    assert!(missing.is_not_found(), "unexpected: {missing:?}");
+    for (plugin_id, action) in [("..", "count"), ("", "count"), ("test-action", "..")] {
+        let err = client
+            .run_plugin_action(plugin_id, action, &Value::Null)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ClientError::InvalidPathSegment(_)),
+            "unexpected: {err:?}"
+        );
+    }
+
+    let hasty = MimirClient::new(
+        ClientConfig::new(server.url()).with_request_timeout(Duration::from_nanos(1)),
+    )
+    .unwrap();
+    assert!(hasty.list_plugins().await.is_err());
+    hasty
+        .run_plugin_action("test-action", "count", &json!({ "q": "quokka" }))
+        .await
+        .unwrap();
 }

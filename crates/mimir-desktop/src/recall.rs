@@ -2,13 +2,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::Image;
-use mimir_platform::Clipboard;
+use mimir_platform::{AiClassifierSettings, Clipboard};
 use mimir_plugin_rt::PluginPreview;
 use mimir_protocol::{CollectionSummary, ItemDetail, ItemSummary, UpdateItemRequest};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::capture::Capture;
 use crate::error::{DesktopError, DesktopResult};
+use crate::garden::GardenProposal;
 use crate::plugins::ClientPlugins;
 
 mod actions;
@@ -123,7 +124,7 @@ pub enum RecallCommand {
     CancelDelete,
 }
 
-type Reply = oneshot::Sender<DesktopResult<()>>;
+type Reply<T = ()> = oneshot::Sender<DesktopResult<T>>;
 
 #[derive(Debug)]
 enum Message {
@@ -136,6 +137,23 @@ enum Message {
         item_id: String,
         request: UpdateItemRequest,
         reply: Reply,
+    },
+    Garden(GardenRequest),
+}
+
+#[derive(Debug)]
+enum GardenRequest {
+    Propose {
+        taxonomy: Box<AiClassifierSettings>,
+        reply: Reply<GardenProposal>,
+    },
+    CreateCollections {
+        names: Vec<String>,
+        reply: Reply<usize>,
+    },
+    Reprocess {
+        item_ids: Vec<String>,
+        reply: Reply<usize>,
     },
 }
 
@@ -173,6 +191,40 @@ impl RecallHandle {
         confirmed(outcome)
     }
 
+    pub fn garden_propose(
+        &self,
+        taxonomy: AiClassifierSettings,
+    ) -> impl Future<Output = DesktopResult<GardenProposal>> + Send + use<> {
+        let (reply, outcome) = oneshot::channel();
+        let taxonomy = Box::new(taxonomy);
+        self.post(Message::Garden(GardenRequest::Propose { taxonomy, reply }));
+        confirmed(outcome)
+    }
+
+    pub fn garden_apply_collections(
+        &self,
+        names: Vec<String>,
+    ) -> impl Future<Output = DesktopResult<usize>> + Send + use<> {
+        let (reply, outcome) = oneshot::channel();
+        self.post(Message::Garden(GardenRequest::CreateCollections {
+            names,
+            reply,
+        }));
+        confirmed(outcome)
+    }
+
+    pub fn reprocess_items(
+        &self,
+        item_ids: Vec<String>,
+    ) -> impl Future<Output = DesktopResult<usize>> + Send + use<> {
+        let (reply, outcome) = oneshot::channel();
+        self.post(Message::Garden(GardenRequest::Reprocess {
+            item_ids,
+            reply,
+        }));
+        confirmed(outcome)
+    }
+
     #[must_use]
     pub fn state(&self) -> RecallState {
         self.state.borrow().clone()
@@ -190,7 +242,7 @@ impl RecallHandle {
     }
 }
 
-async fn confirmed(outcome: oneshot::Receiver<DesktopResult<()>>) -> DesktopResult<()> {
+async fn confirmed<T>(outcome: oneshot::Receiver<DesktopResult<T>>) -> DesktopResult<T> {
     outcome.await.unwrap_or(Err(DesktopError::Interrupted))
 }
 

@@ -55,6 +55,10 @@
     "tags": {
       "type": "string_array",
       "default": ["rust", "ai", "web", "linux", "docs", "tutorial", "tool", "idea", "quote", "bug", "receipt", "todo", "design", "reading", "security", "database", "cli", "api", "ui", "video"]
+    },
+    "tag_descriptions": {
+      "type": "object",
+      "default": {}
     }
   }
 }

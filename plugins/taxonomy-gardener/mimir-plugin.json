@@ -1,0 +1,36 @@
+{
+  "id": "taxonomy-gardener",
+  "name": "System 2 Taxonomy Gardener",
+  "version": "0.1.0",
+  "target": "server",
+  "entry": "init.luau",
+  "priority": 60,
+  "hooks": ["plugin.action"],
+  "permissions": ["items.read", "env.read", "network", "network.local"],
+  "config_schema": {
+    "base_url": {
+      "type": "string",
+      "default": "https://generativelanguage.googleapis.com/v1beta/openai"
+    },
+    "model": {
+      "type": "string",
+      "default": "gemini-2.5-flash"
+    },
+    "api_key": {
+      "type": "string",
+      "default": ""
+    },
+    "api_key_env": {
+      "type": "string",
+      "default": ""
+    },
+    "timeout_ms": {
+      "type": "number",
+      "default": 60000
+    },
+    "max_items": {
+      "type": "number",
+      "default": 40
+    }
+  }
+}

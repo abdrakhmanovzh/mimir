@@ -7,6 +7,7 @@ mod system;
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{delete, get, post};
+use serde::de::DeserializeOwned;
 use tower_http::trace::TraceLayer;
 
 use crate::error::ApiError;
@@ -19,6 +20,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/health", get(system::health))
         .route("/v1/me", get(system::me))
         .route("/v1/plugins", get(system::plugins))
+        .route(
+            "/v1/plugins/{id}/actions/{action}",
+            post(system::plugin_action),
+        )
         .route("/v1/events", get(events::stream))
         .route("/v1/items", post(items::create).get(items::list))
         .route(
@@ -46,6 +51,14 @@ pub fn build_router(state: AppState) -> Router {
         .layer(DefaultBodyLimit::max(body_limit))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+fn optional_json<T: DeserializeOwned + Default>(body: &[u8], subject: &str) -> Result<T, ApiError> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(body)
+        .map_err(|e| ApiError::bad_request(format!("invalid {subject}: {e}")))
 }
 
 async fn fallback() -> ApiError {

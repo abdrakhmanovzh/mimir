@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use mimir_protocol::{
     Actor, AddCollectionItemRequest, CollectionSummary, CreateCollectionRequest, CreateItemRequest,
-    HealthResponse, ItemDetail, ItemSummary, Page, PluginInfo, ReprocessRequest,
-    UpdateCollectionRequest, UpdateItemRequest,
+    HealthResponse, ItemDetail, ItemSummary, Page, PluginActionRequest, PluginActionResponse,
+    PluginInfo, ReprocessRequest, UpdateCollectionRequest, UpdateItemRequest,
 };
 use reqwest::header::{
     ACCEPT, CONTENT_DISPOSITION, CONTENT_TYPE, ETAG, HeaderMap, HeaderValue, IF_NONE_MATCH,
@@ -25,6 +25,7 @@ use crate::types::{
 const EVENT_STREAM_MIME: &str = "text/event-stream";
 const JSON_MIME: &str = "application/json";
 const DEFAULT_BLOB_MIME: &str = "application/octet-stream";
+const MIN_ACTION_TIMEOUT: Duration = Duration::from_secs(95);
 
 #[derive(Clone)]
 pub struct MimirClient {
@@ -102,6 +103,22 @@ impl MimirClient {
     pub async fn list_plugins(&self) -> ClientResult<Vec<PluginInfo>> {
         let url = self.endpoint(&["v1", "plugins"])?;
         send_json(self.request(Method::GET, url)).await
+    }
+
+    pub async fn run_plugin_action(
+        &self,
+        plugin_id: &str,
+        action: &str,
+        input: &serde_json::Value,
+    ) -> ClientResult<PluginActionResponse> {
+        let url = self.endpoint(&["v1", "plugins", plugin_id, "actions", action])?;
+        let body = PluginActionRequest {
+            input: input.clone(),
+        };
+        let request = self
+            .request(Method::POST, url)
+            .timeout(self.request_timeout.max(MIN_ACTION_TIMEOUT));
+        send_json(request.json(&body)).await
     }
 
     pub async fn create_item(&self, req: &CreateItemRequest) -> ClientResult<ItemDetail> {

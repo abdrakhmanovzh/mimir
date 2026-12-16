@@ -6,8 +6,14 @@ use bytes::Bytes;
 use mimir_core::{
     BlobStore, CoreError, CoreResult, ItemPatch, ItemStore, NewBlob, PluginKvStore, new_id,
 };
-use mimir_plugin_rt::{BlobData, BlobWriteRequest, HostBridge, PluginError, PluginResult};
-use mimir_protocol::{BlobRole, BlobSummary, PatchField};
+use mimir_plugin_rt::{
+    BlobData, BlobWriteRequest, HostBridge, ItemsSearchRequest, MAX_ITEMS_SEARCH_LIMIT,
+    PluginError, PluginResult,
+};
+use mimir_protocol::{
+    BlobRole, BlobSummary, ItemDetail, ItemSummary, Page, PatchField, SearchQuery,
+    parse_search_query,
+};
 use mimir_storage::{sha256_hex, storage_key_for_sha};
 use serde_json::Value;
 
@@ -163,6 +169,29 @@ impl HostBridge for ServerHostBridge {
 
     async fn blob_write(&self, owner_id: &str, req: BlobWriteRequest) -> PluginResult<BlobSummary> {
         self.store_derived_blob(owner_id, req)
+            .await
+            .map_err(|e| PluginError::Host(e.to_string()))
+    }
+
+    async fn items_search(
+        &self,
+        owner_id: &str,
+        req: ItemsSearchRequest,
+    ) -> PluginResult<Page<ItemSummary>> {
+        let query = SearchQuery {
+            cursor: req.cursor.filter(|cursor| !cursor.is_empty()),
+            limit: Some(req.limit.clamp(1, MAX_ITEMS_SEARCH_LIMIT)),
+            ..parse_search_query(&req.query)
+        };
+        self.items
+            .search(owner_id, query)
+            .await
+            .map_err(|e| PluginError::Host(e.to_string()))
+    }
+
+    async fn items_get(&self, owner_id: &str, item_id: &str) -> PluginResult<Option<ItemDetail>> {
+        self.items
+            .get_item(owner_id, item_id)
             .await
             .map_err(|e| PluginError::Host(e.to_string()))
     }

@@ -15,6 +15,7 @@ use serde::Deserialize;
 use crate::auth::AuthenticatedActor;
 use crate::error::ApiError;
 use crate::pipeline::{enqueue_stage, first_stage};
+use crate::routes::optional_json;
 use crate::state::AppState;
 use crate::time::now_ms;
 
@@ -494,12 +495,7 @@ pub async fn reprocess(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<(StatusCode, Json<ItemSummary>), ApiError> {
-    let request: ReprocessRequest = if body.iter().all(u8::is_ascii_whitespace) {
-        ReprocessRequest::default()
-    } else {
-        serde_json::from_slice(&body)
-            .map_err(|e| ApiError::bad_request(format!("invalid reprocess request: {e}")))?
-    };
+    let request: ReprocessRequest = optional_json(&body, "reprocess request")?;
 
     if state.items.get_item(&actor.id, &id).await?.is_none() {
         return Err(ApiError::not_found(format!("item {id}")));

@@ -12,7 +12,7 @@ impl Launcher {
         match self.mode {
             Mode::Recall | Mode::Profiles(_) => self.open_ai_form(cx),
             Mode::AiForm(_) => self.leave_ai_form(cx),
-            Mode::Capture(_) | Mode::Edit(_) | Mode::ProfileForm(_) => return,
+            Mode::Capture(_) | Mode::Edit(_) | Mode::ProfileForm(_) | Mode::Gardener(_) => return,
         }
         window.focus(&self.focus_handle(cx), cx);
     }

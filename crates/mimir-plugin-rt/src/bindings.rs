@@ -9,7 +9,10 @@ use mlua::{Lua, LuaSerdeExt, LuaString, Table, Value as LuaValue};
 use serde_json::Value;
 
 use crate::error::PluginError;
-use crate::host::{BlobWriteRequest, HostBridge, HttpPolicy, HttpRequest};
+use crate::host::{
+    BlobWriteRequest, DEFAULT_ITEMS_SEARCH_LIMIT, HostBridge, HttpPolicy, HttpRequest,
+    ItemsSearchRequest, MAX_ITEMS_SEARCH_LIMIT,
+};
 use crate::html;
 use crate::image_ops::{
     self, DEFAULT_THUMBNAIL_DIMENSION, MAX_THUMBNAIL_DIMENSION, ThumbnailFormat, ThumbnailOptions,
@@ -22,6 +25,7 @@ pub struct HookScope<'a> {
     pub owner_id: Option<&'a str>,
     pub item_id: Option<&'a str>,
     pub deadline: Instant,
+    pub http_timeout: Duration,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -102,7 +106,7 @@ pub fn build_http_table(
     manifest: &LoadedManifest,
     host: &Arc<dyn HostBridge>,
     config: &RuntimeConfig,
-    deadline: Instant,
+    scope: HookScope<'_>,
 ) -> mlua::Result<Table> {
     let is_local_allowed = manifest.has_permission(Permission::NetworkLocal);
     let access = if is_local_allowed {
@@ -118,9 +122,9 @@ pub fn build_http_table(
             max_redirects: config.http_max_redirects,
             allow_private_ips: is_local_allowed,
         },
-        max_timeout: config.http_timeout,
+        max_timeout: scope.http_timeout,
         max_bytes: config.http_max_response_bytes,
-        deadline,
+        deadline: scope.deadline,
     });
     let table = lua.create_table()?;
 
@@ -308,6 +312,66 @@ pub fn build_blobs_table(
     table.set("read", read_fn)?;
     table.set("write", write_fn)?;
     Ok(table)
+}
+
+pub fn build_items_table(
+    lua: &Lua,
+    manifest: &LoadedManifest,
+    host: &Arc<dyn HostBridge>,
+    scope: HookScope<'_>,
+) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    let access = Access::of(manifest, Permission::ItemsRead);
+    let owner_id: Option<Arc<str>> = scope.owner_id.map(Arc::from);
+
+    let search_host = Arc::clone(host);
+    let search_owner = owner_id.clone();
+    let search_fn = lua.create_async_function(move |lua, options: Option<Table>| {
+        let host = Arc::clone(&search_host);
+        let owner_id = search_owner.clone();
+        async move {
+            access.ensure()?;
+            let owner_id = require_scope(owner_id, "items.search requires an owner scope")?;
+            let request = items_search_request(options.as_ref())?;
+            let page = host
+                .items_search(&owner_id, request)
+                .await
+                .map_err(|e| host_error(&e))?;
+            lua.to_value_with(&page, lua_serialize_options())
+        }
+    })?;
+
+    let get_host = Arc::clone(host);
+    let get_fn = lua.create_async_function(move |lua, item_id: String| {
+        let host = Arc::clone(&get_host);
+        let owner_id = owner_id.clone();
+        async move {
+            access.ensure()?;
+            let owner_id = require_scope(owner_id, "items.get requires an owner scope")?;
+            let item = host
+                .items_get(&owner_id, &item_id)
+                .await
+                .map_err(|e| host_error(&e))?;
+            item.map_or(Ok(LuaValue::Nil), |item| {
+                lua.to_value_with(&item, lua_serialize_options())
+            })
+        }
+    })?;
+
+    table.set("search", search_fn)?;
+    table.set("get", get_fn)?;
+    Ok(table)
+}
+
+fn items_search_request(options: Option<&Table>) -> mlua::Result<ItemsSearchRequest> {
+    let limit = optional_field::<i64>(options, "limit")?
+        .unwrap_or_else(|| i64::from(DEFAULT_ITEMS_SEARCH_LIMIT))
+        .clamp(1, i64::from(MAX_ITEMS_SEARCH_LIMIT));
+    Ok(ItemsSearchRequest {
+        query: optional_field(options, "q")?.unwrap_or_default(),
+        limit: u32::try_from(limit).unwrap_or(MAX_ITEMS_SEARCH_LIMIT),
+        cursor: optional_field(options, "cursor")?,
+    })
 }
 
 fn require_scope(scope: Option<Arc<str>>, message: &str) -> mlua::Result<Arc<str>> {

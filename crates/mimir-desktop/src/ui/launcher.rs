@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    App, Context, Entity, ExternalPaths, FocusHandle, Focusable, KeyBinding, ScrollHandle,
+    App, Context, Div, Entity, ExternalPaths, FocusHandle, Focusable, KeyBinding, ScrollHandle,
     ScrollStrategy, Task, UniformListScrollHandle, Window, actions, div, point, prelude::*, px,
     rgb,
 };
@@ -13,6 +13,7 @@ use super::capture_form::{CaptureForm, Phase};
 use super::edit_form::EditForm;
 use super::footer::Footer;
 use super::form::{CHOICE_KEY_CONTEXT, focus_neighbor};
+use super::gardener::{GardenerModal, REVIEW_KEY_CONTEXT};
 use super::preview::{self, RecentImages};
 use super::profile_form::ProfileForm;
 use super::profiles::{PICKER_KEY_CONTEXT, ProfilePicker};
@@ -23,10 +24,11 @@ use crate::capture::{CaptureDraft, CaptureSeed};
 use crate::error::DesktopResult;
 use crate::palette::{CommandEffect, PaletteHandle, PaletteState, command_input};
 use crate::profile::ProfileSummary;
-use crate::recall::{RecallCommand, RecallHandle, RecallState, Toast, Tone};
+use crate::recall::{ConnectionStatus, RecallCommand, RecallHandle, RecallState, Toast, Tone};
 use crate::services::{ProfileSwitcher, WindowCommand, WindowRequests};
 
 mod ai_flow;
+mod gardener_flow;
 mod profile_flow;
 
 const KEY_CONTEXT: &str = "Launcher";
@@ -42,6 +44,7 @@ actions!(
         CaptureScreenshot,
         ConfigureAi,
         Confirm,
+        ConfirmAndRun,
         Copy,
         Delete,
         Dismiss,
@@ -50,6 +53,7 @@ actions!(
         FocusPrevious,
         NewProfile,
         NextChoice,
+        OpenGardener,
         OpenUrl,
         PreviousChoice,
         Quit,
@@ -58,10 +62,11 @@ actions!(
         SelectPrevious,
         TestConnection,
         ToggleProfiles,
+        ToggleSuggestion,
     ]
 );
 
-pub fn key_bindings() -> [KeyBinding; 24] {
+pub fn key_bindings() -> [KeyBinding; 27] {
     let context = Some(KEY_CONTEXT);
     let choice = Some(CHOICE_KEY_CONTEXT);
     [
@@ -69,7 +74,9 @@ pub fn key_bindings() -> [KeyBinding; 24] {
         KeyBinding::new("ctrl-shift-v", CaptureClipboard, context),
         KeyBinding::new("ctrl-shift-s", CaptureScreenshot, context),
         KeyBinding::new("ctrl-shift-a", ConfigureAi, context),
+        KeyBinding::new("ctrl-shift-g", OpenGardener, context),
         KeyBinding::new("enter", Confirm, context),
+        KeyBinding::new("ctrl-enter", ConfirmAndRun, context),
         KeyBinding::new("ctrl-c", Copy, context),
         KeyBinding::new("ctrl-d", Delete, context),
         KeyBinding::new("escape", Dismiss, context),
@@ -86,6 +93,7 @@ pub fn key_bindings() -> [KeyBinding; 24] {
         KeyBinding::new("ctrl-t", TestConnection, context),
         KeyBinding::new("ctrl-shift-p", ToggleProfiles, context),
         KeyBinding::new("ctrl-n", NewProfile, Some(PICKER_KEY_CONTEXT)),
+        KeyBinding::new("space", ToggleSuggestion, Some(REVIEW_KEY_CONTEXT)),
         KeyBinding::new("right", NextChoice, choice),
         KeyBinding::new("space", NextChoice, choice),
         KeyBinding::new("left", PreviousChoice, choice),
@@ -99,6 +107,7 @@ enum Mode {
     Profiles(ProfilePicker),
     ProfileForm(Box<ProfileForm>),
     AiForm(Box<AiForm>),
+    Gardener(Box<GardenerModal>),
 }
 
 pub struct Launcher {
@@ -281,6 +290,7 @@ impl Launcher {
             CommandEffect::Recall(command) => self.recall.send(command),
             CommandEffect::PickProfile => self.pick_profile(cx),
             CommandEffect::ConfigureAi => self.open_ai_form(cx),
+            CommandEffect::OpenGardener => self.open_gardener(cx),
             CommandEffect::Capture(seed) => self.begin_capture(seed, false, cx),
         }
     }
@@ -343,6 +353,11 @@ impl Launcher {
                 self.set_mode(Mode::Recall, cx);
             }
         }
+        if state.connection != self.state.connection
+            && let ConnectionStatus::Error(reason) = &state.connection
+        {
+            self.fail_garden_review(reason);
+        }
         if state.toast != self.state.toast
             && let Some(toast) = state.toast.clone()
         {
@@ -385,7 +400,11 @@ impl Launcher {
                 cx.notify();
             }
             Mode::ProfileForm(_) => self.leave_profile_form(cx),
-            Mode::Capture(_) | Mode::Edit(_) | Mode::Profiles(_) | Mode::AiForm(_) => {
+            Mode::Capture(_)
+            | Mode::Edit(_)
+            | Mode::Profiles(_)
+            | Mode::AiForm(_)
+            | Mode::Gardener(_) => {
                 self.enter_mode(Mode::Recall, window, cx);
             }
             Mode::Recall if self.state.pending_delete.is_some() => {
@@ -413,6 +432,7 @@ impl Launcher {
             }
             Mode::ProfileForm(_) => self.save_profile(cx),
             Mode::AiForm(_) => self.save_ai_form(cx),
+            Mode::Gardener(_) => self.confirm_gardener(false, cx),
         }
     }
 
@@ -438,6 +458,14 @@ impl Launcher {
         }
     }
 
+    fn reprocess(&mut self, _: &Reprocess, _: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.mode, Mode::Gardener(_)) {
+            self.rerun_gardener(cx);
+        } else {
+            self.recall_action(RecallCommand::Reprocess, cx);
+        }
+    }
+
     fn move_selection(&mut self, step: isize, command: RecallCommand, cx: &mut Context<Self>) {
         let shows_commands = self.shows_commands(cx);
         match &mut self.mode {
@@ -448,6 +476,12 @@ impl Launcher {
                 let last = self.profile_list.len().saturating_sub(1);
                 picker.select(picker.selected().saturating_add_signed(step).min(last));
                 cx.notify();
+            }
+            Mode::Gardener(modal) => {
+                if let GardenerModal::Review(review) = modal.as_mut() {
+                    review.move_cursor(step);
+                    cx.notify();
+                }
             }
             Mode::Capture(_) | Mode::Edit(_) | Mode::ProfileForm(_) | Mode::AiForm(_) => {}
         }
@@ -472,6 +506,7 @@ impl Launcher {
             Mode::Edit(form) => handles(form.inputs()),
             Mode::ProfileForm(form) => form.focus_targets(cx),
             Mode::AiForm(form) => form.focus_targets(cx),
+            Mode::Gardener(modal) => modal.focus_targets(cx),
             Mode::Profiles(_) => return,
         };
         let steps = if is_forward { 1 } else { targets.len() - 1 };
@@ -628,6 +663,7 @@ impl Launcher {
                 "Enter Save · Ctrl+T Test · Tab Next field · ←→ Choose · Esc Back"
             }
             Mode::AiForm(_) => "Enter Save · Tab Next field · ←→ Choose · Esc Cancel",
+            Mode::Gardener(modal) => modal.hints(),
         }
     }
 
@@ -674,6 +710,19 @@ impl Launcher {
             )
     }
 
+    fn render_overlay(&self, window: &Window, cx: &Context<Self>) -> Option<Div> {
+        match &self.mode {
+            Mode::Recall | Mode::Capture(_) => None,
+            Mode::Edit(form) => Some(form.render(window, cx)),
+            Mode::Profiles(picker) => {
+                Some(picker.render(&self.profile_list, &self.state.profile, cx))
+            }
+            Mode::ProfileForm(form) => Some(form.render(window, cx)),
+            Mode::AiForm(form) => Some(form.render(window, cx)),
+            Mode::Gardener(modal) => Some(modal.render(window, cx)),
+        }
+    }
+
     fn sync_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if mem::take(&mut self.has_stale_images) {
             self.images.clear(window, cx);
@@ -684,7 +733,8 @@ impl Launcher {
             | Mode::Edit(_)
             | Mode::Profiles(_)
             | Mode::ProfileForm(_)
-            | Mode::AiForm(_) => self.state.preview.ready(),
+            | Mode::AiForm(_)
+            | Mode::Gardener(_) => self.state.preview.ready(),
         };
         if let Some(image) = image {
             self.images.retain(image, window, cx);
@@ -706,6 +756,7 @@ impl Focusable for Launcher {
             Mode::Profiles(picker) => picker.focus.clone(),
             Mode::ProfileForm(form) => form.initial_input().focus_handle(cx),
             Mode::AiForm(form) => form.initial_focus().clone(),
+            Mode::Gardener(modal) => modal.initial_focus(),
         }
     }
 }
@@ -729,17 +780,10 @@ impl Render for Launcher {
             | Mode::Edit(_)
             | Mode::Profiles(_)
             | Mode::ProfileForm(_)
-            | Mode::AiForm(_) => self.render_vault(cx).into_any_element(),
+            | Mode::AiForm(_)
+            | Mode::Gardener(_) => self.render_vault(cx).into_any_element(),
         };
-        let overlay = match &self.mode {
-            Mode::Recall | Mode::Capture(_) => None,
-            Mode::Edit(form) => Some(form.render(window, cx)),
-            Mode::Profiles(picker) => {
-                Some(picker.render(&self.profile_list, &self.state.profile, cx))
-            }
-            Mode::ProfileForm(form) => Some(form.render(window, cx)),
-            Mode::AiForm(form) => Some(form.render(window, cx)),
-        };
+        let overlay = self.render_overlay(window, cx);
 
         div()
             .key_context(KEY_CONTEXT)
@@ -767,9 +811,7 @@ impl Render for Launcher {
             .on_action(cx.listener(|this, _: &OpenUrl, _, cx| {
                 this.recall_action(RecallCommand::OpenUrl, cx);
             }))
-            .on_action(cx.listener(|this, _: &Reprocess, _, cx| {
-                this.recall_action(RecallCommand::Reprocess, cx);
-            }))
+            .on_action(cx.listener(Self::reprocess))
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(|this, _: &NewProfile, _, cx| this.add_profile(cx)))
             .on_action(cx.listener(|this, _: &TestConnection, _, cx| this.test_profile(cx)))
@@ -784,6 +826,17 @@ impl Render for Launcher {
             }))
             .on_action(cx.listener(|this, _: &ConfigureAi, window, cx| {
                 this.toggle_ai_form(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenGardener, window, cx| {
+                this.toggle_gardener(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ConfirmAndRun, _, cx| {
+                if matches!(this.mode, Mode::Gardener(_)) {
+                    this.confirm_gardener(true, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSuggestion, _, cx| {
+                this.toggle_suggestion(None, cx);
             }))
             .on_action(cx.listener(|this, _: &CaptureClipboard, _, _| {
                 this.window_requests.send(WindowCommand::Capture);

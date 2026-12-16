@@ -28,6 +28,7 @@ pub enum PaletteAction {
     Recall(RecallCommand),
     PickProfile,
     ConfigureAi,
+    OpenGardener,
     Plugin(ClientCommandAction),
 }
 
@@ -37,6 +38,7 @@ pub enum CommandEffect {
     Recall(RecallCommand),
     PickProfile,
     ConfigureAi,
+    OpenGardener,
     Search(String),
     Capture(CaptureSeed),
     Notify(String),
@@ -83,7 +85,7 @@ impl From<PluginCommand> for PaletteEntry {
     }
 }
 
-fn builtins() -> [PaletteEntry; 7] {
+fn builtins() -> [PaletteEntry; 8] {
     [
         PaletteEntry::builtin(
             "capture-clipboard",
@@ -109,6 +111,11 @@ fn builtins() -> [PaletteEntry; 7] {
             "ai-settings",
             "AI Classifier Settings",
             PaletteAction::ConfigureAi,
+        ),
+        PaletteEntry::builtin(
+            "taxonomy-gardener",
+            "Taxonomy Gardener",
+            PaletteAction::OpenGardener,
         ),
         PaletteEntry::builtin(
             "refresh-vault",
@@ -402,6 +409,7 @@ async fn perform(action: PaletteAction, clipboard: &dyn Clipboard) -> DesktopRes
         PaletteAction::Recall(command) => CommandEffect::Recall(command),
         PaletteAction::PickProfile => CommandEffect::PickProfile,
         PaletteAction::ConfigureAi => CommandEffect::ConfigureAi,
+        PaletteAction::OpenGardener => CommandEffect::OpenGardener,
         PaletteAction::Plugin(action) => match action {
             ClientCommandAction::Copy { text } => {
                 clipboard.write_text(&text).await?;

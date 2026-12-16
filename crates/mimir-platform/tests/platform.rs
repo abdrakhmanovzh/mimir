@@ -451,6 +451,7 @@ fn ai_settings_edit_only_the_classifier_and_stay_private() {
         categories: vec!["home lab".into(), "other".into()],
         tags: vec!["rust".into(), "gpui".into()],
         tag_threshold: 0.875,
+        tag_descriptions: [].into(),
     };
     assert!(!format!("{direct:?}").contains("sk-secret"));
     assert_eq!(
@@ -521,6 +522,209 @@ fn ai_settings_edit_only_the_classifier_and_stay_private() {
         expected["plugins"]["enabled"] = plugins.into();
         assert_eq!(read(), expected);
         assert_eq!(&load_ai_settings(&path).unwrap(), settings);
+    }
+}
+
+#[test]
+fn tag_descriptions_are_tidied_kept_and_removed_with_the_last_one() {
+    use mimir_platform::{
+        AiClassifierSettings, TagDescription, load_ai_settings, save_ai_settings,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mimir.toml");
+    let saved_table = || {
+        let table: toml::Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+        table["plugins"]["config"]["classifier-system1"]
+            .get("tag_descriptions")
+            .cloned()
+    };
+    let described = |true_description: &str, false_description: &str| TagDescription {
+        true_description: true_description.into(),
+        false_description: false_description.into(),
+    };
+    let untidy = AiClassifierSettings {
+        tag_descriptions: [
+            (
+                " GPUI ".to_string(),
+                described(" About GPUI ", "Only a GPUI window\n"),
+            ),
+            ("tea".to_string(), described("About tea", " ")),
+            ("rust".to_string(), TagDescription::default()),
+        ]
+        .into(),
+        ..AiClassifierSettings::default()
+    };
+    save_ai_settings(&path, &untidy).unwrap();
+    assert_eq!(
+        saved_table(),
+        Some(
+            toml::toml! {
+                gpui = { true_description = "About GPUI", false_description = "Only a GPUI window" }
+                tea = { true_description = "About tea" }
+            }
+            .into()
+        )
+    );
+
+    let loaded = load_ai_settings(&path).unwrap();
+    assert_eq!(
+        loaded.tag_descriptions,
+        [
+            (
+                "gpui".to_string(),
+                described("About GPUI", "Only a GPUI window")
+            ),
+            ("tea".to_string(), described("About tea", "")),
+        ]
+        .into()
+    );
+    let undescribed = AiClassifierSettings {
+        tag_descriptions: [].into(),
+        ..loaded
+    };
+    save_ai_settings(&path, &undescribed).unwrap();
+    assert_eq!(saved_table(), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn gardener_settings_edit_only_the_gardener_and_stay_private() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use mimir_platform::{
+        AiClassifierSettings, GardenerSettings, load_ai_settings, load_gardener_settings,
+        save_ai_settings, save_gardener_settings,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mimir/mimir.toml");
+    let read = || -> toml::Table { fs::read_to_string(&path).unwrap().parse().unwrap() };
+    let gardener = GardenerSettings {
+        enabled: true,
+        base_url: "https://api.example.com/v1".into(),
+        model: "thinker-1".into(),
+        api_key: Some("sk-secret".into()),
+        api_key_env: None,
+        max_items: 25,
+    };
+    assert!(!format!("{gardener:?}").contains("sk-secret"));
+    assert_eq!(
+        load_gardener_settings(&path).unwrap(),
+        GardenerSettings::default()
+    );
+
+    save_gardener_settings(&path, &gardener).unwrap();
+    assert_eq!(load_gardener_settings(&path).unwrap(), gardener);
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        read()["plugins"]["enabled"],
+        toml::Value::from(vec!["auth-none", "extractor-web", "taxonomy-gardener"])
+    );
+
+    fs::write(
+        &path,
+        format!("{EXISTING_SERVER_CONFIG}\n[plugins.config.taxonomy-gardener]\ntimeout_ms = 5\n"),
+    )
+    .unwrap();
+    let classifier = AiClassifierSettings {
+        enabled: true,
+        ..load_ai_settings(&path).unwrap()
+    };
+    save_ai_settings(&path, &classifier).unwrap();
+    let mut expected = read();
+    expected["plugins"]["config"]["taxonomy-gardener"] = toml::toml! {
+        base_url = "https://api.example.com/v1"
+        model = "thinker-1"
+        api_key_env = "GARDEN_KEY"
+        max_items = 25
+        timeout_ms = 5
+    }
+    .into();
+    let others = [
+        "auth-token",
+        "my-plugin",
+        "extractor-web",
+        "classifier-system1",
+    ];
+    for (enabled, plugins) in [
+        (true, [&others[..], &["taxonomy-gardener"]].concat()),
+        (false, others.to_vec()),
+    ] {
+        let settings = GardenerSettings {
+            enabled,
+            api_key: None,
+            api_key_env: Some("GARDEN_KEY".into()),
+            ..gardener.clone()
+        };
+        save_gardener_settings(&path, &settings).unwrap();
+        expected["plugins"]["enabled"] = plugins.into();
+        assert_eq!(read(), expected);
+        assert_eq!(load_gardener_settings(&path).unwrap(), settings);
+        assert_eq!(load_ai_settings(&path).unwrap(), classifier);
+    }
+}
+
+#[test]
+fn gardener_settings_default_to_the_bundled_manifest_and_bad_ones_are_rejected() {
+    use mimir_platform::{GardenerSettings, load_gardener_settings, save_gardener_settings};
+
+    let manifest: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../plugins/taxonomy-gardener/mimir-plugin.json"
+    ))
+    .unwrap();
+    let schema = &manifest["config_schema"];
+    let defaults = GardenerSettings::default();
+    assert_eq!(
+        serde_json::json!([defaults.base_url, defaults.model, defaults.max_items]),
+        serde_json::json!([
+            schema["base_url"]["default"],
+            schema["model"]["default"],
+            schema["max_items"]["default"]
+        ])
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mimir.toml");
+    for invalid in [
+        GardenerSettings {
+            base_url: "localhost:11434".into(),
+            ..defaults.clone()
+        },
+        GardenerSettings {
+            model: " ".into(),
+            ..defaults.clone()
+        },
+        GardenerSettings {
+            max_items: 0,
+            ..defaults.clone()
+        },
+        GardenerSettings {
+            max_items: 101,
+            ..defaults
+        },
+    ] {
+        assert!(
+            save_gardener_settings(&path, &invalid).is_err(),
+            "{invalid:?}"
+        );
+    }
+    assert!(!path.exists());
+
+    for value in ["0", "101", "-1", "2.5", "\"40\""] {
+        fs::write(
+            &path,
+            format!("[plugins.config.taxonomy-gardener]\nmax_items = {value}\n"),
+        )
+        .unwrap();
+        let error = load_gardener_settings(&path).unwrap_err();
+        assert!(
+            matches!(&error, PlatformError::ServerConfig { message, .. } if message.contains("max_items")),
+            "{value}: {error}"
+        );
     }
 }
 
@@ -610,6 +814,15 @@ fn ai_labels_default_to_the_bundled_manifest_and_bad_ones_are_reported() {
         ("tag_threshold = -0.1", "tag_threshold"),
         ("tag_threshold = 2", "tag_threshold"),
         ("tag_threshold = nan", "tag_threshold"),
+        ("tag_descriptions = []", "tag_descriptions"),
+        (
+            "tag_descriptions.rust = \"crates\"",
+            "tag_descriptions.rust",
+        ),
+        (
+            "tag_descriptions.rust.true_description = 1",
+            "tag_descriptions.rust",
+        ),
     ] {
         let error = load(line).unwrap_err();
         assert!(

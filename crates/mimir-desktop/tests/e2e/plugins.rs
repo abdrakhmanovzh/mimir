@@ -13,12 +13,13 @@ use tempfile::TempDir;
 
 use crate::common::{FakeClipboard, LiveServer, select, start_recall_with_plugins, wait_for};
 
-const BUILTINS: [&str; 7] = [
+const BUILTINS: [&str; 8] = [
     "Capture Clipboard",
     "Capture Screenshot",
     "Switch Profile",
     "Manage Profiles",
     "AI Classifier Settings",
+    "Taxonomy Gardener",
     "Refresh Vault",
     "Quit Mimir",
 ];

@@ -76,7 +76,8 @@ async fn bundled_plugins_serve_without_any_plugin_directory() {
             "auth-none",
             "auth-token",
             "classifier-system1",
-            "extractor-web"
+            "extractor-web",
+            "taxonomy-gardener"
         ]
     );
 }

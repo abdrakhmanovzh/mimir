@@ -1,5 +1,6 @@
 use gpui::{Context, Focusable, Window};
 
+use super::super::gardener::GardenerModal;
 use super::super::profile_form::{Check, Choice, Original, ProfileForm};
 use super::super::profiles::ProfilePicker;
 use super::super::text_input::InputEvent;
@@ -12,7 +13,11 @@ impl Launcher {
         match self.mode {
             Mode::Recall => self.pick_profile(cx),
             Mode::Profiles(_) => self.set_mode(Mode::Recall, cx),
-            Mode::Capture(_) | Mode::Edit(_) | Mode::ProfileForm(_) | Mode::AiForm(_) => return,
+            Mode::Capture(_)
+            | Mode::Edit(_)
+            | Mode::ProfileForm(_)
+            | Mode::AiForm(_)
+            | Mode::Gardener(_) => return,
         }
         window.focus(&self.focus_handle(cx), cx);
     }
@@ -184,6 +189,13 @@ impl Launcher {
             Mode::AiForm(form) => {
                 if let Some(choice) = form.neighbor_choice(is_forward, window, cx) {
                     self.choose_in_ai_form(choice, window, cx);
+                }
+            }
+            Mode::Gardener(modal) => {
+                if let GardenerModal::Settings(form) = modal.as_ref()
+                    && let Some(choice) = form.neighbor_choice(is_forward, window, cx)
+                {
+                    self.choose_in_gardener_form(choice, window, cx);
                 }
             }
             Mode::Recall | Mode::Capture(_) | Mode::Edit(_) | Mode::Profiles(_) => {}

@@ -4,7 +4,7 @@ use std::path::Path;
 use mimir_platform::paths::default_ipc_socket_path;
 use mimir_platform::{AiClassifierSettings, load_ai_settings, save_ai_settings};
 
-use super::{is_same_server, key_summary};
+use super::SavedKey;
 use crate::capture::format_tags;
 use crate::cli::{AiChange, AiCommand, AiOptions, ApiKeySource};
 use crate::error::DesktopResult;
@@ -29,7 +29,7 @@ pub async fn run_ai_command(options: AiOptions, input: &mut impl BufRead) -> Des
     let settings = changed_settings(change, &saved, input)?;
     save_ai_settings(&path, &settings)?;
     let mut report = status(&settings, &path);
-    if key_summary(&settings) == "none" && key_summary(&saved) != "none" {
+    if SavedKey::from(&settings).is_missing() && !SavedKey::from(&saved).is_missing() {
         report.push_str("\nThe previous API key was removed");
     }
     if store.active_server_config().is_none() {
@@ -50,15 +50,7 @@ fn changed_settings(
     input: &mut impl BufRead,
 ) -> DesktopResult<AiClassifierSettings> {
     let base_url = change.base_url.unwrap_or_else(|| saved.base_url.clone());
-    let (api_key, api_key_env) = match change.api_key {
-        Some(ApiKeySource::Given(key)) => (Some(key), None),
-        Some(ApiKeySource::Stdin) => (Some(read_secret(input)?), None),
-        Some(ApiKeySource::Env(env)) => (None, Some(env)),
-        None if is_same_server(&base_url, &saved.base_url) => {
-            (saved.api_key.clone(), saved.api_key_env.clone())
-        }
-        Some(ApiKeySource::Clear) | None => (None, None),
-    };
+    let (api_key, api_key_env) = changed_key(change.api_key, saved.into(), &base_url, input)?;
     Ok(AiClassifierSettings {
         enabled: change.enabled.unwrap_or(saved.enabled),
         protocol: change.protocol.unwrap_or_else(|| saved.protocol.clone()),
@@ -71,6 +63,25 @@ fn changed_settings(
             .unwrap_or_else(|| saved.categories.clone()),
         tags: change.tags.unwrap_or_else(|| saved.tags.clone()),
         tag_threshold: change.tag_threshold.unwrap_or(saved.tag_threshold),
+        tag_descriptions: saved.tag_descriptions.clone(),
+    })
+}
+
+pub(crate) fn changed_key(
+    source: Option<ApiKeySource>,
+    saved: SavedKey<'_>,
+    base_url: &str,
+    input: &mut impl BufRead,
+) -> DesktopResult<(Option<String>, Option<String>)> {
+    Ok(match source {
+        Some(ApiKeySource::Given(key)) => (Some(key), None),
+        Some(ApiKeySource::Stdin) => (Some(read_secret(input)?), None),
+        Some(ApiKeySource::Env(env)) => (None, Some(env)),
+        None if saved.belongs_to(base_url) => (
+            saved.api_key.map(str::to_string),
+            saved.api_key_env.map(str::to_string),
+        ),
+        Some(ApiKeySource::Clear) | None => (None, None),
     })
 }
 
@@ -81,14 +92,15 @@ fn status(settings: &AiClassifierSettings, path: &Path) -> String {
         "disabled"
     };
     format!(
-        "Classifier     {state}\nProtocol       {}\nBase URL       {}\nModel          {}\nAPI key        {}\nCategories     {}\nTags           {}\nTag threshold  {}\nSaved in       {}",
+        "Classifier     {state}\nProtocol       {}\nBase URL       {}\nModel          {}\nAPI key        {}\nCategories     {}\nTags           {}\nTag threshold  {}\nDescribed tags {}\nSaved in       {}",
         settings.protocol,
         hide_password(&settings.base_url),
         settings.model,
-        key_summary(settings),
+        SavedKey::from(settings).summary(),
         label_summary(&settings.categories),
         label_summary(&settings.tags),
         settings.tag_threshold,
+        settings.tag_descriptions.len(),
         path.display()
     )
 }

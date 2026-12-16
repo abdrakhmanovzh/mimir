@@ -100,6 +100,8 @@ pub enum HookName {
     ItemPost,
     #[serde(rename = "item.deleted")]
     ItemDeleted,
+    #[serde(rename = "plugin.action")]
+    PluginAction,
     #[serde(rename = "ui.commands")]
     UiCommands,
     #[serde(rename = "ui.preview")]
@@ -116,6 +118,7 @@ impl HookName {
             Self::ItemClassify => "item.classify",
             Self::ItemPost => "item.post",
             Self::ItemDeleted => "item.deleted",
+            Self::PluginAction => "plugin.action",
             Self::UiCommands => "ui.commands",
             Self::UiPreview => "ui.preview",
         }
@@ -129,6 +132,7 @@ pub enum ConfigFieldType {
     Number,
     Boolean,
     StringArray,
+    Object,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -402,6 +406,13 @@ fn validate_manifest(manifest: &PluginManifest) -> PluginResult<()> {
         });
     }
 
+    if manifest.target == PluginTarget::Client && manifest.hooks.contains(&HookName::PluginAction) {
+        return Err(PluginError::Manifest {
+            plugin: manifest.id.clone(),
+            message: "plugin.action hook is not available to client plugins".to_string(),
+        });
+    }
+
     Ok(())
 }
 
@@ -431,6 +442,7 @@ fn validate_config_value(
         ConfigFieldType::StringArray => value
             .as_array()
             .is_some_and(|arr| arr.iter().all(Value::is_string)),
+        ConfigFieldType::Object => value.is_object(),
     };
 
     if !valid {

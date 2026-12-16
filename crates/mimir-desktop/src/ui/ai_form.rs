@@ -6,12 +6,12 @@ use super::launcher::Launcher;
 use super::results::{banner, pill};
 use super::text_input::TextInput;
 use super::theme;
-use crate::ai::draft::{AiDraft, KeyKind, reusable_key};
-use crate::ai::{AiPreset, PRESETS, matching_preset};
+use crate::ai::draft::{AiDraft, KeyKind};
+use crate::ai::{AiPreset, PRESETS, SavedKey, matching_preset};
 use crate::presentation::single_line;
 
-const STATES: [(bool, &str); 2] = [(true, "Enabled"), (false, "Disabled")];
-const KEY_KINDS: [(KeyKind, &str); 3] = [
+pub const STATES: [(bool, &str); 2] = [(true, "Enabled"), (false, "Disabled")];
+pub const KEY_KINDS: [(KeyKind, &str); 3] = [
     (KeyKind::None, "None"),
     (KeyKind::Saved, "API Key"),
     (KeyKind::Env, "Environment"),
@@ -19,7 +19,7 @@ const KEY_KINDS: [(KeyKind, &str); 3] = [
 const PROTOCOL_WIDTH: f32 = 110.;
 const MODEL_WIDTH: f32 = 150.;
 const THRESHOLD_WIDTH: f32 = 110.;
-const REMOTE_NOTICE: &str =
+pub const REMOTE_NOTICE: &str =
     "The active profile is remote. These settings apply to the server on this computer.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -279,11 +279,7 @@ impl AiForm {
             KeyKind::None => None,
             KeyKind::Saved => {
                 let base_url = self.base_url.read(cx).text();
-                let label = if reusable_key(&self.saved, base_url).is_some() {
-                    "API key (leave blank to keep the saved one)"
-                } else {
-                    "API key"
-                };
+                let label = key_label((&self.saved).into(), base_url);
                 Some(field(label, &self.api_key, window, cx))
             }
             KeyKind::Env => Some(field(
@@ -309,6 +305,14 @@ impl AiForm {
                 button("save-ai", "Save", theme::ACCENT)
                     .on_click(cx.listener(|launcher, _, _, cx| launcher.save_ai_form(cx))),
             )
+    }
+}
+
+pub fn key_label(saved: SavedKey<'_>, base_url: &str) -> &'static str {
+    if saved.reusable_for(base_url).is_some() {
+        "API key (leave blank to keep the saved one)"
+    } else {
+        "API key"
     }
 }
 

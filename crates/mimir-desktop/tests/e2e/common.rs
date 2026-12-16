@@ -1,5 +1,6 @@
+use std::collections::BTreeMap;
 use std::io::Cursor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -19,8 +20,10 @@ use mimir_plugin_rt::{PluginRegistry, PluginTarget, RuntimeConfig};
 use mimir_protocol::{CreateItemRequest, ItemDetail};
 use mimir_server::{
     AppSettings, AppState, ServerHostBridge, Stores, WorkerSettings, build_router, bundled_plugins,
+    spawn_worker,
 };
 use mimir_storage::{LocalFsBlobStore, SqliteStorage};
+use serde_json::{Map, Value};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -114,6 +117,16 @@ pub fn launch(socket: &Path, profiles: ProfileStore, devices: CaptureDevices) ->
     }
 }
 
+pub struct ServerSetup {
+    pub bind: String,
+    pub auth_plugin: String,
+    pub enabled: Vec<String>,
+    pub plugin_configs: BTreeMap<String, Map<String, Value>>,
+    pub data_dir: Option<PathBuf>,
+    pub runs_jobs: bool,
+    pub token: Option<String>,
+}
+
 pub struct LiveServer {
     pub client: MimirClient,
     pub url: String,
@@ -132,28 +145,44 @@ impl LiveServer {
 
     async fn launch(token: Option<&str>) -> Self {
         let auth_plugin = token.map_or("auth-none", |_| "auth-token");
-        let enabled = vec![auth_plugin.to_string()];
-        Self::serve("127.0.0.1:0", auth_plugin, enabled, token).await
+        Self::serve(ServerSetup {
+            bind: "127.0.0.1:0".to_string(),
+            auth_plugin: auth_plugin.to_string(),
+            enabled: vec![auth_plugin.to_string()],
+            plugin_configs: BTreeMap::new(),
+            data_dir: None,
+            runs_jobs: false,
+            token: token.map(str::to_string),
+        })
+        .await
     }
 
-    pub async fn serve(
-        bind: &str,
-        auth_plugin: &str,
-        enabled: Vec<String>,
-        token: Option<&str>,
-    ) -> Self {
-        let secrets = token.map(|token| ("MIMIR_API_TOKEN".to_string(), token.to_string()));
+    pub async fn serve(setup: ServerSetup) -> Self {
+        let ServerSetup {
+            bind,
+            auth_plugin,
+            enabled,
+            plugin_configs,
+            data_dir,
+            runs_jobs,
+            token,
+        } = setup;
+        let secrets = token
+            .clone()
+            .map(|token| ("MIMIR_API_TOKEN".to_string(), token));
         let dir = tempfile::tempdir().unwrap();
-        let database = format!("sqlite://{}", dir.path().join("mimir.db").display());
+        let data_dir = data_dir.unwrap_or_else(|| dir.path().to_path_buf());
+        let database = format!("sqlite://{}", data_dir.join("mimir.db").display());
         let db = Arc::new(SqliteStorage::connect(&database).await.unwrap());
         let blob_store: Arc<dyn BlobStore> =
-            Arc::new(LocalFsBlobStore::new(dir.path().join("blobs")));
+            Arc::new(LocalFsBlobStore::new(data_dir.join("blobs")));
         let stores = Stores::from_sqlite(&db, blob_store);
         let registry = PluginRegistry::load(
             RuntimeConfig {
                 embedded_plugins: bundled_plugins(),
                 enabled: Some(enabled),
                 target: PluginTarget::Server,
+                plugin_configs,
                 ..RuntimeConfig::default()
             },
             Arc::new(
@@ -165,12 +194,16 @@ impl LiveServer {
             stores,
             registry,
             AppSettings {
-                auth_plugin: auth_plugin.to_string(),
+                auth_plugin,
                 max_upload_bytes: 4 * 1024 * 1024,
                 worker: WorkerSettings::default(),
             },
         )
         .unwrap();
+
+        if runs_jobs {
+            drop(spawn_worker(state.clone(), state.shutdown_receiver()));
+        }
 
         let listener = TcpListener::bind(bind).await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());

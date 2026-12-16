@@ -4,6 +4,8 @@ mod ai;
 mod capture;
 mod collections;
 mod common;
+#[cfg(unix)]
+mod garden;
 mod instance;
 mod instant;
 mod plugins;

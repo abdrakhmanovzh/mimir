@@ -15,8 +15,9 @@ pub use client_ui::{
 };
 pub use error::{PluginError, PluginResult};
 pub use host::{
-    AuthRequest, BlobData, BlobWriteRequest, DefaultHostBridge, EnrichmentOutput, HookContext,
-    HostBridge, HttpPolicy, HttpRequest, HttpResponse, IngestDraft,
+    AuthRequest, BlobData, BlobWriteRequest, DEFAULT_ITEMS_SEARCH_LIMIT, DefaultHostBridge,
+    EnrichmentOutput, HookContext, HostBridge, HttpPolicy, HttpRequest, HttpResponse, IngestDraft,
+    ItemsSearchRequest, MAX_ITEMS_SEARCH_LIMIT, PluginActionContext,
 };
 pub use html::HtmlExtract;
 pub use image_ops::{ImageInfo, ThumbnailFormat, ThumbnailOptions, ThumbnailResult};

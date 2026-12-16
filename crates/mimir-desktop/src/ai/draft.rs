@@ -1,6 +1,6 @@
 use mimir_platform::{AiClassifierSettings, DEFAULT_AI_CATEGORIES, normalize_labels};
 
-use super::{AiPreset, is_same_server, matching_preset};
+use super::{AiPreset, SavedKey, matching_preset};
 use crate::capture::format_tags;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -9,6 +9,60 @@ pub enum KeyKind {
     None,
     Saved,
     Env,
+}
+
+impl KeyKind {
+    #[must_use]
+    pub const fn of(saved: SavedKey<'_>) -> Self {
+        match (saved.api_key, saved.api_key_env) {
+            (Some(_), _) => Self::Saved,
+            (None, Some(_)) => Self::Env,
+            (None, None) => Self::None,
+        }
+    }
+
+    #[must_use]
+    pub const fn for_preset(self, needs_key: bool) -> Self {
+        match (needs_key, self) {
+            (false, _) => Self::None,
+            (true, Self::None) => Self::Saved,
+            (true, key) => key,
+        }
+    }
+}
+
+pub struct KeyDraft<'a> {
+    pub kind: KeyKind,
+    pub api_key: &'a str,
+    pub api_key_env: &'a str,
+}
+
+impl KeyDraft<'_> {
+    pub fn resolve(
+        self,
+        saved: SavedKey<'_>,
+        base_url: &str,
+        is_required: bool,
+    ) -> Result<(Option<String>, Option<String>), String> {
+        let (key, missing) = match self.kind {
+            KeyKind::None => return Ok((None, None)),
+            KeyKind::Saved => (
+                (
+                    filled(self.api_key).or_else(|| saved.reusable_for(base_url)),
+                    None,
+                ),
+                "Enter the API key for this server",
+            ),
+            KeyKind::Env => (
+                (None, filled(self.api_key_env)),
+                "Enter the environment variable that holds the API key",
+            ),
+        };
+        if is_required && key == (None, None) {
+            return Err(missing.to_string());
+        }
+        Ok(key)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -32,11 +86,7 @@ impl From<&AiClassifierSettings> for AiDraft {
             protocol: settings.protocol.clone(),
             base_url: settings.base_url.clone(),
             model: settings.model.clone(),
-            key: match (&settings.api_key, &settings.api_key_env) {
-                (Some(_), _) => KeyKind::Saved,
-                (None, Some(_)) => KeyKind::Env,
-                (None, None) => KeyKind::None,
-            },
+            key: KeyKind::of(settings.into()),
             api_key: String::new(),
             api_key_env: settings.api_key_env.clone().unwrap_or_default(),
             categories: format_tags(&settings.categories),
@@ -59,11 +109,7 @@ impl AiDraft {
             self.protocol = preset.protocol.to_string();
             self.base_url = preset.base_url.to_string();
             self.model = preset.model.to_string();
-            self.key = match (preset.needs_key, self.key) {
-                (false, _) => KeyKind::None,
-                (true, KeyKind::None) => KeyKind::Saved,
-                (true, key) => key,
-            };
+            self.key = self.key.for_preset(preset.needs_key);
         } else {
             self.base_url.clear();
             self.model.clear();
@@ -86,19 +132,12 @@ impl AiDraft {
         if categories.is_empty() {
             categories = normalize_labels(DEFAULT_AI_CATEGORIES);
         }
-        let saved_key = reusable_key(saved, &base_url);
-        let (api_key, api_key_env) = match self.key {
-            KeyKind::None => (None, None),
-            KeyKind::Saved => (filled(&self.api_key).or(saved_key), None),
-            KeyKind::Env => (None, filled(&self.api_key_env)),
-        };
-        if self.enabled && self.key != KeyKind::None && api_key.is_none() && api_key_env.is_none() {
-            return Err(match self.key {
-                KeyKind::Env => "Enter the environment variable that holds the API key",
-                KeyKind::Saved | KeyKind::None => "Enter the API key for this server",
-            }
-            .to_string());
+        let (api_key, api_key_env) = KeyDraft {
+            kind: self.key,
+            api_key: &self.api_key,
+            api_key_env: &self.api_key_env,
         }
+        .resolve(saved.into(), &base_url, self.enabled)?;
         Ok(AiClassifierSettings {
             enabled: self.enabled,
             protocol,
@@ -109,25 +148,20 @@ impl AiDraft {
             categories,
             tags: normalize_labels(self.tags.split(',')),
             tag_threshold,
+            tag_descriptions: saved.tag_descriptions.clone(),
         })
     }
 }
 
-#[must_use]
-pub fn reusable_key(saved: &AiClassifierSettings, base_url: &str) -> Option<String> {
-    saved
-        .api_key
-        .clone()
-        .filter(|_| is_same_server(base_url, &saved.base_url))
-}
-
-fn filled(value: &str) -> Option<String> {
+pub(crate) fn filled(value: &str) -> Option<String> {
     let value = value.trim();
     (!value.is_empty()).then(|| value.to_string())
 }
 
 #[cfg(test)]
 mod tests {
+    use mimir_platform::TagDescription;
+
     use super::*;
     use crate::ai::PRESETS;
 
@@ -145,6 +179,14 @@ mod tests {
             categories: vec!["deep work".into(), "other".into()],
             tags: vec!["rust".into(), "ai".into()],
             tag_threshold: 0.875,
+            tag_descriptions: [(
+                "rust".to_string(),
+                TagDescription {
+                    true_description: "The content is about Rust".into(),
+                    false_description: "Rust is only mentioned".into(),
+                },
+            )]
+            .into(),
         };
         let with_key = |api_key: Option<&str>, api_key_env: Option<&str>| AiClassifierSettings {
             api_key: api_key.map(str::to_string),
