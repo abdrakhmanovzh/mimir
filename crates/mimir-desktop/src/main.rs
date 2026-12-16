@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use mimir_desktop::ai::commands::run_ai_command;
 use mimir_desktop::cli::{
-    Action, AiOptions, GardenOptions, Invocation, LaunchOptions, ProfileOptions, USAGE, parse_args,
+    Action, AiOptions, GardenOptions, Invocation, LaunchOptions, ProfileOptions, USAGE,
+    VaultOptions, parse_args,
 };
 use mimir_desktop::error::{DesktopError, DesktopResult};
 use mimir_desktop::garden::commands::run_garden_command;
@@ -17,6 +18,7 @@ use mimir_desktop::services::{
     CaptureDevices, InstantCapture, Services, WindowCommand, WindowRequests,
 };
 use mimir_desktop::ui::{self, LauncherSession};
+use mimir_desktop::vault::run_vault_command;
 use mimir_platform::{
     Clipboard, Notifier, SystemClipboard, SystemNotifier, SystemScreenshot, paths,
 };
@@ -50,6 +52,7 @@ fn main() -> ExitCode {
         Invocation::Profile(options) => manage_profiles(options),
         Invocation::Ai(options) => manage_ai(options),
         Invocation::Garden(options) => manage_garden(options),
+        Invocation::Vault(options) => manage_vault(options),
         Invocation::Help => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -93,6 +96,12 @@ fn manage_garden(options: GardenOptions) -> DesktopResult<()> {
     Ok(())
 }
 
+fn manage_vault(options: VaultOptions) -> DesktopResult<()> {
+    let report = client_runtime()?.block_on(run_vault_command(options))?;
+    println!("{report}");
+    Ok(())
+}
+
 const fn instant_capture(action: Action) -> Option<InstantCapture> {
     match action {
         Action::Capture => Some(InstantCapture::Clipboard),
@@ -103,7 +112,7 @@ const fn instant_capture(action: Action) -> Option<InstantCapture> {
 
 const fn initial_window(action: Action) -> Option<WindowCommand> {
     match action {
-        Action::Capture | Action::CaptureScreenshot => None,
+        Action::Start | Action::Capture | Action::CaptureScreenshot => None,
         Action::CaptureWithNote => Some(WindowCommand::Capture),
         Action::CaptureScreenshotWithNote => Some(WindowCommand::CaptureScreenshot),
         Action::Toggle | Action::Show | Action::Hide | Action::Quit => Some(WindowCommand::Show),

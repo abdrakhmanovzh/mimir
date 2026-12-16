@@ -53,6 +53,10 @@ fn running_instance_receives_commands_until_its_services_stop() {
             assert_eq!(received, expected, "{action:?}");
         }
 
+        let started = wake(&socket, Action::Start).await.unwrap();
+        assert_eq!(started, Wake::Delivered);
+        assert!(inbox.try_recv().is_err(), "start reached the window");
+
         let (rejected, ()) = tokio::join!(wake(&socket, Action::Show), async {
             let request = inbox.recv().await.unwrap();
             request.complete(Err("no display".to_string()));
@@ -67,5 +71,7 @@ fn running_instance_receives_commands_until_its_services_stop() {
         for (action, _, expected) in ROUTES {
             assert_eq!(wake(&socket, action).await.unwrap(), expected, "{action:?}");
         }
+        let started = wake(&socket, Action::Start).await.unwrap();
+        assert_eq!(started, Wake::LaunchRequired);
     });
 }

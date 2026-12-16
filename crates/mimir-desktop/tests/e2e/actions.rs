@@ -5,7 +5,7 @@ use mimir_client_sdk::UploadFile;
 use mimir_desktop::capture::edit_request;
 use mimir_desktop::recall::{Loadable, RecallCommand, Tone};
 use mimir_platform::ClipboardContent;
-use mimir_protocol::{ItemStatus, PatchField};
+use mimir_protocol::{ItemStatus, ItemSummary, PatchField};
 
 use crate::common::{
     FakeClipboard, LiveServer, encoded_image, select, start_recall, start_recall_with, wait_for,
@@ -69,7 +69,7 @@ async fn edits_send_only_what_changed_and_can_clear_the_note() {
 
     let edit = async |note: &str, tags: &str| {
         let item = recall.state().selected_item().unwrap().clone();
-        let request = edit_request(&item, note, tags).unwrap();
+        let request = edit_request(&item, "", note, tags).unwrap();
         recall
             .update_item(id.clone(), request.clone())
             .await
@@ -94,7 +94,49 @@ async fn edits_send_only_what_changed_and_can_clear_the_note() {
     assert_eq!(request.user_note, PatchField::Null);
     assert_eq!(request.user_tags, None);
     assert_eq!(cleared.user_note, None);
-    assert_eq!(edit_request(&cleared, "", "wayland"), None);
+    assert_eq!(edit_request(&cleared, "", "", "wayland"), None);
+}
+
+#[tokio::test]
+async fn edits_can_rename_an_item_and_remove_or_restore_automatic_tags() {
+    let server = LiveServer::start().await;
+    let id = server.create_text("tagged by a plugin").await;
+    let plugin_tags = ["machine learning", "web"];
+    let enriched = server.enrich(&id, "Plugin title", &plugin_tags).await;
+    let edit = async |item: &ItemSummary, title: &str, note: &str, tags: &str| {
+        let request = edit_request(item, title, note, tags).unwrap();
+        let updated = server.client.update_item(&id, &request).await.unwrap();
+        (request, updated)
+    };
+
+    let shown = "machine learning, web";
+    assert_eq!(edit_request(&enriched, "", "", shown), None);
+    let (request, annotated) = edit(&enriched, "", "note", shown).await;
+    assert_eq!((request.user_tags, request.removed_tags), (None, None));
+
+    let (request, renamed) = edit(&annotated, " Mine ", "note", "machine learning, gpui").await;
+    assert_eq!(request.user_note, PatchField::Missing);
+    assert_eq!(request.user_title, PatchField::Value("Mine".into()));
+    assert_eq!(request.user_tags, Some(vec!["gpui".into()]));
+    assert_eq!(request.removed_tags, Some(vec!["web".into()]));
+    assert_eq!(renamed.resolved_title.as_deref(), Some("Mine"));
+    assert_eq!(renamed.resolved_tags, ["gpui", "machine learning"]);
+
+    let reclassified = server.enrich(&id, "Newer title", &plugin_tags).await;
+    assert_eq!(reclassified.resolved_title, renamed.resolved_title);
+    assert_eq!(reclassified.resolved_tags, renamed.resolved_tags);
+
+    let retyped = "gpui, machine learning, Web";
+    let (request, restored) = edit(&reclassified, "", "note", retyped).await;
+    assert_eq!(request.user_title, PatchField::Null);
+    assert_eq!(request.removed_tags, Some(Vec::new()));
+    assert_eq!(restored.resolved_title.as_deref(), Some("Newer title"));
+    assert_eq!(restored.user_tags, ["gpui", "web"]);
+    assert_eq!(restored.resolved_tags, ["gpui", "web", "machine learning"]);
+
+    let (_, removed_again) = edit(&restored, "", "note", "gpui, machine learning").await;
+    assert_eq!(removed_again.resolved_tags, ["gpui", "machine learning"]);
+    assert_eq!(removed_again.removed_tags, ["web"]);
 }
 
 #[tokio::test]

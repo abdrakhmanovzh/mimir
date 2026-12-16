@@ -251,7 +251,10 @@ type ItemSummary = {
 	source_url: string?,
 	raw_text: string?,
 	user_note: string?,
+	user_title: string?,
+	user_category: string?,
 	user_tags: { string },
+	removed_tags: { string },
 	visibility: string,
 	status: string,
 	resolved_kind: string,
@@ -332,7 +335,7 @@ Use each stage for its purpose: `item.extract` fetches and reads content, `item.
 - Unknown output fields are dropped without warning. Put custom values in `data`.
 - Plugins never overwrite what the user entered.
 
-**How records become the item view.** Successful records are ordered by plugin priority. The first non-blank `detected_kind`, `title`, `summary`, and `category` win, with kind and category lowercased. User tags come first, followed by every plugin's `auto_tags`, trimmed, lowercased, and deduplicated. All `extracted_text` is indexed for search. `confidence` is stored but does not affect ranking.
+**How records become the item view.** Successful records are ordered by plugin priority. The first non-blank `detected_kind`, `title`, `summary`, and `category` win, with kind and category lowercased. A `user_title` or `user_category` set by the user beats every plugin. User tags come first, followed by every plugin's `auto_tags`, trimmed, lowercased, and deduplicated. Plugin tags listed in `removed_tags` are left out, also after reprocessing. All `extracted_text` is indexed for search. `confidence` is stored but does not affect ranking.
 
 **Errors and retries.**
 

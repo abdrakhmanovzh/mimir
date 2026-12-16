@@ -11,7 +11,9 @@ use mimir_server::{WorkerSettings, spawn_worker};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
-use crate::common::{Part, TestApp, detail, id_of, sample_png};
+use crate::common::{
+    Part, TestApp, TestAppBuilder, TestPlugin, detail, id_of, sample_png, workspace_plugins_dir,
+};
 
 const MAX_ATTEMPTS: u32 = 2;
 const MAX_EXTRACTED_CHARS: usize = 100_000;
@@ -29,7 +31,10 @@ impl MockWeb {
         let log = Arc::clone(&requests);
         let router = Router::new().fallback(move |method: Method, uri: Uri| {
             log.lock().unwrap().push(format!("{method} {}", uri.path()));
-            let response = respond(&method, uri.path());
+            let response = match uri.path().strip_prefix("/oembed/") {
+                Some(provider) => respond_to_oembed(provider, uri.query().unwrap_or_default()),
+                None => respond(&method, uri.path()),
+            };
             async move { response }
         });
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -75,9 +80,50 @@ fn article_page() -> String {
     )
 }
 
+fn embed(body: &Value) -> Response {
+    typed("application/json", body.to_string())
+}
+
+fn respond_to_oembed(provider: &str, query: &str) -> Response {
+    match (provider, query) {
+        ("twitter", "url=https%3A%2F%2Fx.com%2Frobin%2Fstatus%2F20%3Fs%3D46&omit_script=true") => {
+            embed(&json!({
+                "author_name": "Robin",
+                "thumbnail_url": null,
+                "html": "<blockquote class=\"twitter-tweet\"><p lang=\"en\">Wombats &amp; <a href=\"#\">#friends</a><br>second line</p>&mdash; Robin (@robin) <a href=\"#\">May 1, 2026</a></blockquote>",
+            }))
+        }
+        (
+            "youtube",
+            "url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DdQw4w9WgXcQ&format=json"
+            | "url=https%3A%2F%2Fyoutu.be%2FdQw4w9WgXcQ&format=json",
+        ) => embed(&json!({
+            "title": "Quokka documentary",
+            "author_name": "Island Films",
+            "thumbnail_url": "https://i.ytimg.com/media/cover.png",
+            "html": "<iframe></iframe>",
+        })),
+        (
+            "reddit",
+            "url=https%3A%2F%2Fold.reddit.com%2Fr%2Frust%2Fcomments%2Fabc123%2Fborrowing%2F",
+        ) => embed(&json!({
+            "title": "Borrowing explained",
+            "author_name": "ferris",
+            "html": "<blockquote><a href=\"#\">Borrowing explained</a><br> by\n<a href=\"#\">u/ferris</a> in\n<a href=\"#\">rust</a></blockquote><script>load()</script>",
+        })),
+        ("malformed", _) => typed("application/json", "<html>"),
+        ("empty", _) => embed(&json!({ "html": null, "title": " " })),
+        _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
 fn respond(method: &Method, path: &str) -> Response {
     let is_head = *method == Method::HEAD;
     match path {
+        "/robin/status/21" | "/watch" | "/r/rust/comments/abc123/" => typed(
+            "text/html",
+            "<title>Plain page</title><p>Server rendered</p>",
+        ),
         "/articles/glacier" => typed("text/html; charset=utf-8", article_page()),
         "/media/cover.png" => typed("image/png", sample_png(1200, 600)),
         "/media/My%20Diagram.png" => typed("image/png", sample_png(640, 1280)),
@@ -110,10 +156,51 @@ fn respond(method: &Method, path: &str) -> Response {
     }
 }
 
+fn offline_extractor(web: &MockWeb) -> TestPlugin {
+    let dir = workspace_plugins_dir().join("extractor-web");
+    let manifest = std::fs::read(dir.join("mimir-plugin.json")).unwrap();
+    let mut manifest: Value = serde_json::from_slice(&manifest).unwrap();
+    let permissions = manifest["permissions"].as_array_mut().unwrap();
+    permissions.push(json!("network.local"));
+    let source = format!(
+        r#"
+local online = mimir
+local function offline(request)
+    return function(url, options)
+        return request((string.gsub(url, "^https://[^/]+", "{}")), options)
+    end
+end
+local mimir = setmetatable({{
+    http = {{ get = offline(online.http.get), head = offline(online.http.head) }},
+}}, {{ __index = online }})
+{}"#,
+        web.url(""),
+        std::fs::read_to_string(dir.join("init.luau")).unwrap()
+    );
+    TestPlugin {
+        id: "extractor-web",
+        manifest,
+        source: source.leak(),
+    }
+}
+
+async fn start_offline_app(web: &MockWeb, oembed_base_urls: Value) -> TestApp {
+    let config = [("oembed_base_urls".to_string(), oembed_base_urls)];
+    let builder = TestApp::builder()
+        .plugin(offline_extractor(web))
+        .plugin_config("extractor-web", config.into_iter().collect());
+    start_worker(builder).await
+}
+
 async fn start_app() -> TestApp {
-    let app = TestApp::builder()
+    let builder = TestApp::builder()
         .builtin("extractor-web")
-        .local_network("extractor-web")
+        .local_network("extractor-web");
+    start_worker(builder).await
+}
+
+async fn start_worker(builder: TestAppBuilder) -> TestApp {
+    let app = builder
         .worker(WorkerSettings {
             poll_interval_ms: 20,
             base_backoff_ms: 0,
@@ -397,4 +484,99 @@ async fn fetch_failures_preserve_the_capture_and_broken_og_images_are_ignored() 
         ),
         (None, Some("Still readable"), vec!["GET".to_string()])
     );
+}
+
+#[tokio::test]
+async fn social_links_are_extracted_through_oembed() {
+    let web = MockWeb::start().await;
+    let providers = json!({
+        "twitter": web.url("/oembed/twitter"),
+        "youtube": web.url("/oembed/youtube"),
+        "reddit": web.url("/oembed/reddit"),
+    });
+    let app = start_offline_app(&web, providers).await;
+
+    let tweet_url = "https://x.com/robin/status/20?s=46";
+    let tweet = capture_url(&app, tweet_url).await;
+    assert_ready(&tweet, "webpage", "Robin on X: Wombats & #friends");
+    assert_eq!(
+        (
+            enrichment(&tweet).extracted_text.as_deref(),
+            &enrichment(&tweet).data,
+        ),
+        (
+            Some("Wombats & #friends\nsecond line"),
+            &json!({ "final_url": tweet_url, "site_name": "X", "author": "Robin" }),
+        )
+    );
+
+    for url in [
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://youtu.be/dQw4w9WgXcQ",
+    ] {
+        let video = capture_url(&app, url).await;
+        assert_ready(&video, "video", "Quokka documentary");
+        assert_webp_preview(&app, &video, 512, 256).await;
+        assert_eq!(
+            video.summary.resolved_summary.as_deref(),
+            Some("Video by Island Films on YouTube")
+        );
+    }
+
+    let post = capture_url(
+        &app,
+        "https://old.reddit.com/r/rust/comments/abc123/borrowing/",
+    )
+    .await;
+    assert_ready(&post, "webpage", "Borrowing explained");
+    assert_eq!(
+        enrichment(&post).extracted_text.as_deref(),
+        Some("Borrowing explained\nby u/ferris in rust")
+    );
+    assert_eq!(web.requests_to("/watch"), [""; 0]);
+}
+
+#[tokio::test]
+async fn oembed_failures_and_lookalike_links_fall_back_to_the_page() {
+    let web = MockWeb::start().await;
+    let providers = json!({
+        "twitter": web.url("/oembed/exploding"),
+        "youtube": web.url("/oembed/malformed"),
+        "reddit": web.url("/oembed/empty"),
+    });
+    let app = start_offline_app(&web, providers).await;
+
+    for (url, provider) in [
+        ("https://x.com/robin/status/21", "/oembed/exploding"),
+        (
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "/oembed/malformed",
+        ),
+        (
+            "https://www.reddit.com/r/rust/comments/abc123/",
+            "/oembed/empty",
+        ),
+    ] {
+        let page = capture_url(&app, url).await;
+        assert_ready(&page, "webpage", "Plain page");
+        assert_eq!(
+            enrichment(&page).extracted_text.as_deref(),
+            Some("Server rendered")
+        );
+        assert_eq!(web.requests_to(provider), ["GET"], "{url}");
+    }
+
+    let oembed_requests = || {
+        let requests = web.requests.lock().unwrap();
+        requests.iter().filter(|r| r.contains("/oembed/")).count()
+    };
+    let before = oembed_requests();
+    for url in [
+        "https://notx.com/robin/status/21",
+        "https://x.com@example.com/robin/status/21",
+        "https://example.com/robin/status/21?next=https://x.com/robin/status/21",
+    ] {
+        assert_ready(&capture_url(&app, url).await, "webpage", "Plain page");
+    }
+    assert_eq!(oembed_requests(), before);
 }

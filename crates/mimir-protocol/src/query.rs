@@ -25,6 +25,8 @@ pub struct SearchQuery {
     pub collection_id: Option<String>,
     pub cursor: Option<String>,
     pub limit: Option<u32>,
+    #[serde(default)]
+    pub deleted: bool,
 }
 
 #[must_use]

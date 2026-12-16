@@ -12,6 +12,14 @@ pub struct ResolvedEnrichment {
     pub extracted_text: String,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UserOverrides<'a> {
+    pub title: Option<&'a str>,
+    pub category: Option<&'a str>,
+    pub tags: &'a [String],
+    pub removed_tags: &'a [String],
+}
+
 #[must_use]
 pub fn normalize_tag(raw: &str) -> Option<String> {
     let normalized = raw.trim().to_ascii_lowercase();
@@ -32,7 +40,7 @@ pub fn normalize_tags(tags: &[String]) -> Vec<String> {
 
 #[must_use]
 pub fn resolve_enrichments(
-    user_tags: &[String],
+    user: &UserOverrides<'_>,
     enrichments: &[EnrichmentRecord],
     plugin_priority: &[String],
 ) -> ResolvedEnrichment {
@@ -60,14 +68,19 @@ pub fn resolve_enrichments(
     });
 
     let mut kind: Option<String> = None;
-    let mut title: Option<String> = None;
+    let mut title = non_empty(user.title).map(str::to_string);
     let mut summary: Option<String> = None;
-    let mut category: Option<String> = None;
+    let mut category = non_empty(user.category).map(str::to_ascii_lowercase);
     let mut extracted_parts = Vec::new();
     let mut seen_tags = HashSet::new();
     let mut tags = Vec::new();
 
-    push_unique_tags(user_tags, &mut seen_tags, &mut tags);
+    push_unique_tags(user.tags, &mut seen_tags, &mut tags);
+    seen_tags.extend(
+        user.removed_tags
+            .iter()
+            .filter_map(|tag| normalize_tag(tag)),
+    );
 
     for entry in ordered {
         if kind.is_none() {
@@ -171,7 +184,7 @@ mod tests {
             ];
             let priority = vec!["classifier-system1".into(), "extractor-web".into()];
 
-            let resolved = resolve_enrichments(&[], &entries, &priority);
+            let resolved = resolve_enrichments(&UserOverrides::default(), &entries, &priority);
 
             assert_eq!(resolved.kind, "article");
         }
@@ -184,7 +197,7 @@ mod tests {
             ];
             let priority = vec!["classifier-system1".into(), "extractor-web".into()];
 
-            let resolved = resolve_enrichments(&[], &entries, &priority);
+            let resolved = resolve_enrichments(&UserOverrides::default(), &entries, &priority);
 
             assert_eq!(resolved.title.as_deref(), Some("Extracted Title"));
         }
@@ -199,7 +212,11 @@ mod tests {
                 Some("timeout"),
             )];
 
-            let resolved = resolve_enrichments(&[], &entries, &["broken-plugin".into()]);
+            let resolved = resolve_enrichments(
+                &UserOverrides::default(),
+                &entries,
+                &["broken-plugin".into()],
+            );
 
             assert_eq!(resolved.kind, "unknown");
         }
@@ -213,9 +230,36 @@ mod tests {
             let user_tags = vec!["  Research ".into(), "rust".into()];
             let priority = vec!["classifier-system1".into(), "extractor-web".into()];
 
-            let resolved = resolve_enrichments(&user_tags, &entries, &priority);
+            let user = UserOverrides {
+                tags: &user_tags,
+                ..UserOverrides::default()
+            };
+
+            let resolved = resolve_enrichments(&user, &entries, &priority);
 
             assert_eq!(resolved.tags, vec!["research", "rust", "systems", "web"]);
+        }
+
+        #[test]
+        fn removed_tags_suppress_plugin_tags_but_never_user_tags() {
+            let entries = vec![enrichment(
+                "classifier-system1",
+                None,
+                None,
+                &["rust", "systems", "web"],
+                None,
+            )];
+            let user_tags = vec!["Rust".into()];
+            let removed_tags = vec!["rust".into(), " WEB ".into()];
+            let user = UserOverrides {
+                tags: &user_tags,
+                removed_tags: &removed_tags,
+                ..UserOverrides::default()
+            };
+
+            let resolved = resolve_enrichments(&user, &entries, &[]);
+
+            assert_eq!(resolved.tags, vec!["rust", "systems"]);
         }
     }
 }

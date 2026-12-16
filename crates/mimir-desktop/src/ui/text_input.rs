@@ -65,7 +65,7 @@ pub enum InputEvent {
 
 pub struct TextInput {
     focus: FocusHandle,
-    placeholder: &'static str,
+    placeholder: SharedString,
     rows: u8,
     is_masked: bool,
     buffer: TextBuffer,
@@ -142,10 +142,14 @@ impl TextLayout {
 impl EventEmitter<InputEvent> for TextInput {}
 
 impl TextInput {
-    pub fn single_line(placeholder: &'static str, text: &str, cx: &mut Context<Self>) -> Self {
+    pub fn single_line(
+        placeholder: impl Into<SharedString>,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             focus: cx.focus_handle(),
-            placeholder,
+            placeholder: placeholder.into(),
             rows: 1,
             is_masked: false,
             buffer: TextBuffer::new(text, false),
@@ -172,7 +176,7 @@ impl TextInput {
         }
         Self {
             focus: cx.focus_handle(),
-            placeholder,
+            placeholder: placeholder.into(),
             rows,
             is_masked: false,
             buffer,
@@ -512,10 +516,7 @@ impl Element for InputText {
         let buffer = &input.buffer;
         let style = window.text_style();
         let (text, color) = if input.is_empty() {
-            (
-                SharedString::from(input.placeholder),
-                rgb(theme::TEXT_FAINT).into(),
-            )
+            (input.placeholder.clone(), rgb(theme::TEXT_FAINT).into())
         } else {
             (SharedString::from(input.shown_text()), style.color)
         };

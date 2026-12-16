@@ -7,6 +7,7 @@ use mimir_platform::{DEFAULT_AI_CATEGORIES, DEFAULT_AI_TAGS, RemoteAuth, normali
 pub const USAGE: &str = "Usage: mimir [command] [options]
 
 Commands:
+  start              Start the launcher in the background without showing it
   toggle             Show the launcher, or hide it when it is visible
   show               Show the launcher (default)
   hide               Hide the launcher and keep it running
@@ -16,6 +17,9 @@ Commands:
   profile            Manage the servers Mimir connects to
   ai                 Set up the System 1 classifier on the local server
   garden             Let a System 2 model improve your tags and collections
+  collection         Create collections and choose what is in them
+  trash              Restore deleted items or remove them for good
+  plugins            List the plugins of the server
 
 Profile commands:
   profile list                   List profiles; * marks the active one (alias: ls)
@@ -74,6 +78,22 @@ Garden settings:
                                  Same as for the AI settings
   --max-items <1..100>           How many recent items to review in one run
   --reprocess                    Classify the matching items again (garden run --apply)
+
+Collection commands (<collection> is an ID or a name):
+  collection list                List collections (alias: ls)
+  collection create <name>       Create a collection you fill yourself
+  collection create <name> --smart <query>
+                                 Create a collection that follows a search, e.g. tag:rust
+  collection rename <collection> <new-name>
+  collection delete <collection> Delete a collection but keep its items (alias: rm)
+  collection add <collection> <item-id>
+  collection remove <collection> <item-id>
+                                 Take an item out of a collection (alias: rm-item)
+
+Trash commands:
+  trash list                     List deleted items, most recently deleted first (alias: ls)
+  trash restore <item-id>        Put a deleted item back
+  trash purge <item-id>          Delete an item in the trash permanently
 
 Options:
   --note             Open the form to add a note before saving (capture commands)
@@ -135,8 +155,12 @@ const GARDEN_SETTING_FLAGS: [&str; 11] = [
     "--max-items",
 ];
 
+const VAULT_FLAGS: [&str; 2] = ["--config", "--profile"];
+const COLLECTION_CREATE_FLAGS: [&str; 3] = ["--config", "--profile", "--smart"];
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Action {
+    Start,
     Toggle,
     #[default]
     Show,
@@ -151,6 +175,7 @@ pub enum Action {
 impl Action {
     fn parse(name: &str) -> Option<Self> {
         match name {
+            "start" => Some(Self::Start),
             "toggle" => Some(Self::Toggle),
             "show" => Some(Self::Show),
             "hide" => Some(Self::Hide),
@@ -290,6 +315,37 @@ pub struct GardenOptions {
     pub socket: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CollectionCommand {
+    List,
+    Create { name: String, query: Option<String> },
+    Rename { collection: String, name: String },
+    Delete(String),
+    Add { collection: String, item_id: String },
+    Remove { collection: String, item_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrashCommand {
+    List,
+    Restore(String),
+    Purge(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VaultCommand {
+    Collection(CollectionCommand),
+    Trash(TrashCommand),
+    Plugins,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultOptions {
+    pub command: VaultCommand,
+    pub config: Option<PathBuf>,
+    pub profile: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Invocation {
     Help,
@@ -297,6 +353,7 @@ pub enum Invocation {
     Profile(ProfileOptions),
     Ai(AiOptions),
     Garden(GardenOptions),
+    Vault(VaultOptions),
 }
 
 #[derive(Default)]
@@ -322,6 +379,7 @@ struct Arguments {
     has_note: bool,
     ai: AiChange,
     garden: GardenArguments,
+    smart_query: Option<String>,
 }
 
 pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Invocation, String> {
@@ -366,6 +424,12 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Invocation, 
             let rest = rest.to_vec();
             parsed.into_garden_options(&rest).map(Invocation::Garden)
         }
+        Some((command, rest)) if matches!(command.as_str(), "collection" | "trash" | "plugins") => {
+            let (command, rest) = (command.clone(), rest.to_vec());
+            parsed
+                .into_vault_options(&command, &rest)
+                .map(Invocation::Vault)
+        }
         _ => parsed.into_launch_options().map(Invocation::Run),
     }
 }
@@ -397,6 +461,7 @@ impl Arguments {
             PROFILE_SETTING_FLAGS.as_slice(),
             AI_SETTING_FLAGS.as_slice(),
             GARDEN_SETTING_FLAGS.as_slice(),
+            COLLECTION_CREATE_FLAGS.as_slice(),
         ]
         .iter()
         .any(|flags| flags.contains(&flag));
@@ -408,6 +473,7 @@ impl Arguments {
             "--config" => self.config = Some(value.into()),
             "--profile" => self.profile = Some(value),
             "--socket" => self.socket = Some(value.into()),
+            "--smart" => self.smart_query = Some(value),
             "--url" => self.url = Some(value),
             "--token" => self.set_auth(AuthSource::Given(RemoteAuth::Bearer { token: value }))?,
             "--token-env" => {
@@ -673,6 +739,30 @@ impl Arguments {
         })
     }
 
+    fn into_vault_options(self, command: &str, words: &[String]) -> Result<VaultOptions, String> {
+        let words: Vec<_> = words.iter().map(String::as_str).collect();
+        let is_create = command == "collection" && words.first() == Some(&"create");
+        self.allow_flags(if is_create {
+            &COLLECTION_CREATE_FLAGS
+        } else {
+            &VAULT_FLAGS
+        })?;
+        let command = match command {
+            "collection" => VaultCommand::Collection(collection_command(&words, self.smart_query)?),
+            "trash" => VaultCommand::Trash(trash_command(&words)?),
+            _ => match words.as_slice() {
+                [] | ["list" | "ls"] => VaultCommand::Plugins,
+                ["list" | "ls", extra, ..] => return Err(format!("unexpected argument: {extra}")),
+                [other, ..] => return Err(format!("unknown plugins command: {other}")),
+            },
+        };
+        Ok(VaultOptions {
+            command,
+            config: self.config,
+            profile: self.profile,
+        })
+    }
+
     fn new_profile(&self) -> Result<ProfileChange, String> {
         match self.change()? {
             ProfileChange::Local {
@@ -704,6 +794,74 @@ impl Arguments {
     }
 }
 
+fn collection_command(words: &[&str], query: Option<String>) -> Result<CollectionCommand, String> {
+    Ok(match *words {
+        ["list" | "ls"] => CollectionCommand::List,
+        ["create", name] => CollectionCommand::Create {
+            name: name.to_string(),
+            query,
+        },
+        ["rename", collection, name] => CollectionCommand::Rename {
+            collection: collection.to_string(),
+            name: name.to_string(),
+        },
+        ["delete" | "rm", collection] => CollectionCommand::Delete(collection.to_string()),
+        ["add", collection, item_id] => CollectionCommand::Add {
+            collection: collection.to_string(),
+            item_id: item_id.to_string(),
+        },
+        ["remove" | "rm-item", collection, item_id] => CollectionCommand::Remove {
+            collection: collection.to_string(),
+            item_id: item_id.to_string(),
+        },
+        ["create"] => return Err("collection create needs a name".to_string()),
+        ["delete" | "rm"] => {
+            return Err("collection delete needs a collection name or ID".to_string());
+        }
+        ["rename"] | ["rename", _] => {
+            return Err("collection rename needs a collection and its new name".to_string());
+        }
+        [command @ ("add" | "remove" | "rm-item")]
+        | [command @ ("add" | "remove" | "rm-item"), _] => {
+            return Err(format!(
+                "collection {command} needs a collection and an item ID"
+            ));
+        }
+        [
+            "list" | "ls" | "create" | "rename" | "delete" | "rm" | "add" | "remove" | "rm-item",
+            ..,
+            extra,
+        ] => {
+            return Err(format!(
+                "unexpected argument: {extra}; put names with spaces in quotes"
+            ));
+        }
+        [other, ..] => return Err(format!("unknown collection command: {other}")),
+        [] => {
+            return Err(
+                "collection needs a command: list, create, rename, delete, add, or remove"
+                    .to_string(),
+            );
+        }
+    })
+}
+
+fn trash_command(words: &[&str]) -> Result<TrashCommand, String> {
+    Ok(match *words {
+        ["list" | "ls"] => TrashCommand::List,
+        ["restore", item_id] => TrashCommand::Restore(item_id.to_string()),
+        ["purge", item_id] => TrashCommand::Purge(item_id.to_string()),
+        [command @ ("restore" | "purge")] => {
+            return Err(format!("trash {command} needs an item ID"));
+        }
+        ["list" | "ls" | "restore" | "purge", .., extra] => {
+            return Err(format!("unexpected argument: {extra}"));
+        }
+        [other, ..] => return Err(format!("unknown trash command: {other}")),
+        [] => return Err("trash needs a command: list, restore, or purge".to_string()),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -726,6 +884,13 @@ mod tests {
                 "quit",
                 LaunchOptions {
                     action: Action::Quit,
+                    ..LaunchOptions::default()
+                },
+            ),
+            (
+                "start",
+                LaunchOptions {
+                    action: Action::Start,
                     ..LaunchOptions::default()
                 },
             ),
@@ -999,6 +1164,78 @@ mod tests {
     }
 
     #[test]
+    fn vault_commands_accept_aliases_a_config_and_a_profile() {
+        let collection = VaultCommand::Collection;
+        let create = |query: Option<&str>| {
+            collection(CollectionCommand::Create {
+                name: "Kitchen".into(),
+                query: query.map(str::to_string),
+            })
+        };
+        let remove = collection(CollectionCommand::Remove {
+            collection: "kitchen".into(),
+            item_id: "item-1".into(),
+        });
+        let cases = [
+            ("collection list", collection(CollectionCommand::List)),
+            ("collection ls", collection(CollectionCommand::List)),
+            ("collection create Kitchen", create(None)),
+            (
+                "collection create --smart -tag:archive Kitchen",
+                create(Some("-tag:archive")),
+            ),
+            (
+                "collection rename kitchen Garage",
+                collection(CollectionCommand::Rename {
+                    collection: "kitchen".into(),
+                    name: "Garage".into(),
+                }),
+            ),
+            (
+                "collection delete kitchen",
+                collection(CollectionCommand::Delete("kitchen".into())),
+            ),
+            (
+                "collection rm kitchen",
+                collection(CollectionCommand::Delete("kitchen".into())),
+            ),
+            (
+                "collection add kitchen item-1",
+                collection(CollectionCommand::Add {
+                    collection: "kitchen".into(),
+                    item_id: "item-1".into(),
+                }),
+            ),
+            ("collection remove kitchen item-1", remove.clone()),
+            ("collection rm-item kitchen item-1", remove),
+            ("trash list", VaultCommand::Trash(TrashCommand::List)),
+            ("trash ls", VaultCommand::Trash(TrashCommand::List)),
+            (
+                "trash restore item-1",
+                VaultCommand::Trash(TrashCommand::Restore("item-1".into())),
+            ),
+            (
+                "trash purge item-1",
+                VaultCommand::Trash(TrashCommand::Purge("item-1".into())),
+            ),
+            ("plugins", VaultCommand::Plugins),
+            ("plugins list", VaultCommand::Plugins),
+        ];
+        for (line, command) in cases {
+            let expected = VaultOptions {
+                command,
+                config: Some("/d.toml".into()),
+                profile: Some("vps".into()),
+            };
+            assert_eq!(
+                parse(&format!("--config /d.toml {line} --profile=vps")),
+                Ok(Invocation::Vault(expected)),
+                "{line:?}"
+            );
+        }
+    }
+
+    #[test]
     fn rejects_ambiguous_or_incomplete_input() {
         for line in [
             "launch",
@@ -1073,6 +1310,28 @@ mod tests {
             "garden configure --protocol openai",
             "garden configure --api-key k --api-key-env K",
             "show --apply",
+            "start --note",
+            "collection",
+            "collection nope",
+            "collection list extra",
+            "collection create",
+            "collection create My list",
+            "collection create list --smart",
+            "collection rename list",
+            "collection rename my list other",
+            "collection rename list other --smart tag:rust",
+            "collection delete",
+            "collection add list",
+            "collection remove list",
+            "collection list --socket /s.sock",
+            "trash",
+            "trash nope",
+            "trash list extra",
+            "trash restore",
+            "trash purge a b",
+            "trash purge a --smart tag:rust",
+            "plugins nope",
+            "plugins --apply",
         ] {
             assert!(parse(line).is_err(), "{line:?}");
         }

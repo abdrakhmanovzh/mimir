@@ -100,7 +100,7 @@ async fn start_models() -> (String, Arc<Mutex<Vec<Value>>>) {
     (url, prompts)
 }
 
-fn write_config(dir: &Path, bind: &str) {
+pub fn write_config(dir: &Path, bind: &str) {
     std::fs::write(
         dir.join("test-binary"),
         std::env::current_exe().unwrap().to_str().unwrap(),

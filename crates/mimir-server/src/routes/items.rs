@@ -2,7 +2,7 @@ use axum::Json;
 use axum::extract::{FromRequest, Multipart, Path, Query, RawQuery, Request, State};
 use axum::http::{StatusCode, header};
 use bytes::Bytes;
-use mimir_core::{CoreError, DeleteMode, ItemPatch, NewBlob, NewItem, new_id};
+use mimir_core::{CoreError, DeleteMode, ItemPatch, NewBlob, NewItem, new_id, normalize_tags};
 use mimir_plugin_rt::{IngestDraft, PluginError};
 use mimir_protocol::{
     BlobRole, BlobSummary, CreateItemRequest, FilterTerm, ItemDetail, ItemStatus, ItemSummary,
@@ -65,6 +65,26 @@ pub async fn create(
     }
 
     let now = now_ms();
+    let user_note = clean_text(draft.user_note);
+    if let Some(url) = source_url.as_deref()
+        && input.files.is_empty()
+        && let Some(existing) = state
+            .items
+            .find_active_by_source_url(&actor.id, url)
+            .await?
+    {
+        let merged = merge_capture(
+            &state,
+            &actor.id,
+            existing,
+            user_note,
+            &draft.user_tags,
+            now,
+        )
+        .await?;
+        return Ok((StatusCode::OK, Json(merged)));
+    }
+
     let item = state
         .items
         .create_item(NewItem {
@@ -72,7 +92,7 @@ pub async fn create(
             owner_id: actor.id.clone(),
             source_url,
             raw_text,
-            user_note: clean_text(draft.user_note),
+            user_note,
             user_tags: draft.user_tags,
             visibility: draft.visibility,
             created_at: now,
@@ -104,6 +124,34 @@ pub async fn create(
     }
 }
 
+async fn merge_capture(
+    state: &AppState,
+    owner_id: &str,
+    existing: ItemSummary,
+    note: Option<String>,
+    tags: &[String],
+    now: i64,
+) -> Result<ItemDetail, ApiError> {
+    let user_tags = normalize_tags(&[existing.user_tags.as_slice(), tags].concat());
+    let patch = ItemPatch {
+        user_note: merge_note(existing.user_note, note),
+        user_tags: (user_tags != existing.user_tags).then_some(user_tags),
+        updated_at: now,
+        ..ItemPatch::default()
+    };
+    apply_user_patch(state, owner_id, &existing.id, patch).await?;
+    load_detail(state, owner_id, &existing.id).await
+}
+
+fn merge_note(existing: Option<String>, added: Option<String>) -> PatchField<String> {
+    match (clean_text(existing), added) {
+        (_, None) => PatchField::Missing,
+        (Some(existing), Some(added)) if existing.contains(added.trim()) => PatchField::Missing,
+        (Some(existing), Some(added)) => PatchField::Value(format!("{existing}\n\n{added}")),
+        (None, Some(added)) => PatchField::Value(added),
+    }
+}
+
 async fn persist_capture(
     state: &AppState,
     owner_id: &str,
@@ -123,34 +171,39 @@ async fn persist_capture(
         );
     }
 
-    let registry = state.registry();
-    let summary = match first_stage(&registry, None) {
-        Some(first) => {
-            enqueue_stage(state, owner_id, &item_id, first, None, now)
-                .await
-                .map_err(wrap)?;
-            item
-        }
-        None => state
-            .items
-            .update_item(
-                owner_id,
-                &item_id,
-                ItemPatch {
-                    status: Some(ItemStatus::Ready),
-                    updated_at: now,
-                    ..ItemPatch::default()
-                },
-            )
-            .await
-            .map_err(wrap)?,
-    };
+    let summary = start_pipeline(state, owner_id, item, now)
+        .await
+        .map_err(wrap)?;
 
     Ok(ItemDetail {
         summary,
         blobs,
         enrichments: Vec::new(),
     })
+}
+
+async fn start_pipeline(
+    state: &AppState,
+    owner_id: &str,
+    item: ItemSummary,
+    now: i64,
+) -> Result<ItemSummary, CoreError> {
+    if let Some(first) = first_stage(&state.registry(), None) {
+        enqueue_stage(state, owner_id, &item.id, first, None, now).await?;
+        return Ok(item);
+    }
+    state
+        .items
+        .update_item(
+            owner_id,
+            &item.id,
+            ItemPatch {
+                status: Some(ItemStatus::Ready),
+                updated_at: now,
+                ..ItemPatch::default()
+            },
+        )
+        .await
 }
 
 async fn store_blob(
@@ -300,6 +353,16 @@ fn clean_text(value: Option<String>) -> Option<String> {
     value.filter(|v| !v.trim().is_empty())
 }
 
+fn clean_override(field: PatchField<String>) -> PatchField<String> {
+    match field {
+        PatchField::Value(value) => match value.trim() {
+            "" => PatchField::Null,
+            trimmed => PatchField::Value(trimmed.to_string()),
+        },
+        other => other,
+    }
+}
+
 fn ingest_error(err: PluginError) -> ApiError {
     match err {
         PluginError::Runtime { plugin, message } => ApiError::new(
@@ -319,6 +382,7 @@ struct ListParams {
     collection: Option<String>,
     cursor: Option<String>,
     limit: Option<u32>,
+    deleted: Option<bool>,
 }
 
 fn parse_list_params(raw: Option<&str>) -> Result<ListParams, ApiError> {
@@ -340,6 +404,12 @@ fn parse_list_params(raw: Option<&str>) -> Result<ListParams, ApiError> {
                     .parse::<u32>()
                     .map_err(|_| ApiError::bad_request(format!("invalid limit: {value}")))?;
                 params.limit = Some(limit);
+            }
+            "deleted" => {
+                let deleted = value
+                    .parse::<bool>()
+                    .map_err(|_| ApiError::bad_request(format!("invalid deleted: {value}")))?;
+                params.deleted = Some(deleted);
             }
             _ => {}
         }
@@ -382,6 +452,7 @@ pub async fn list(
     query.collection_id = params.collection.filter(|c| !c.is_empty());
     query.cursor = params.cursor.filter(|c| !c.is_empty());
     query.limit = params.limit;
+    query.deleted = params.deleted.unwrap_or_default();
 
     let page = state.items.search(&actor.id, query).await?;
     Ok(Json(page))
@@ -392,11 +463,14 @@ pub async fn get_one(
     AuthenticatedActor(actor): AuthenticatedActor,
     Path(id): Path<String>,
 ) -> Result<Json<ItemDetail>, ApiError> {
+    load_detail(&state, &actor.id, &id).await.map(Json)
+}
+
+async fn load_detail(state: &AppState, owner_id: &str, id: &str) -> Result<ItemDetail, ApiError> {
     state
         .items
-        .get_item(&actor.id, &id)
+        .get_item(owner_id, id)
         .await?
-        .map(Json)
         .ok_or_else(|| ApiError::not_found(format!("item {id}")))
 }
 
@@ -407,41 +481,50 @@ pub async fn update(
     body: Result<Json<UpdateItemRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<ItemSummary>, ApiError> {
     let Json(body) = body?;
-    let tags_changed = body.user_tags.is_some();
-    let now = now_ms();
+    let patch = ItemPatch {
+        user_note: body.user_note,
+        user_title: clean_override(body.user_title),
+        user_category: clean_override(body.user_category),
+        user_tags: body.user_tags,
+        removed_tags: body.removed_tags.as_deref().map(normalize_tags),
+        visibility: body.visibility,
+        status: None,
+        preview_blob_id: PatchField::Missing,
+        updated_at: now_ms(),
+    };
+    apply_user_patch(&state, &actor.id, &id, patch)
+        .await
+        .map(Json)
+}
 
-    let mut summary = state
-        .items
-        .update_item(
-            &actor.id,
-            &id,
-            ItemPatch {
-                user_note: body.user_note,
-                user_tags: body.user_tags,
-                visibility: body.visibility,
-                status: None,
-                preview_blob_id: PatchField::Missing,
-                updated_at: now,
-            },
-        )
-        .await?;
+async fn apply_user_patch(
+    state: &AppState,
+    owner_id: &str,
+    id: &str,
+    patch: ItemPatch,
+) -> Result<ItemSummary, ApiError> {
+    let now = patch.updated_at;
+    let affects_resolved = !patch.user_title.is_missing()
+        || !patch.user_category.is_missing()
+        || patch.user_tags.is_some()
+        || patch.removed_tags.is_some();
 
-    if tags_changed {
-        let registry = state.registry();
+    let mut summary = state.items.update_item(owner_id, id, patch).await?;
+    if affects_resolved {
         summary = state
             .items
-            .recompute_resolved(&id, registry.enabled_ids(), now)
+            .recompute_resolved(id, state.registry().enabled_ids(), now)
             .await?;
     }
 
     state.events.publish(
-        &actor.id,
+        owner_id,
         ServerEvent::ItemUpdated {
             item_id: summary.id.clone(),
             status: summary.status,
         },
     );
-    Ok(Json(summary))
+    Ok(summary)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -487,6 +570,33 @@ pub async fn remove(
     });
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn restore(
+    State(state): State<AppState>,
+    AuthenticatedActor(actor): AuthenticatedActor,
+    Path(id): Path<String>,
+) -> Result<Json<ItemSummary>, ApiError> {
+    let now = now_ms();
+    let mut summary = state
+        .items
+        .restore_item(&actor.id, &id, now)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("item {id}")))?;
+
+    if matches!(summary.status, ItemStatus::Pending | ItemStatus::Processing) {
+        summary = start_pipeline(&state, &actor.id, summary, now).await?;
+        state.worker_notify.notify_one();
+    }
+
+    state.events.publish(
+        &actor.id,
+        ServerEvent::ItemUpdated {
+            item_id: summary.id.clone(),
+            status: summary.status,
+        },
+    );
+    Ok(Json(summary))
 }
 
 pub async fn reprocess(

@@ -7,7 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use image::{ImageFormat, RgbaImage};
 use mimir_client_sdk::{Bytes, ClientAuth, ClientConfig, MimirClient, UploadFile};
-use mimir_core::BlobStore;
+use mimir_core::{BlobStore, EnrichmentInput};
 use mimir_desktop::palette::palette;
 use mimir_desktop::plugins::ClientPlugins;
 use mimir_desktop::profile::ProfileStore;
@@ -17,7 +17,7 @@ use mimir_platform::{
     Clipboard, ClipboardContent, Notifier, PlatformError, PlatformResult, ScreenshotCapturer,
 };
 use mimir_plugin_rt::{PluginRegistry, PluginTarget, RuntimeConfig};
-use mimir_protocol::{CreateItemRequest, ItemDetail};
+use mimir_protocol::{CreateItemRequest, ItemDetail, ItemSummary, JobStage};
 use mimir_server::{
     AppSettings, AppState, ServerHostBridge, Stores, WorkerSettings, build_router, bundled_plugins,
     spawn_worker,
@@ -236,6 +236,29 @@ impl LiveServer {
             ..CreateItemRequest::default()
         };
         self.client.create_item(&request).await.unwrap().summary.id
+    }
+
+    pub async fn enrich(&self, item_id: &str, title: &str, auto_tags: &[&str]) -> ItemSummary {
+        let items = &self.state.items;
+        items
+            .upsert_enrichment(EnrichmentInput {
+                item_id: item_id.to_string(),
+                plugin_id: "classifier".to_string(),
+                stage: JobStage::Classify,
+                detected_kind: None,
+                title: Some(title.to_string()),
+                summary: None,
+                extracted_text: None,
+                category: None,
+                auto_tags: auto_tags.iter().map(|tag| (*tag).to_string()).collect(),
+                confidence: None,
+                data: Value::Null,
+                error: None,
+                updated_at: 1,
+            })
+            .await
+            .unwrap();
+        items.recompute_resolved(item_id, &[], 1).await.unwrap()
     }
 
     pub async fn create_image(&self, shade: u8) -> ItemDetail {

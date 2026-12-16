@@ -292,3 +292,54 @@ async fn hard_delete_item_returns_not_found_after_purge() {
 
     assert!(err.is_not_found(), "unexpected: {err:?}");
 }
+
+#[tokio::test]
+async fn deleted_items_are_listed_and_restored() {
+    let server = LiveServer::start().await;
+    let client = server.client();
+    let id = create_text(&client, "bring me back").await.summary.id;
+    let listed = async |deleted: bool| {
+        let params = ListItemsParams::new().with_deleted(deleted);
+        let page = client.list_items(&params).await.unwrap();
+        page.items
+            .into_iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>()
+    };
+
+    client.delete_item(&id).await.unwrap();
+    assert_eq!(
+        (listed(false).await, listed(true).await),
+        (vec![], vec![id.clone()])
+    );
+
+    let restored = client.restore_item(&id).await.unwrap();
+    assert_eq!(restored.id, id);
+    assert_eq!(
+        (listed(false).await, listed(true).await),
+        (vec![id.clone()], vec![])
+    );
+    assert!(client.restore_item(&id).await.unwrap_err().is_not_found());
+}
+
+#[tokio::test]
+async fn create_item_returns_the_existing_item_for_a_known_url() {
+    let server = LiveServer::start().await;
+    let client = server.client();
+    let link = |tag: &str| CreateItemRequest {
+        source_url: Some("https://example.com/twice".to_string()),
+        user_tags: vec![tag.to_string()],
+        ..CreateItemRequest::default()
+    };
+
+    let first = client.create_item(&link("one")).await.unwrap();
+    let second = client.create_item(&link("two")).await.unwrap();
+    let third = client
+        .create_item_with_files(&link("three"), Vec::new())
+        .await
+        .unwrap();
+
+    assert_eq!(second.summary.id, first.summary.id);
+    assert_eq!(third.summary.id, first.summary.id);
+    assert_eq!(third.summary.user_tags, ["one", "two", "three"]);
+}

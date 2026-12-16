@@ -1,3 +1,4 @@
+use std::borrow::Borrow;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,11 +10,12 @@ use mimir_protocol::{CreateItemRequest, ItemSummary, PatchField, UpdateItemReque
 use url::Url;
 
 use crate::error::{DesktopError, DesktopResult};
+use crate::presentation;
 
 pub const MAX_UPLOAD_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_TEXT_BYTES: usize = 1024 * 1024;
-const CLIPBOARD_IMAGE_FILENAME: &str = "clipboard.png";
-const SCREENSHOT_FILENAME: &str = "screenshot.png";
+pub const CLIPBOARD_IMAGE_FILENAME: &str = "clipboard.png";
+pub const SCREENSHOT_FILENAME: &str = "screenshot.png";
 const PNG_MIME: &str = "image/png";
 const FALLBACK_MIME: &str = "application/octet-stream";
 
@@ -173,24 +175,70 @@ pub fn parse_tags(input: &str) -> Vec<String> {
 }
 
 #[must_use]
-pub fn format_tags(tags: &[String]) -> String {
+pub fn format_tags<S: Borrow<str>>(tags: &[S]) -> String {
     tags.join(", ")
 }
 
 #[must_use]
-pub fn edit_request(item: &ItemSummary, note: &str, tags: &str) -> Option<UpdateItemRequest> {
-    let user_note = if note == item.user_note.as_deref().unwrap_or_default() {
+pub fn edit_request(
+    item: &ItemSummary,
+    title: &str,
+    note: &str,
+    tags: &str,
+) -> Option<UpdateItemRequest> {
+    let (user_tags, removed_tags) = edited_tags(item, tags);
+    let request = UpdateItemRequest {
+        user_note: edited_text(item.user_note.as_deref(), note),
+        user_title: edited_text(item.user_title.as_deref(), title),
+        user_tags: (user_tags != item.user_tags).then_some(user_tags),
+        removed_tags: (removed_tags != item.removed_tags).then_some(removed_tags),
+        ..UpdateItemRequest::default()
+    };
+    (request != UpdateItemRequest::default()).then_some(request)
+}
+
+fn edited_text(current: Option<&str>, edited: &str) -> PatchField<String> {
+    if edited == current.unwrap_or_default() {
         PatchField::Missing
     } else {
-        non_blank(note).map_or(PatchField::Null, PatchField::Value)
-    };
-    let user_tags = (tags != format_tags(&item.user_tags)).then(|| parse_tags(tags));
-    let is_changed = !user_note.is_missing() || user_tags.is_some();
-    is_changed.then(|| UpdateItemRequest {
-        user_note,
-        user_tags,
-        ..UpdateItemRequest::default()
-    })
+        non_blank(edited).map_or(PatchField::Null, PatchField::Value)
+    }
+}
+
+fn edited_tags(item: &ItemSummary, input: &str) -> (Vec<String>, Vec<String>) {
+    let shown = presentation::tags(item);
+    if input == format_tags(&shown) {
+        return (item.user_tags.clone(), item.removed_tags.clone());
+    }
+
+    let mut kept = Vec::new();
+    for entry in input.split(',').map(str::trim) {
+        let tags = if shown.contains(&entry) {
+            vec![entry.to_string()]
+        } else {
+            parse_tags(entry)
+        };
+        for tag in tags {
+            if !kept.contains(&tag) {
+                kept.push(tag);
+            }
+        }
+    }
+
+    let is_auto = |tag: &String| item.resolved_tags.contains(tag) && !item.user_tags.contains(tag);
+    let newly_removed = item
+        .resolved_tags
+        .iter()
+        .filter(|tag| !item.removed_tags.contains(tag));
+    let removed_tags = item
+        .removed_tags
+        .iter()
+        .chain(newly_removed)
+        .filter(|tag| !kept.contains(tag))
+        .cloned()
+        .collect();
+    kept.retain(|tag| !is_auto(tag));
+    (kept, removed_tags)
 }
 
 fn non_blank(text: &str) -> Option<String> {
