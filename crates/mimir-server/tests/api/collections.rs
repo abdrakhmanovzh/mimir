@@ -1,6 +1,8 @@
-use crate::common::{TestApp, multi_user_auth};
+use crate::common::{TestApp, detail, filing_plugin, id_of, multi_user_auth};
 use axum::http::StatusCode;
-use mimir_protocol::{CollectionKind, CollectionSummary, ItemSummary, Page, Visibility};
+use mimir_protocol::{
+    CollectionKind, CollectionSummary, ItemStatus, ItemSummary, Page, Visibility,
+};
 use serde_json::json;
 
 async fn create_collection(app: &TestApp, body: serde_json::Value) -> CollectionSummary {
@@ -278,4 +280,52 @@ async fn collections_are_isolated_between_owners() {
         .status;
 
     assert_eq!((listed.len(), deleted), (0, StatusCode::NOT_FOUND));
+}
+
+#[tokio::test]
+async fn plugins_file_items_only_into_the_owners_manual_collections() {
+    let app = TestApp::builder()
+        .auth("test-auth-multi")
+        .plugin(multi_user_auth())
+        .plugin(filing_plugin())
+        .build()
+        .await;
+    let alice = app.as_user("alice");
+    let bob = app.as_user("bob");
+    let manual = create_collection(&alice, json!({ "name": "List", "kind": "manual" })).await;
+    let smart = create_collection(
+        &alice,
+        json!({ "name": "Smart", "kind": "smart", "query": "kind:none" }),
+    )
+    .await;
+    let foreign = create_collection(&bob, json!({ "name": "Bob", "kind": "manual" })).await;
+
+    let requested = [
+        manual.id.as_str(),
+        &manual.id,
+        &smart.id,
+        &foreign.id,
+        "missing",
+    ]
+    .join(" ");
+    let id = id_of(&alice.create_text(&requested, &[]).await);
+    app.run_jobs().await;
+
+    let item = detail(&alice, &id).await;
+    assert_eq!(item.summary.status, ItemStatus::Ready);
+    assert_eq!(
+        item.enrichments[0].data["names"],
+        json!(["List:manual", "Smart:smart"])
+    );
+    for (user, collection, expected) in [
+        (&alice, &manual, vec![requested.clone()]),
+        (&alice, &smart, vec![]),
+        (&bob, &foreign, vec![]),
+    ] {
+        let page: Page<ItemSummary> = user
+            .get(&format!("/v1/items?collection={}", collection.id))
+            .await
+            .json();
+        assert_eq!(item_texts(&page), expected, "{}", collection.name);
+    }
 }

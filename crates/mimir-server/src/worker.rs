@@ -2,7 +2,10 @@ use std::sync::Arc;
 
 use mimir_core::{CoreError, CoreResult, EnrichmentInput, ItemPatch, JobRecord};
 use mimir_plugin_rt::{EnrichmentOutput, HookContext, PluginRegistry};
-use mimir_protocol::{EnrichmentRecord, ItemDetail, ItemStatus, JobStage, ServerEvent};
+use mimir_protocol::{
+    CollectionKind, CollectionSummary, EnrichmentRecord, ItemDetail, ItemStatus, JobStage,
+    ServerEvent,
+};
 use serde_json::Value;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -99,6 +102,7 @@ async fn execute_job(state: &AppState, job: &JobRecord) -> CoreResult<()> {
         item: detail.summary,
         blobs: detail.blobs,
         enrichments: detail.enrichments,
+        collections: state.collections.list_collections(&job.owner_id).await?,
     };
 
     let mut failures: Vec<(String, String)> = Vec::new();
@@ -107,7 +111,9 @@ async fn execute_job(state: &AppState, job: &JobRecord) -> CoreResult<()> {
             .run_enrichment_hook(&plugin_id, job.stage, &ctx)
             .await
         {
-            Ok(Some(output)) => {
+            Ok(Some(mut output)) => {
+                let collection_ids = std::mem::take(&mut output.collection_ids);
+                file_into_collections(state, job, &ctx.collections, &collection_ids).await?;
                 state
                     .items
                     .upsert_enrichment(enrichment_input(job, &plugin_id, output, None))
@@ -181,6 +187,28 @@ async fn execute_job(state: &AppState, job: &JobRecord) -> CoreResult<()> {
         );
     }
     advance(state, &registry, job).await
+}
+
+async fn file_into_collections(
+    state: &AppState,
+    job: &JobRecord,
+    collections: &[CollectionSummary],
+    requested_ids: &[String],
+) -> CoreResult<()> {
+    let requested = collections.iter().filter(|collection| {
+        collection.kind == CollectionKind::Manual && requested_ids.contains(&collection.id)
+    });
+    for collection in requested {
+        match state
+            .collections
+            .add_item_to_collection(&job.owner_id, &collection.id, &job.item_id, now_ms())
+            .await
+        {
+            Ok(()) | Err(CoreError::NotFound(_) | CoreError::InvalidInput(_)) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 async fn advance(state: &AppState, registry: &PluginRegistry, job: &JobRecord) -> CoreResult<()> {

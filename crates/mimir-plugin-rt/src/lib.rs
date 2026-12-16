@@ -1,4 +1,3 @@
-pub mod ai;
 mod bindings;
 pub mod client_ui;
 pub mod error;
@@ -10,7 +9,6 @@ pub mod manifest;
 pub mod runtime;
 pub mod sdk;
 
-pub use ai::{AiImage, AiPolicy, AiStructuredRequest, SchemaField, SchemaSpec};
 pub use client_ui::{
     ClientCommand, ClientCommandAction, ClientCommandsContext, ClientPreviewOutput, PluginCommand,
     PluginPreview, PreviewBlock, PreviewKeyValue, PreviewTone,

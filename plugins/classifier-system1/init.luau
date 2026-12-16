@@ -1,0 +1,536 @@
+local MAX_TAGS = 8
+local MAX_COLLECTIONS = 64
+local MAX_READ_IMAGE_BYTES = 16 * 1024 * 1024
+local MAX_IMAGE_BYTES = 6 * 1024 * 1024
+local MAX_RESIZED_IMAGE_BYTES = 2 * 1024 * 1024
+local MAX_IMAGE_EDGE = 1600
+local MAX_ERROR_CHARS = 300
+local REDACTED = "[redacted]"
+
+local VISUAL_KINDS = { image = true, screenshot = true }
+
+local IMAGE_FORMATS = {
+	["image/png"] = "png",
+	["image/jpeg"] = "jpg",
+	["image/webp"] = "webp",
+	["image/gif"] = "gif",
+}
+
+local IMAGE_REJECTIONS = { [400] = true, [415] = true, [422] = true }
+
+local KIND_DESCRIPTIONS = {
+	article = "A written piece to read, such as a blog post, news story, essay or paper",
+	snippet = "A short fragment of source code, a command, configuration or terminal output",
+	note = "A thought, reminder or plain text written by the person who saved it",
+	image = "A photo, illustration, diagram or other picture that is not a screen capture",
+	screenshot = "A capture of a computer or phone screen showing an app, website or terminal",
+	file = "A document, archive, recording or other file kept for its contents",
+	bookmark = "A link to a website, product, tool or service to come back to",
+	reference = "Documentation, a specification, a manual or other material to look things up in",
+}
+
+local CATEGORY_DESCRIPTIONS = {
+	engineering = "Software, programming, infrastructure, hardware and technical tools",
+	research = "Scientific or scholarly findings, studies, experiments and analysis",
+	design = "Visual, interface, product or graphic design, typography and art",
+	finance = "Money, purchases, receipts, invoices, banking, taxes and investing",
+	personal = "Private life, such as health, family, home, travel, food and hobbies",
+	reference = "General facts, definitions and how-to material on subjects outside the other categories",
+	work = "Job tasks, meetings, projects, clients, hiring and career",
+	other = "Anything that fits none of the other categories",
+}
+
+local function non_empty(value)
+	local start = value and string.find(value, "%S")
+	return start and string.match(value, ".*%S", start)
+end
+
+local function truncate_chars(value, max_chars)
+	local limit = math.max(1, math.floor(max_chars))
+	local cut = utf8.offset(value, limit + 1)
+	return if cut then string.sub(value, 1, cut - 1) else value
+end
+
+local function unique_labels(values)
+	local labels = {}
+	local seen = {}
+	for _, value in values do
+		local text = non_empty(value)
+		local label = text and string.lower(text)
+		if label and not seen[label] then
+			seen[label] = true
+			table.insert(labels, label)
+		end
+	end
+	return labels
+end
+
+local function add_signal(signals, label, value)
+	local text = non_empty(value)
+	if text then
+		table.insert(signals, `{label}: {text}`)
+	end
+end
+
+local function usable_enrichments(enrichments)
+	local usable = {}
+	for _, enrichment in enrichments do
+		if enrichment.error == nil then
+			table.insert(usable, enrichment)
+		end
+	end
+	return usable
+end
+
+local function add_attachments(signals, blobs)
+	for _, blob in blobs do
+		if blob.role ~= "preview" then
+			add_signal(signals, "Attachment", `{blob.filename or "unnamed"} ({blob.mime_type})`)
+		end
+	end
+end
+
+local function build_state(ctx)
+	local item = ctx.item
+	local enrichments = usable_enrichments(ctx.enrichments)
+	local signals = {}
+
+	add_signal(signals, "URL", item.source_url)
+	add_attachments(signals, ctx.blobs)
+	for _, enrichment in enrichments do
+		add_signal(signals, "Title", enrichment.title)
+		add_signal(signals, "Description", enrichment.summary)
+	end
+	add_signal(signals, "User note", item.user_note)
+	add_signal(signals, "Captured text", item.raw_text)
+	for _, enrichment in enrichments do
+		add_signal(signals, "Content", enrichment.extracted_text)
+	end
+	if #signals == 0 then
+		return nil
+	end
+
+	if item.resolved_kind ~= "unknown" then
+		table.insert(signals, 1, `Kind detected so far: {item.resolved_kind}`)
+	end
+	return truncate_chars(table.concat(signals, "\n"), mimir.config.max_prompt_chars)
+end
+
+local function has_text(ctx)
+	local item = ctx.item
+	if non_empty(item.source_url) or non_empty(item.user_note) or non_empty(item.raw_text) then
+		return true
+	end
+	for _, enrichment in usable_enrichments(ctx.enrichments) do
+		if non_empty(enrichment.summary) or non_empty(enrichment.extracted_text) then
+			return true
+		end
+	end
+	return false
+end
+
+local function find_image(blobs, role, max_bytes)
+	for _, blob in blobs do
+		if blob.role == role and IMAGE_FORMATS[blob.mime_type] and blob.byte_size <= max_bytes then
+			return blob
+		end
+	end
+	return nil
+end
+
+local function prepare_original_image(blob)
+	local ok, resized = pcall(mimir.image.thumbnail, blob.bytes, {
+		max_width = MAX_IMAGE_EDGE,
+		max_height = MAX_IMAGE_EDGE,
+		format = "jpeg",
+	})
+	if ok and resized and #resized.bytes <= MAX_RESIZED_IMAGE_BYTES then
+		return { mime_type = resized.mime_type, data = resized.bytes }
+	end
+	if #blob.bytes <= MAX_IMAGE_BYTES then
+		return { mime_type = blob.mime_type, data = blob.bytes }
+	end
+	return nil
+end
+
+local function read_image(ctx)
+	if has_text(ctx) and not VISUAL_KINDS[ctx.item.resolved_kind] then
+		return nil
+	end
+	local original = find_image(ctx.blobs, "original", MAX_READ_IMAGE_BYTES)
+	if original then
+		local blob = mimir.blobs.read(original.id)
+		local prepared = blob and prepare_original_image(blob)
+		if prepared then
+			return prepared
+		end
+	end
+	local preview = find_image(ctx.blobs, "preview", MAX_IMAGE_BYTES)
+	local blob = preview and mimir.blobs.read(preview.id)
+	return blob and { mime_type = blob.mime_type, data = blob.bytes }
+end
+
+local function choice_question(instructions, labels, descriptions, noun)
+	if #labels == 0 then
+		return nil
+	end
+	local criteria = {}
+	for _, label in labels do
+		criteria[label] = descriptions[label] or `The {noun} "{label}" fits the item best`
+	end
+	return { type = "choice", instructions = instructions, criteria = criteria }
+end
+
+local function tag_question(tag)
+	return {
+		type = "noul",
+		instructions = `Should this saved item be tagged "{tag}"?`,
+		criteria = {
+			true_description = `"{tag}" describes a main subject or purpose of the item`,
+			false_description = `"{tag}" is unrelated to the item or only mentioned in passing`,
+		},
+	}
+end
+
+local function collection_question(name)
+	return {
+		type = "noul",
+		instructions = `Does this saved item belong in the collection "{name}"?`,
+		criteria = {
+			true_description = `The item clearly fits the theme of "{name}"`,
+			false_description = `The item does not fit "{name}", or the match is doubtful`,
+		},
+	}
+end
+
+local function manual_collections(collections)
+	local manual = {}
+	for _, collection in collections do
+		if collection.kind == "manual" then
+			table.insert(manual, collection)
+			if #manual >= MAX_COLLECTIONS then
+				break
+			end
+		end
+	end
+	return manual
+end
+
+local function build_questions(tags, collections)
+	local questions = {
+		detected_kind = choice_question(
+			"What kind of item is this?",
+			unique_labels(mimir.config.taxonomy),
+			KIND_DESCRIPTIONS,
+			"kind"
+		),
+		category = choice_question(
+			"Which category is this item mainly about?",
+			unique_labels(mimir.config.categories),
+			CATEGORY_DESCRIPTIONS,
+			"category"
+		),
+	}
+	for _, tag in tags do
+		questions[`tag:{tag}`] = tag_question(tag)
+	end
+	for _, collection in collections do
+		questions[`collection:{collection.id}`] = collection_question(collection.name)
+	end
+	return questions
+end
+
+local function bearer_auth(api_key)
+	return "Authorization", `Bearer {api_key}`
+end
+
+local function google_auth(api_key)
+	return "x-goog-api-key", api_key
+end
+
+local function systemone_body(state, image)
+	if image == nil then
+		return { state = state }
+	end
+	local asset = {
+		type = "image",
+		format = IMAGE_FORMATS[image.mime_type],
+		data_base64 = mimir.base64.encode(image.data),
+	}
+	return {
+		state = { text = state, images = { "image-1" } },
+		assets = { ["image-1"] = asset },
+	}, { ["TypeSafe-Danger-Zone-Images"] = "true" }
+end
+
+local function gemini_body(state, image)
+	if image == nil then
+		return { input = state }
+	end
+	return {
+		input = {
+			{ type = "text", text = state },
+			{ type = "image", mime_type = image.mime_type, data = mimir.base64.encode(image.data) },
+		},
+	}
+end
+
+local function openai_body(state, image)
+	if image == nil then
+		return { input = state }
+	end
+	local url = `data:{image.mime_type};base64,{mimir.base64.encode(image.data)}`
+	local content = {
+		{ type = "input_text", text = state },
+		{ type = "input_image", image_url = { url = url } },
+	}
+	return { input = { { role = "user", content = content } } }
+end
+
+local PROTOCOLS = {
+	systemone = { path = "/systemone", auth = bearer_auth, body = systemone_body },
+	gemini = { path = "/decisions", auth = google_auth, body = gemini_body },
+	openai = { path = "/decisions", auth = bearer_auth, body = openai_body },
+}
+
+local function select_protocol(name)
+	local protocol = PROTOCOLS[name]
+	if protocol == nil then
+		error(`unknown decision protocol "{name}", expected systemone, gemini, or openai`, 0)
+	end
+	return protocol
+end
+
+local function resolve_api_key()
+	local api_key = non_empty(mimir.config.api_key)
+	local env_name = non_empty(mimir.config.api_key_env)
+	if api_key or env_name == nil then
+		return api_key
+	end
+	return non_empty(mimir.env.get(env_name)) or error(`missing api key in environment variable {env_name}`, 0)
+end
+
+local function endpoint(base_url, path)
+	local base, query = string.match(base_url, "^%s*([^?#%s]*)(%S*)")
+	base = string.gsub(base, "/+$", "")
+	if string.sub(base, -#path) ~= path then
+		base ..= path
+	end
+	return base .. query
+end
+
+local function safe_text(text, api_key)
+	local redacted = if api_key then table.concat(string.split(text, api_key), REDACTED) else text
+	return truncate_chars(redacted, MAX_ERROR_CHARS)
+end
+
+local function decode_json(text)
+	local ok, value = pcall(mimir.json.decode, text)
+	return if ok and type(value) == "table" then value else nil
+end
+
+local function failure_detail(body)
+	local reply = decode_json(body)
+	local failure = reply and reply.error
+	local message = if type(failure) == "table" then failure.message else failure
+	if type(message) == "string" then
+		return non_empty(message)
+	end
+	return utf8.len(body) and non_empty(body)
+end
+
+local function describe_failure(response, api_key)
+	local summary = `decision endpoint returned HTTP {response.status}`
+	local detail = failure_detail(response.body)
+	return if detail then `{summary}: {safe_text(detail, api_key)}` else summary
+end
+
+local function unit_field(answer, name)
+	local value = answer[name]
+	if value == nil or type(value) == "userdata" then
+		return nil
+	end
+	if type(value) ~= "number" or not (value >= 0 and value <= 1) then
+		error(`{name} must be a number between 0 and 1, got {tostring(value)}`, 0)
+	end
+	return value
+end
+
+local function selected_option(answer, criteria)
+	for _, name in { "choice", "selected" } do
+		local option = answer[name]
+		if type(option) == "string" then
+			return if criteria[option] then option else error(`"{option}" is not one of the options`, 0)
+		end
+	end
+	error("it has no choice", 0)
+end
+
+local function option_probabilities(answer)
+	local probabilities = {}
+	if type(answer.probabilities) == "table" then
+		for option in answer.probabilities do
+			probabilities[option] = unit_field(answer.probabilities, option)
+		end
+	end
+	return probabilities
+end
+
+local function normalize_noul(answer)
+	local probability = unit_field(answer, "noul") or unit_field(answer, "probability")
+	return { probability = probability or error("it has no probability", 0) }
+end
+
+local function normalize_choice(answer, question)
+	local choice = selected_option(answer, question.criteria)
+	local probabilities = option_probabilities(answer)
+	return {
+		choice = choice,
+		confidence = unit_field(answer, "confidence") or probabilities[choice] or unit_field(answer, "probability"),
+	}
+end
+
+local NORMALIZERS = { noul = normalize_noul, choice = normalize_choice }
+
+local function answers_by_id(answers)
+	if answers[1] == nil then
+		return answers
+	end
+	local by_id = {}
+	for _, answer in answers do
+		if type(answer) == "table" and type(answer.name) == "string" then
+			by_id[answer.name] = answer
+		end
+	end
+	return by_id
+end
+
+local function parse_answers(body, questions)
+	local reply = decode_json(body)
+	if reply == nil or type(reply.answers) ~= "table" then
+		error("decision endpoint returned a reply without answers", 0)
+	end
+	local replied = answers_by_id(reply.answers)
+	local answers = {}
+	for id, question in questions do
+		local answer = replied[id]
+		if type(answer) ~= "table" then
+			error(`decision endpoint did not answer question "{id}"`, 0)
+		end
+		local ok, normalized = pcall(NORMALIZERS[question.type], answer, question)
+		if not ok then
+			error(`decision endpoint returned an invalid answer to question "{id}": {tostring(normalized)}`, 0)
+		end
+		answers[id] = normalized
+	end
+	return answers
+end
+
+local function request_decision(protocol, api_key, state, questions, image)
+	local body, headers = protocol.body(state, image)
+	body.model = mimir.config.model
+	body.questions = questions
+	headers = headers or {}
+	headers["Content-Type"] = "application/json"
+	if api_key then
+		local name, value = protocol.auth(api_key)
+		headers[name] = value
+	end
+	return mimir.http.request({
+		method = "POST",
+		url = endpoint(mimir.config.base_url, protocol.path),
+		headers = headers,
+		body = mimir.json.encode(body),
+		timeout_ms = mimir.config.timeout_ms,
+		follow_redirects = false,
+	})
+end
+
+local function decide(state, questions, image)
+	local protocol = select_protocol(mimir.config.protocol)
+	local api_key = resolve_api_key()
+	local response = request_decision(protocol, api_key, state, questions, image)
+	if image and IMAGE_REJECTIONS[response.status] then
+		local reason = describe_failure(response, api_key)
+		mimir.log.warn(`model {mimir.config.model} rejected the image, classifying from text only: {reason}`)
+		response = request_decision(protocol, api_key, state, questions)
+	end
+	if response.status < 200 or response.status >= 300 then
+		error(describe_failure(response, api_key), 0)
+	end
+	local ok, answers = pcall(parse_answers, response.body, questions)
+	return if ok then answers else error(safe_text(tostring(answers), api_key), 0)
+end
+
+local function accepted_tags(answers, tags)
+	local accepted = {}
+	for order, tag in tags do
+		local probability = answers[`tag:{tag}`].probability
+		if probability >= mimir.config.tag_threshold then
+			table.insert(accepted, { tag = tag, probability = probability, order = order })
+		end
+	end
+	table.sort(accepted, function(a, b)
+		if a.probability == b.probability then
+			return a.order < b.order
+		end
+		return a.probability > b.probability
+	end)
+
+	local names = {}
+	for index = 1, math.min(#accepted, MAX_TAGS) do
+		names[index] = accepted[index].tag
+	end
+	return names
+end
+
+local function accepted_collections(answers, collections)
+	local ids = {}
+	for _, collection in collections do
+		if answers[`collection:{collection.id}`].probability >= mimir.config.collection_threshold then
+			table.insert(ids, collection.id)
+		end
+	end
+	return ids
+end
+
+local function collect_scores(answers)
+	local scores = {}
+	for id, answer in answers do
+		scores[id] = answer.probability or answer.confidence
+	end
+	return scores
+end
+
+return {
+	["item.classify"] = function(ctx)
+		local state = build_state(ctx)
+		if state == nil then
+			return nil
+		end
+
+		local tags = unique_labels(mimir.config.tags)
+		local collections = manual_collections(ctx.collections)
+		local questions = build_questions(tags, collections)
+		if next(questions) == nil then
+			return nil
+		end
+
+		local answers = decide(state, questions, read_image(ctx))
+		local kind = answers.detected_kind or {}
+		local category = answers.category or {}
+
+		return {
+			detected_kind = kind.choice,
+			category = category.choice,
+			auto_tags = accepted_tags(answers, tags),
+			collection_ids = accepted_collections(answers, collections),
+			confidence = kind.confidence or category.confidence,
+			data = {
+				model = mimir.config.model,
+				protocol = mimir.config.protocol,
+				scores = collect_scores(answers),
+			},
+		}
+	end,
+}

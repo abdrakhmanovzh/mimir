@@ -47,8 +47,8 @@ pub enum Permission {
     BlobsWrite,
     #[serde(rename = "network")]
     Network,
-    #[serde(rename = "ai.call")]
-    AiCall,
+    #[serde(rename = "network.local")]
+    NetworkLocal,
     #[serde(rename = "kv")]
     Kv,
     #[serde(rename = "ui.commands")]
@@ -75,7 +75,7 @@ impl Permission {
             Self::BlobsRead => "blobs.read",
             Self::BlobsWrite => "blobs.write",
             Self::Network => "network",
-            Self::AiCall => "ai.call",
+            Self::NetworkLocal => "network.local",
             Self::Kv => "kv",
             Self::UiCommands => "ui.commands",
             Self::UiPreview => "ui.preview",

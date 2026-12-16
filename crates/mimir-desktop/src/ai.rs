@@ -1,4 +1,6 @@
-use mimir_platform::{AiClassifierSettings, server_config};
+use mimir_platform::{
+    AiClassifierSettings, DEFAULT_AI_BASE_URL, DEFAULT_AI_MODEL, DEFAULT_AI_PROTOCOL,
+};
 use url::Url;
 
 pub mod commands;
@@ -7,6 +9,7 @@ pub mod draft;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AiPreset {
     pub name: &'static str,
+    pub protocol: &'static str,
     pub base_url: &'static str,
     pub model: &'static str,
     pub needs_key: bool,
@@ -14,44 +17,48 @@ pub struct AiPreset {
 
 pub const PRESETS: [AiPreset; 4] = [
     AiPreset {
-        name: "Ollama",
-        base_url: server_config::DEFAULT_AI_BASE_URL,
-        model: server_config::DEFAULT_AI_MODEL,
-        needs_key: false,
-    },
-    AiPreset {
-        name: "Gemini",
-        base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
-        model: "gemini-2.5-flash-lite",
+        name: "TypeSafe Jev",
+        protocol: DEFAULT_AI_PROTOCOL,
+        base_url: DEFAULT_AI_BASE_URL,
+        model: DEFAULT_AI_MODEL,
         needs_key: true,
     },
     AiPreset {
-        name: "OpenAI",
+        name: "Gemini Decision",
+        protocol: "gemini",
+        base_url: "https://generativelanguage.googleapis.com/v1beta",
+        model: "gemini-decision-2",
+        needs_key: true,
+    },
+    AiPreset {
+        name: "OpenAI Decisions",
+        protocol: "openai",
         base_url: "https://api.openai.com/v1",
-        model: "gpt-4.1-mini",
+        model: "gpt-6-luna",
         needs_key: true,
     },
     AiPreset {
-        name: "OpenRouter",
-        base_url: "https://openrouter.ai/api/v1",
-        model: "google/gemini-2.5-flash-lite",
-        needs_key: true,
+        name: "Local System 1",
+        protocol: DEFAULT_AI_PROTOCOL,
+        base_url: "http://localhost:11434/v1",
+        model: "clef-flash",
+        needs_key: false,
     },
 ];
 
 #[must_use]
-pub fn matching_preset(base_url: &str) -> Option<AiPreset> {
+pub fn matching_preset(base_url: &str, protocol: &str) -> Option<AiPreset> {
     let base_url = base_url.trim().trim_end_matches('/');
     PRESETS
         .into_iter()
-        .find(|preset| preset.base_url == base_url)
+        .find(|preset| preset.base_url == base_url && preset.protocol == protocol.trim())
 }
 
 #[must_use]
 pub fn key_summary(settings: &AiClassifierSettings) -> String {
-    match (&settings.api_key_env, &settings.api_key) {
-        (Some(env), _) => format!("from ${env}"),
-        (None, Some(_)) => "saved".to_string(),
+    match (&settings.api_key, &settings.api_key_env) {
+        (Some(_), _) => "saved".to_string(),
+        (None, Some(env)) => format!("from ${env}"),
         (None, None) => "none".to_string(),
     }
 }

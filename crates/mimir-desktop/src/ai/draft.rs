@@ -1,6 +1,6 @@
 use mimir_platform::AiClassifierSettings;
 
-use super::is_same_server;
+use super::{AiPreset, is_same_server, matching_preset};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum KeyKind {
@@ -13,6 +13,7 @@ pub enum KeyKind {
 #[derive(Clone, Default)]
 pub struct AiDraft {
     pub enabled: bool,
+    pub protocol: String,
     pub base_url: String,
     pub model: String,
     pub key: KeyKind,
@@ -24,11 +25,12 @@ impl From<&AiClassifierSettings> for AiDraft {
     fn from(settings: &AiClassifierSettings) -> Self {
         Self {
             enabled: settings.enabled,
+            protocol: settings.protocol.clone(),
             base_url: settings.base_url.clone(),
             model: settings.model.clone(),
-            key: match (&settings.api_key_env, &settings.api_key) {
-                (Some(_), _) => KeyKind::Env,
-                (None, Some(_)) => KeyKind::Saved,
+            key: match (&settings.api_key, &settings.api_key_env) {
+                (Some(_), _) => KeyKind::Saved,
+                (None, Some(_)) => KeyKind::Env,
                 (None, None) => KeyKind::None,
             },
             api_key: String::new(),
@@ -38,10 +40,34 @@ impl From<&AiClassifierSettings> for AiDraft {
 }
 
 impl AiDraft {
+    pub fn choose_provider(&mut self, provider: Option<AiPreset>, saved: &AiClassifierSettings) {
+        self.api_key.clear();
+        if matching_preset(&saved.base_url, &saved.protocol) == provider {
+            let original = Self::from(saved);
+            self.protocol = original.protocol;
+            self.base_url = original.base_url;
+            self.model = original.model;
+            self.key = original.key;
+        } else if let Some(preset) = provider {
+            self.protocol = preset.protocol.to_string();
+            self.base_url = preset.base_url.to_string();
+            self.model = preset.model.to_string();
+            self.key = match (preset.needs_key, self.key) {
+                (false, _) => KeyKind::None,
+                (true, KeyKind::None) => KeyKind::Saved,
+                (true, key) => key,
+            };
+        } else {
+            self.base_url.clear();
+            self.model.clear();
+        }
+    }
+
     pub fn into_settings(
         self,
         saved: &AiClassifierSettings,
     ) -> Result<AiClassifierSettings, String> {
+        let protocol = filled(&self.protocol).ok_or("Enter the protocol")?;
         let base_url = filled(&self.base_url).ok_or("Enter the base URL")?;
         let model = filled(&self.model).ok_or("Enter the model name")?;
         let saved_key = reusable_key(saved, &base_url);
@@ -59,6 +85,7 @@ impl AiDraft {
         }
         Ok(AiClassifierSettings {
             enabled: self.enabled,
+            protocol,
             base_url,
             model,
             api_key,
@@ -83,6 +110,7 @@ fn filled(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ai::PRESETS;
 
     type Edit<'a> = &'a dyn Fn(&mut AiDraft);
 
@@ -90,8 +118,9 @@ mod tests {
     fn blank_key_keeps_the_saved_one_only_for_the_same_server() {
         let saved = AiClassifierSettings {
             enabled: true,
+            protocol: "openai".into(),
             base_url: "https://api.openai.com/v1".into(),
-            model: "gpt-4.1-mini".into(),
+            model: "gpt-6-luna".into(),
             api_key: Some("sk-old".into()),
             api_key_env: None,
         };
@@ -100,8 +129,8 @@ mod tests {
             api_key_env: api_key_env.map(str::to_string),
             ..saved.clone()
         };
-        let moved = |draft: &mut AiDraft| draft.base_url = "https://openrouter.ai/api/v1".into();
-        let cases: [(Edit<'_>, Result<AiClassifierSettings, &str>); 8] = [
+        let moved = |draft: &mut AiDraft| draft.base_url = "https://api.typesafe.ai/v1".into();
+        let cases: [(Edit<'_>, Result<AiClassifierSettings, &str>); 9] = [
             (&|_| {}, Ok(saved.clone())),
             (
                 &|draft| draft.api_key = " sk-new ".into(),
@@ -111,9 +140,9 @@ mod tests {
             (
                 &|draft| {
                     draft.key = KeyKind::Env;
-                    draft.api_key_env = "LLM_KEY".into();
+                    draft.api_key_env = "AI_KEY".into();
                 },
-                Ok(with_key(None, Some("LLM_KEY"))),
+                Ok(with_key(None, Some("AI_KEY"))),
             ),
             (&moved, Err("API key for this server")),
             (
@@ -122,6 +151,7 @@ mod tests {
             ),
             (&|draft| draft.base_url = " ".into(), Err("base URL")),
             (&|draft| draft.model.clear(), Err("model")),
+            (&|draft| draft.protocol = " ".into(), Err("protocol")),
         ];
         for (edit, expected) in cases {
             let mut draft = AiDraft::from(&saved);
@@ -139,5 +169,43 @@ mod tests {
         disabled.enabled = false;
         let disabled = disabled.into_settings(&saved).unwrap();
         assert_eq!((disabled.enabled, disabled.api_key), (false, None));
+    }
+
+    #[test]
+    fn choosing_a_provider_fills_in_its_protocol_and_restores_the_saved_one() {
+        let saved = AiClassifierSettings {
+            enabled: true,
+            protocol: "in-house-v2".into(),
+            base_url: "https://decisions.example.com".into(),
+            model: "in-house".into(),
+            api_key: None,
+            api_key_env: Some("AI_KEY".into()),
+        };
+        let mut draft = AiDraft::from(&saved);
+        for preset in PRESETS {
+            draft.api_key = "sk-other-server".into();
+            draft.choose_provider(Some(preset), &saved);
+            assert_eq!(
+                (
+                    matching_preset(&draft.base_url, &draft.protocol),
+                    draft.model.as_str(),
+                    draft.key == KeyKind::None,
+                    draft.api_key.as_str(),
+                ),
+                (Some(preset), preset.model, !preset.needs_key, "")
+            );
+        }
+
+        draft.protocol = "openai".into();
+        assert_eq!(matching_preset(&draft.base_url, &draft.protocol), None);
+
+        draft.choose_provider(None, &saved);
+        assert_eq!(draft.into_settings(&saved), Ok(saved.clone()));
+
+        let jev = AiClassifierSettings::default();
+        let mut custom = AiDraft::from(&jev);
+        custom.choose_provider(None, &jev);
+        assert_eq!((custom.base_url.as_str(), custom.model.as_str()), ("", ""));
+        assert_eq!(matching_preset(&custom.base_url, &custom.protocol), None);
     }
 }

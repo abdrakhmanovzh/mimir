@@ -17,7 +17,7 @@ use url::{Host, Url};
 use crate::error::{PluginError, PluginResult};
 use crate::host::{HttpPolicy, HttpRequest, HttpResponse};
 
-pub(crate) const USER_AGENT: &str = concat!("mimir/", env!("CARGO_PKG_VERSION"));
+const USER_AGENT: &str = concat!("mimir/", env!("CARGO_PKG_VERSION"));
 
 const SUPPORTED_METHODS: [Method; 7] = [
     Method::GET,
@@ -49,7 +49,7 @@ const ENTITY_HEADERS: [HeaderName; 4] = [
 ];
 
 #[derive(Debug, Error)]
-pub(crate) enum HttpError {
+enum HttpError {
     #[error("unsupported http method: {0}")]
     UnsupportedMethod(String),
     #[error("invalid url: {0}")]
@@ -119,9 +119,14 @@ async fn follow_redirects(
     policy: &HttpPolicy,
 ) -> Result<HttpResponse, HttpError> {
     let max_bytes = request.max_bytes;
+    let max_redirects = if request.follow_redirects.unwrap_or(true) {
+        policy.max_redirects
+    } else {
+        0
+    };
     let mut hop = Hop::from_request(request)?;
 
-    for _ in 0..=policy.max_redirects {
+    for _ in 0..=max_redirects {
         let response = hop.send(policy).await?;
         let Some(target) = redirect_target(&hop.url, &response)? else {
             return read_response(response, max_bytes).await;
@@ -129,7 +134,7 @@ async fn follow_redirects(
         hop = hop.redirected(response.status(), target);
     }
 
-    Err(HttpError::TooManyRedirects(policy.max_redirects))
+    Err(HttpError::TooManyRedirects(max_redirects))
 }
 
 struct Hop {
@@ -227,7 +232,7 @@ fn redirect_target(current: &Url, response: &Response) -> Result<Option<Url>, Ht
     Ok(Some(target))
 }
 
-pub(crate) fn ensure_allowed_url<'a>(
+fn ensure_allowed_url<'a>(
     url: &'a Url,
     allowed_hosts: &[String],
 ) -> Result<Host<&'a str>, HttpError> {
@@ -380,10 +385,7 @@ async fn read_response(response: Response, max_bytes: usize) -> Result<HttpRespo
     })
 }
 
-pub(crate) async fn read_body(
-    mut response: Response,
-    max_bytes: usize,
-) -> Result<Vec<u8>, HttpError> {
+async fn read_body(mut response: Response, max_bytes: usize) -> Result<Vec<u8>, HttpError> {
     let advertised_too_large = response
         .content_length()
         .is_some_and(|length| usize::try_from(length).map_or(true, |length| length > max_bytes));

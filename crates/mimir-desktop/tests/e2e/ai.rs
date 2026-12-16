@@ -17,7 +17,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use crate::common::{LiveServer, idle_devices, launch, wait_for};
 
 const API_KEY: &str = "sk-secret";
-const CLASSIFIER: &str = "classifier-llm";
+const CLASSIFIER: &str = "classifier-system1";
 
 async fn mimir_ai(dir: &Path, command: &str, input: &str) -> String {
     let line = format!(
@@ -108,7 +108,7 @@ fn ai_settings_reach_the_managed_server_without_showing_the_key() {
 
         let configured = mimir_ai(
             dir.path(),
-            "configure --enable --url https://llm.example.com/v1 --model eyes --api-key-stdin",
+            "configure --enable --protocol in-house-v2 --url https://ai.example.com/v1 --model eyes --api-key-stdin",
             &format!("{API_KEY}\n"),
         )
         .await;
@@ -120,7 +120,13 @@ fn ai_settings_reach_the_managed_server_without_showing_the_key() {
         );
         let status = mimir_ai(dir.path(), "status", "").await;
         for report in [configured, status] {
-            for expected in ["enabled", "https://llm.example.com/v1", "eyes", "saved"] {
+            for expected in [
+                "enabled",
+                "in-house-v2",
+                "https://ai.example.com/v1",
+                "eyes",
+                "saved",
+            ] {
                 assert!(report.contains(expected), "{report}");
             }
             assert!(!report.contains(API_KEY), "{report}");

@@ -113,7 +113,7 @@ fn respond(method: &Method, path: &str) -> Response {
 async fn start_app() -> TestApp {
     let app = TestApp::builder()
         .builtin("extractor-web")
-        .allow_private_ips()
+        .local_network("extractor-web")
         .worker(WorkerSettings {
             poll_interval_ms: 20,
             base_backoff_ms: 0,

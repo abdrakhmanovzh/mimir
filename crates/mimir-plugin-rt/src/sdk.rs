@@ -66,10 +66,22 @@ export type ItemSummary = {
     updated_at: number,
 }
 
+export type CollectionSummary = {
+    id: string,
+    owner_id: string,
+    name: string,
+    kind: "manual" | "smart",
+    query: string?,
+    visibility: "private" | "unlisted" | "public",
+    created_at: number,
+    updated_at: number,
+}
+
 export type HookContext = {
     item: ItemSummary,
     blobs: { BlobSummary },
     enrichments: { EnrichmentRecord },
+    collections: { CollectionSummary },
 }
 
 export type ItemDetail = ItemSummary & {
@@ -84,6 +96,7 @@ export type EnrichmentOutput = {
     extracted_text: string?,
     category: string?,
     auto_tags: { string }?,
+    collection_ids: { string }?,
     confidence: number?,
     data: any?,
 }
@@ -92,6 +105,7 @@ export type HttpOptions = {
     headers: { [string]: string }?,
     timeout_ms: number?,
     max_bytes: number?,
+    follow_redirects: boolean?,
 }
 
 export type HttpRequestOptions = {
@@ -101,6 +115,7 @@ export type HttpRequestOptions = {
     body: string?,
     timeout_ms: number?,
     max_bytes: number?,
+    follow_redirects: boolean?,
 }
 
 export type HttpResponse = {
@@ -108,27 +123,6 @@ export type HttpResponse = {
     url: string,
     headers: { [string]: string },
     body: string,
-}
-
-export type AiSchema = { [string]: any }
-
-export type AiImage = {
-    mime_type: string,
-    data: string,
-}
-
-export type AiStructuredOptions = {
-    base_url: string,
-    model: string,
-    prompt: string,
-    schema: AiSchema,
-    system: string?,
-    images: { AiImage }?,
-    api_key: string?,
-    api_key_env: string?,
-    temperature: number?,
-    max_tokens: number?,
-    timeout_ms: number?,
 }
 
 export type HtmlExtract = {
@@ -247,8 +241,13 @@ export type MimirSdk = {
         head: (url: string, options: HttpOptions?) -> HttpResponse,
         request: (options: HttpRequestOptions) -> HttpResponse,
     },
-    ai: {
-        structured: (options: AiStructuredOptions) -> { [string]: any },
+    json: {
+        encode: (value: any) -> string,
+        decode: (text: string) -> any,
+    },
+    base64: {
+        encode: (bytes: string) -> string,
+        decode: (text: string) -> string,
     },
     html: {
         extract: (html: string, base_url: string?) -> HtmlExtract,

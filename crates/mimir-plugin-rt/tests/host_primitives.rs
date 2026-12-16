@@ -18,13 +18,6 @@ use tokio::net::{TcpListener, TcpStream};
 
 const PLUGIN_ID: &str = "probe";
 
-fn local_network_config() -> RuntimeConfig {
-    RuntimeConfig {
-        allow_private_ips: true,
-        ..RuntimeConfig::default()
-    }
-}
-
 fn hook_context() -> HookContext {
     HookContext {
         item: ItemSummary {
@@ -47,6 +40,7 @@ fn hook_context() -> HookContext {
         },
         blobs: vec![],
         enrichments: vec![],
+        collections: vec![],
     }
 }
 
@@ -273,18 +267,6 @@ impl HostBridge for BlobHost {
     }
 }
 
-struct SecretHost;
-
-impl HostBridge for SecretHost {
-    fn env_var(&self, name: &str) -> Option<String> {
-        match name {
-            "LLM_KEY" => Some("sk-secret".into()),
-            "BLANK_KEY" => Some("  ".into()),
-            _ => None,
-        }
-    }
-}
-
 fn denied_permission(result: PluginResult<Value>) -> String {
     match result {
         Err(PluginError::PermissionDenied { permission, .. }) => permission,
@@ -300,7 +282,7 @@ fn runtime_message(result: PluginResult<Value>) -> String {
 }
 
 #[tokio::test]
-async fn permissions_gate_network_blob_and_ai_apis() {
+async fn permissions_gate_network_and_blob_apis() {
     let net_get = Probe::default()
         .run(r#"mimir.http.get("https://example.com")"#)
         .await;
@@ -319,18 +301,11 @@ async fn permissions_gate_network_blob_and_ai_apis() {
     }
     .run(r#"mimir.blobs.write({ mime_type = "image/png", bytes = "x" })"#)
     .await;
-    let ai_call = Probe {
-        permissions: &["network", "env.read"],
-        ..Probe::default()
-    }
-    .run("mimir.ai.structured({})")
-    .await;
 
     assert_eq!(denied_permission(net_get), "network");
     assert_eq!(denied_permission(net_req), "network");
     assert_eq!(denied_permission(blob_read), "blobs.read");
     assert_eq!(denied_permission(blob_write), "blobs.write");
-    assert_eq!(denied_permission(ai_call), "ai.call");
 }
 
 #[tokio::test]
@@ -348,8 +323,7 @@ async fn http_round_trips_headers_head_and_arbitrary_binary_bodies() {
     .await;
 
     let data = Probe {
-        permissions: &["network"],
-        config: local_network_config(),
+        permissions: &["network.local"],
         ..Probe::default()
     }
     .run(&format!(
@@ -409,9 +383,8 @@ async fn http_enforces_allowed_hosts_including_redirects() {
     .await;
 
     let ok_redirect = Probe {
-        permissions: &["network"],
+        permissions: &["network.local"],
         allowed_hosts: &["127.0.0.1"],
-        config: local_network_config(),
         ..Probe::default()
     }
     .run(&format!(
@@ -427,9 +400,8 @@ async fn http_enforces_allowed_hosts_including_redirects() {
     );
 
     let off_list = Probe {
-        permissions: &["network"],
+        permissions: &["network.local"],
         allowed_hosts: &["example.com"],
-        config: local_network_config(),
         ..Probe::default()
     }
     .run(&format!(r#"mimir.http.get("{}")"#, blocked_target.url("/")))
@@ -440,9 +412,8 @@ async fn http_enforces_allowed_hosts_including_redirects() {
     );
 
     let redir_off_list = Probe {
-        permissions: &["network"],
+        permissions: &["network.local"],
         allowed_hosts: &["127.0.0.1"],
-        config: local_network_config(),
         ..Probe::default()
     }
     .run(&format!(
@@ -476,8 +447,7 @@ async fn http_enforces_redirect_schemes_limits_and_credential_stripping() {
     .await;
 
     let bad_scheme = Probe {
-        permissions: &["network"],
-        config: local_network_config(),
+        permissions: &["network.local"],
         ..Probe::default()
     }
     .run(&format!(
@@ -488,10 +458,10 @@ async fn http_enforces_redirect_schemes_limits_and_credential_stripping() {
     assert!(runtime_message(bad_scheme).contains("unsupported url scheme: file"));
 
     let loop_err = Probe {
-        permissions: &["network"],
+        permissions: &["network.local"],
         config: RuntimeConfig {
             http_max_redirects: 2,
-            ..local_network_config()
+            ..RuntimeConfig::default()
         },
         ..Probe::default()
     }
@@ -500,8 +470,7 @@ async fn http_enforces_redirect_schemes_limits_and_credential_stripping() {
     assert!(runtime_message(loop_err).contains("limit of 2 redirects"));
 
     Probe {
-        permissions: &["network"],
-        config: local_network_config(),
+        permissions: &["network.local"],
         ..Probe::default()
     }
     .run(&format!(
@@ -521,7 +490,47 @@ async fn http_enforces_redirect_schemes_limits_and_credential_stripping() {
 }
 
 #[tokio::test]
-async fn http_blocks_loopback_and_obfuscated_private_targets_by_default() {
+async fn http_sends_nothing_to_the_redirect_target_when_redirects_are_off() {
+    let target = TestServer::start(vec![("/", response("200 OK", &[], b"ok"))]).await;
+    let server = TestServer::start(vec![(
+        "/moved",
+        response(
+            "307 Temporary Redirect",
+            &[("Location", &target.url("/"))],
+            b"",
+        ),
+    )])
+    .await;
+    let post = |follow_redirects: &str| {
+        let script = format!(
+            r#"return {{ data = mimir.http.request({{
+                url = "{}", method = "POST", body = "private", {follow_redirects}
+                headers = {{ ["x-goog-api-key"] = "sk-secret" }},
+            }}).status }}"#,
+            server.url("/moved")
+        );
+        async move {
+            Probe {
+                permissions: &["network.local"],
+                ..Probe::default()
+            }
+            .run(&script)
+            .await
+        }
+    };
+
+    let stopped = post("follow_redirects = false,").await;
+    assert!(runtime_message(stopped).contains("limit of 0 redirects"));
+    assert_eq!(target.requests(), Vec::<String>::new());
+
+    for follow_redirects in ["", "follow_redirects = true,"] {
+        assert_eq!(post(follow_redirects).await.unwrap(), json!(200));
+    }
+    assert_eq!(target.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn http_reaches_private_targets_only_with_the_local_network_permission() {
     let server = TestServer::start(vec![("/", response("200 OK", &[], b"ok"))]).await;
     let targets = [
         server.url("/"),
@@ -543,6 +552,20 @@ async fn http_blocks_loopback_and_obfuscated_private_targets_by_default() {
         );
     }
     assert_eq!(server.requests(), Vec::<String>::new());
+
+    for permissions in [&["network.local"][..], &["network", "network.local"]] {
+        let status = Probe {
+            permissions,
+            ..Probe::default()
+        }
+        .run(&format!(
+            r#"return {{ data = mimir.http.get("{}").status }}"#,
+            server.url("/")
+        ))
+        .await
+        .unwrap();
+        assert_eq!(status, json!(200), "{permissions:?}");
+    }
 }
 
 #[tokio::test]
@@ -557,10 +580,10 @@ async fn http_enforces_response_size_limits_and_timeouts() {
     let stalled_url = format!("http://{}/", stalled.local_addr().unwrap());
 
     let advertised = Probe {
-        permissions: &["network"],
+        permissions: &["network.local"],
         config: RuntimeConfig {
             http_max_response_bytes: 1024,
-            ..local_network_config()
+            ..RuntimeConfig::default()
         },
         ..Probe::default()
     }
@@ -572,8 +595,7 @@ async fn http_enforces_response_size_limits_and_timeouts() {
     assert!(runtime_message(advertised).contains("exceeds the 1024 byte limit"));
 
     let streamed = Probe {
-        permissions: &["network"],
-        config: local_network_config(),
+        permissions: &["network.local"],
         ..Probe::default()
     }
     .run(&format!(
@@ -584,8 +606,7 @@ async fn http_enforces_response_size_limits_and_timeouts() {
     assert!(runtime_message(streamed).contains("exceeds the 100 byte limit"));
 
     let exact = Probe {
-        permissions: &["network"],
-        config: local_network_config(),
+        permissions: &["network.local"],
         ..Probe::default()
     }
     .run(&format!(
@@ -597,10 +618,10 @@ async fn http_enforces_response_size_limits_and_timeouts() {
     assert_eq!(exact, json!(100));
 
     let timed_out = Probe {
-        permissions: &["network"],
+        permissions: &["network.local"],
         config: RuntimeConfig {
             http_timeout: Duration::from_millis(50),
-            ..local_network_config()
+            ..RuntimeConfig::default()
         },
         ..Probe::default()
     }
@@ -715,144 +736,100 @@ async fn image_and_blob_bindings_enforce_scope_reject_original_and_preserve_bina
 }
 
 #[tokio::test]
-async fn ai_structured_guards_credentials_hosts_and_schemas_before_calling_out() {
-    let redirect_target = TestServer::start(vec![]).await;
-    let completion =
-        json!({ "choices": [{ "message": { "content": r#"{"kind":"note"}"# } }] }).to_string();
-    let server = TestServer::start(vec![
-        (
-            "/v1/chat/completions",
-            response("200 OK", &[], completion.as_bytes()),
-        ),
-        (
-            "/moved/chat/completions",
-            response(
-                "307 Temporary Redirect",
-                &[("Location", &redirect_target.url("/"))],
-                b"",
-            ),
-        ),
-        (
-            "/denied/chat/completions",
-            response(
-                "401 Unauthorized",
-                &[],
-                br#"{"error":{"message":"bad key sk-secret"}}"#,
-            ),
-        ),
-    ])
-    .await;
-    let call = async |allowed_host: &str, path: &str, options: &str| {
-        Probe {
-            permissions: &["ai.call"],
-            allowed_hosts: &[allowed_host],
-            host: Arc::new(SecretHost),
-            ..Probe::default()
-        }
+async fn json_round_trips_values_and_reports_what_it_cannot_convert() {
+    let document = json!({
+        "text": "caf\u{e9} \"quoted\"\n",
+        "whole": 3,
+        "fraction": 0.25,
+        "flag": false,
+        "nothing": null,
+        "list": [1, [], { "deep": ["x"] }],
+        "empty_list": [],
+        "empty_map": {},
+    });
+    let data = Probe::default()
         .run(&format!(
-            r#"return {{ data = mimir.ai.structured({{
-                base_url = "{}", model = "m", prompt = "p",
-                schema = {{ kind = "string" }}, {options},
-            }}) }}"#,
-            server.url(path)
+            r#"local decoded = mimir.json.decode([==[{document}]==])
+            local function failure(work, value)
+                local ok, message = pcall(work, value)
+                return if ok then "no error" else tostring(message)
+            end
+            local cycle = {{}}
+            cycle.self = cycle
+            return {{ data = {{
+                round_trip = mimir.json.encode(decoded),
+                whole = decoded.whole + 1,
+                list_length = #decoded.list,
+                scalars = mimir.json.encode({{ 1, 2.5, true, "x" }}),
+                truncated = failure(mimir.json.decode, '{{"a": '),
+                trailing = failure(mimir.json.decode, "1 2"),
+                empty = failure(mimir.json.decode, ""),
+                callback = failure(mimir.json.encode, {{ work = print }}),
+                fresh_empty = mimir.json.encode({{}}),
+                sorted = mimir.json.encode({{ b = 1, c = {{ z = 1, y = 2 }}, a = 3 }}),
+                binary = failure(mimir.json.encode, "\xff"),
+                cycle = failure(mimir.json.encode, cycle),
+            }} }}"#
         ))
         .await
-    };
-    let env_key = r#"api_key_env = "LLM_KEY""#;
+        .unwrap();
 
-    let rejected = [
-        (
-            "127.0.0.1",
-            r#"api_key_env = "MISSING_KEY""#,
-            "missing api key in environment variable MISSING_KEY",
-        ),
-        (
-            "127.0.0.1",
-            r#"api_key_env = "BLANK_KEY", api_key = "sk-direct""#,
-            "missing api key in environment variable BLANK_KEY",
-        ),
-        (
-            "api.example.com",
-            env_key,
-            "not in allowed_hosts: 127.0.0.1",
-        ),
-        ("127.0.0.1", "schema = {}", "invalid schema"),
-        (
-            "127.0.0.1",
-            r#"schema = { "string", kind = "string" }"#,
-            "invalid schema",
-        ),
-    ];
-    for (allowed_host, options, expected) in rejected {
-        let message = runtime_message(call(allowed_host, "/v1", options).await);
-        assert!(message.contains(expected), "{message} vs {expected}");
-    }
-    assert_eq!(server.requests(), Vec::<String>::new());
-
-    let direct_key = r#"api_key = " sk-direct ", api_key_env = """#;
-    let both_keys = r#"api_key = "sk-direct", api_key_env = "LLM_KEY""#;
-    for (options, sent) in [
-        (env_key, "sk-secret"),
-        (direct_key, "sk-direct"),
-        (both_keys, "sk-secret"),
+    let text = |field: &str| data[field].as_str().unwrap();
+    let parsed = |field: &str| serde_json::from_str::<Value>(text(field)).unwrap();
+    assert_eq!(parsed("round_trip"), document);
+    assert_eq!(
+        (&data["whole"], &data["list_length"]),
+        (&json!(4), &json!(3))
+    );
+    assert_eq!(parsed("scalars"), json!([1, 2.5, true, "x"]));
+    assert_eq!(text("fresh_empty"), "{}");
+    assert_eq!(text("sorted"), r#"{"a":3,"b":1,"c":{"y":2,"z":1}}"#);
+    for (field, expected) in [
+        ("truncated", "invalid json"),
+        ("trailing", "invalid json"),
+        ("empty", "invalid json"),
+        ("callback", "cannot encode as json"),
+        ("binary", "cannot encode as json"),
+        ("cycle", "cannot encode as json"),
     ] {
-        let output = call("127.0.0.1", "/v1/", options).await.unwrap();
-        assert_eq!(output, json!({ "kind": "note" }));
-        let request = server.requests().pop().unwrap();
-        assert!(request.contains(&format!("authorization: bearer {sent}\r\n")));
-    }
-
-    let redirected = runtime_message(call("127.0.0.1", "/moved", env_key).await);
-    assert!(redirected.contains("HTTP 307"), "{redirected}");
-    assert_eq!(redirect_target.requests(), Vec::<String>::new());
-
-    for options in [env_key, r#"api_key = "sk-secret""#] {
-        let denied = runtime_message(call("127.0.0.1", "/denied", options).await);
-        assert!(
-            denied.contains("HTTP 401: bad key [redacted]") && !denied.contains("sk-secret"),
-            "{denied}"
-        );
+        assert!(text(field).contains(expected), "{field}: {}", text(field));
     }
 }
 
 #[tokio::test]
-async fn ai_structured_rejects_unsafe_images_before_calling_out() {
-    let cases = [
-        (
-            r#"table.create(5, { mime_type = "image/png", data = "x" })"#,
-            "at most 4 images",
-        ),
-        (
-            r#"{ { mime_type = "text/html", data = "x" } }"#,
-            "must be an image type, got `text/html`",
-        ),
-        (
-            r#"{ { mime_type = "image/png;base64,eA==", data = "x" } }"#,
-            "must be an image type",
-        ),
-        (
-            r#"{ { mime_type = "image/png", data = "" } }"#,
-            "data must not be empty",
-        ),
-        (
-            r#"{ { mime_type = "image/png", data = string.rep("x", 8 * 1024 * 1024 + 1) } }"#,
-            "data exceeds 8388608 bytes",
-        ),
-    ];
-    for (images, expected) in cases {
-        let probe = Probe {
-            permissions: &["ai.call"],
-            ..Probe::default()
-        };
-        let rejected = probe
-            .run(&format!(
-                r#"return {{ data = mimir.ai.structured({{
-                    base_url = "http://127.0.0.1:9", model = "m", prompt = "p",
-                    schema = {{ kind = "string" }}, images = {images},
-                }}) }}"#
-            ))
-            .await;
-        let message = runtime_message(rejected);
-        assert!(message.contains(expected), "{message} vs {expected}");
-    }
+async fn base64_round_trips_binary_and_rejects_malformed_text() {
+    let data = Probe::default()
+        .run(
+            r#"local bytes = {}
+            for value = 0, 255 do
+                table.insert(bytes, string.char(value))
+            end
+            local binary = table.concat(bytes)
+            local encoded = mimir.base64.encode(binary)
+            local rejected = {}
+            for _, text in { "a", "a===", "_-==", "YQ", "Y Q==" } do
+                local ok, message = pcall(mimir.base64.decode, text)
+                table.insert(rejected, not ok and string.find(tostring(message), "invalid base64", 1, true) ~= nil)
+            end
+            return { data = {
+                known = mimir.base64.encode("\xff\xd8+"),
+                empty = mimir.base64.decode(mimir.base64.encode("")),
+                length = #encoded,
+                is_equal = mimir.base64.decode(encoded) == binary,
+                rejected = rejected,
+            } }"#,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        data,
+        json!({
+            "known": "/9gr",
+            "empty": "",
+            "length": 344,
+            "is_equal": true,
+            "rejected": [true, true, true, true, true],
+        })
+    );
 }

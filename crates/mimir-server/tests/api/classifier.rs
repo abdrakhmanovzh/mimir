@@ -4,44 +4,57 @@ use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, StatusCode, Uri, header};
 use axum::response::Html;
 use axum::routing::{get, post};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use mimir_protocol::{EnrichmentRecord, ItemDetail, ItemStatus, ItemSummary, Page};
+use mimir_protocol::{
+    CollectionSummary, EnrichmentRecord, ItemDetail, ItemStatus, ItemSummary, Page,
+};
+use mimir_server::WorkerSettings;
 use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
 
 use crate::common::{Part, TestApp, TestAppBuilder, detail, id_of, sample_png};
 
-const CLASSIFIER: &str = "classifier-llm";
+const CLASSIFIER: &str = "classifier-system1";
 const EXTRACTOR: &str = "extractor-web";
+const IMPROBABLE: f64 = 0.01;
 
-type Reply = (StatusCode, String);
+enum Reply {
+    Decide(Value),
+    DecideByName(Value),
+    Raw(StatusCode, &'static str),
+}
 
 struct Call {
-    authorization: Option<String>,
+    path: String,
+    headers: HeaderMap,
     body: Value,
 }
 
 impl Call {
-    fn format(&self) -> &str {
-        self.body["response_format"]["type"].as_str().unwrap()
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).map(|value| value.to_str().unwrap())
     }
 
-    fn content(&self, role: &str) -> &Value {
-        self.body["messages"]
-            .as_array()
+    fn question_ids(&self) -> Vec<&str> {
+        self.body["questions"]
+            .as_object()
             .unwrap()
-            .iter()
-            .find(|message| message["role"] == role)
-            .map(|message| &message["content"])
-            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect()
     }
 
-    fn message(&self, role: &str) -> &str {
-        self.content(role).as_str().unwrap()
+    fn options(&self, question: &str) -> Vec<&str> {
+        self.body["questions"][question]["criteria"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect()
     }
 }
 
@@ -64,7 +77,8 @@ impl Upstream {
         let router = Router::new()
             .route("/glacier", get(|| async { Html(article_page()) }))
             .route("/cover.png", get(|| async { sample_png(1200, 600) }))
-            .route("/v1/chat/completions", post(complete))
+            .route("/v1/systemone", post(answer))
+            .route("/v1/decisions", post(answer))
             .with_state(script.clone());
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         Self { addr, script }
@@ -89,34 +103,86 @@ impl Upstream {
             .builtin(EXTRACTOR)
             .builtin(CLASSIFIER)
             .plugin_config(CLASSIFIER, config)
-            .allow_private_ips()
+            .local_network(EXTRACTOR)
     }
 }
 
-async fn complete(State(script): State<Script>, headers: HeaderMap, body: String) -> Reply {
+async fn answer(
+    State(script): State<Script>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: String,
+) -> (StatusCode, [(HeaderName, &'static str); 1], String) {
+    let body: Value = serde_json::from_str(&body).unwrap();
+    let reply = script.replies.lock().unwrap().pop_front().unwrap();
+    let (status, message) = match reply {
+        Reply::Raw(status, message) => (status, message.to_string()),
+        Reply::Decide(decided) => {
+            let answers: Map<String, Value> = complete_answers(&body, &decided).collect();
+            (StatusCode::OK, json!({ "answers": answers }).to_string())
+        }
+        Reply::DecideByName(decided) => {
+            let answers: Value = complete_answers(&body, &decided)
+                .map(|(id, mut answer)| {
+                    answer["name"] = json!(id);
+                    answer
+                })
+                .collect();
+            (StatusCode::OK, json!({ "answers": answers }).to_string())
+        }
+    };
     script.calls.lock().unwrap().push(Call {
-        authorization: headers
-            .get(header::AUTHORIZATION)
-            .map(|value| value.to_str().unwrap().to_string()),
-        body: serde_json::from_str(&body).unwrap(),
+        path: uri.path().to_string(),
+        headers,
+        body,
     });
-    script.replies.lock().unwrap().pop_front().unwrap()
+    (status, [(header::LOCATION, "/v1/systemone")], message)
 }
 
-fn completion(content: &str) -> Reply {
-    let body = json!({ "choices": [{ "message": { "role": "assistant", "content": content } }] });
-    (StatusCode::OK, body.to_string())
-}
-
-fn classification() -> Value {
-    json!({
-        "detected_kind": "paper",
-        "category": "glaciology",
-        "title": "Orbital Ice Survey",
-        "summary": "Satellite measurements of glacier mass.",
-        "auto_tags": ["cryosphere", "satellites"],
-        "confidence": 0.9,
+fn complete_answers<'a>(
+    body: &'a Value,
+    decided: &'a Value,
+) -> impl Iterator<Item = (String, Value)> + 'a {
+    body["questions"].as_object().unwrap().keys().map(|id| {
+        let improbable = json!({ "noul": IMPROBABLE });
+        (id.clone(), decided.get(id).cloned().unwrap_or(improbable))
     })
+}
+
+fn decision(kind: &str, category: &str) -> Value {
+    json!({
+        "detected_kind": { "choice": kind, "confidence": 0.875 },
+        "category": { "choice": category, "confidence": 0.5 },
+    })
+}
+
+async fn create_collection(app: &TestApp, body: Value) -> String {
+    let response = app.post("/v1/collections", body).await;
+    assert_eq!(response.status, StatusCode::CREATED);
+    response.json::<CollectionSummary>().id
+}
+
+fn decision_with<const N: usize>(
+    kind: &str,
+    category: &str,
+    probabilities: [(String, f64); N],
+) -> Value {
+    let mut decided = decision(kind, category);
+    for (id, probability) in probabilities {
+        decided[id] = json!({ "noul": probability });
+    }
+    decided
+}
+
+fn only_call(upstream: &Upstream) -> Call {
+    let mut calls = upstream.take_calls();
+    assert_eq!(calls.len(), 1);
+    calls.remove(0)
+}
+
+async fn collection_items(app: &TestApp, id: &str) -> Vec<String> {
+    let page: Page<ItemSummary> = app.get(&format!("/v1/items?collection={id}")).await.json();
+    page.items.into_iter().map(|item| item.id).collect()
 }
 
 fn article_page() -> String {
@@ -157,113 +223,145 @@ fn enrichment<'a>(item: &'a ItemDetail, plugin_id: &str) -> &'a EnrichmentRecord
 }
 
 #[tokio::test]
-async fn extracted_article_is_classified_and_searchable_through_both_stages() {
+async fn extracted_article_is_decided_in_one_call_and_filed_into_matching_collections() {
     let upstream = Upstream::start().await;
-    upstream.reply_with([completion(&classification().to_string())]);
     let app = upstream
-        .app(&json!({ "api_key_env": "TEST_LLM_KEY" }))
-        .env("TEST_LLM_KEY", "sk-test")
+        .app(&json!({ "api_key_env": "TEST_AI_KEY" }))
+        .env("TEST_AI_KEY", "sk-test")
         .build()
         .await;
+    let ice = create_collection(&app, json!({ "name": "Ice", "kind": "manual" })).await;
+    let recipes = create_collection(&app, json!({ "name": "Recipes", "kind": "manual" })).await;
+    let smart = create_collection(
+        &app,
+        json!({ "name": "Papers", "kind": "smart", "query": "kind:snippet" }),
+    )
+    .await;
+    let probabilities = [
+        ("tag:docs".to_string(), 0.65),
+        ("tag:ai".to_string(), 0.7),
+        ("tag:reading".to_string(), 0.95),
+        ("tag:cli".to_string(), 0.64),
+        (format!("collection:{ice}"), 0.75),
+        (format!("collection:{recipes}"), 0.74),
+    ];
+    upstream.reply_with([Reply::Decide(decision_with(
+        "reference",
+        "research",
+        probabilities,
+    ))]);
 
     let item = capture(&app, json!({ "source_url": upstream.url("/glacier") })).await;
 
-    let calls = upstream.take_calls();
-    let [call] = calls.as_slice() else {
-        panic!("expected one completion call, got {}", calls.len());
-    };
+    let call = only_call(&upstream);
     assert_eq!(
-        (call.authorization.as_deref(), call.format()),
-        (Some("Bearer sk-test"), "json_schema")
+        (
+            call.path.as_str(),
+            call.header("authorization"),
+            call.header("typesafe-danger-zone-images"),
+            &call.body["model"],
+        ),
+        (
+            "/v1/systemone",
+            Some("Bearer sk-test"),
+            None,
+            &json!("jev-latest")
+        )
     );
+    let state = call.body["state"].as_str().unwrap();
     for signal in ["Glacier Field Notes", "thylacine survey", "article"] {
-        assert!(call.message("user").contains(signal), "missing {signal}");
+        assert!(state.contains(signal), "missing {signal}");
     }
+    let questions = call.question_ids();
+    assert_eq!(questions.len(), 24);
+    assert!(!questions.contains(&format!("collection:{smart}").as_str()));
+    let question = &call.body["questions"][format!("collection:{ice}")];
+    assert!(question["instructions"].to_string().contains("Ice"));
 
-    let extracted = enrichment(&item, EXTRACTOR);
-    assert!(item.summary.preview_blob_id.is_some());
+    let record = enrichment(&item, CLASSIFIER);
+    assert_eq!(
+        (&record.title, &record.summary, &record.extracted_text),
+        (&None, &None, &None)
+    );
+    assert_eq!(record.confidence, Some(0.875));
+    assert_eq!(
+        (
+            &record.data["model"],
+            &record.data["protocol"],
+            &record.data["scores"]["detected_kind"],
+            &record.data["scores"]["tag:cli"],
+            record.data["scores"].as_object().unwrap().len(),
+        ),
+        (
+            &json!("jev-latest"),
+            &json!("systemone"),
+            &json!(0.875),
+            &json!(0.64),
+            24,
+        )
+    );
     assert_eq!(
         (
             item.summary.status,
             item.summary.resolved_kind.as_str(),
             item.summary.resolved_category.as_deref(),
             item.summary.resolved_title.as_deref(),
-            item.summary.resolved_summary.as_deref(),
             item.summary.resolved_tags.as_slice(),
-            item.summary.preview_blob_id.as_deref(),
-            extracted.detected_kind.as_deref(),
         ),
         (
             ItemStatus::Ready,
-            "paper",
-            Some("glaciology"),
-            Some("Orbital Ice Survey"),
-            Some("Satellite measurements of glacier mass."),
-            ["cryosphere".to_string(), "satellites".to_string()].as_slice(),
-            extracted.data["preview_blob_id"].as_str(),
-            Some("article"),
+            "reference",
+            Some("research"),
+            Some("Glacier Field Notes"),
+            ["reading", "ai", "docs"].map(String::from).as_slice(),
         )
     );
+    let filed = [
+        collection_items(&app, &ice).await,
+        collection_items(&app, &recipes).await,
+    ];
+    assert_eq!(filed, [vec![item.summary.id.clone()], vec![]]);
 
     let found: Page<ItemSummary> = app
-        .get("/v1/items?q=thylacine%20cryosphere%20category:glaciology")
+        .get("/v1/items?q=thylacine%20tag:reading%20category:research")
         .await
         .json();
     assert_eq!(found.items, [item.summary]);
 }
 
 #[tokio::test]
-async fn rejected_formats_and_invalid_output_recover_and_reprocess_is_targeted() {
+async fn failed_decisions_are_retried_and_reprocess_is_targeted() {
     let upstream = Upstream::start().await;
     let app = upstream.app(&json!({})).build().await;
+    let list = create_collection(&app, json!({ "name": "Later", "kind": "manual" })).await;
 
+    let invented = decision_with("poem", "work", [("tag:todo".into(), 0.9)]);
+    let mut valid = decision_with("note", "work", [(format!("collection:{list}"), 0.9)]);
     upstream.reply_with([
-        (
-            StatusCode::BAD_REQUEST,
-            r#"{"error":"json_schema is not supported"}"#.to_string(),
-        ),
-        completion(&format!("```json\n{}\n```", classification())),
-    ]);
-    let downgraded = capture(&app, json!({ "raw_text": "legacy backend" })).await;
-    let calls = upstream.take_calls();
-    assert_eq!(
-        calls.iter().map(Call::format).collect::<Vec<_>>(),
-        ["json_schema", "json_object"]
-    );
-    assert!(calls.iter().all(|call| call.authorization.is_none()));
-    assert!(
-        calls[1]
-            .message("system")
-            .contains(r#""additionalProperties":false"#)
-    );
-    assert_eq!(
-        (
-            downgraded.summary.status,
-            downgraded.summary.resolved_kind.as_str()
-        ),
-        (ItemStatus::Ready, "paper")
-    );
-
-    let mut incomplete = classification();
-    incomplete.as_object_mut().unwrap().remove("confidence");
-    upstream.reply_with([
-        completion(&incomplete.to_string()),
-        completion(&classification().to_string()),
+        Reply::Decide(invented),
+        Reply::Raw(StatusCode::BAD_REQUEST, r#"{"error":"try again"}"#),
+        Reply::Decide(valid.clone()),
     ]);
     let recovered = capture(&app, json!({ "raw_text": "flaky model" })).await;
-    assert_eq!(upstream.take_calls().len(), 2);
+    let calls = upstream.take_calls();
+    assert_eq!(calls.len(), 3);
+    assert!(
+        calls
+            .iter()
+            .all(|call| call.header("authorization").is_none())
+    );
     assert_eq!(
         (
             recovered.summary.status,
             recovered.summary.resolved_kind.as_str(),
             enrichment(&recovered, CLASSIFIER).error.as_deref(),
+            recovered.summary.resolved_tags.len(),
         ),
-        (ItemStatus::Ready, "paper", None)
+        (ItemStatus::Ready, "note", None, 0)
     );
 
-    let mut revised = classification();
-    revised["detected_kind"] = json!("reference");
-    upstream.reply_with([completion(&revised.to_string())]);
+    valid["detected_kind"]["choice"] = json!("snippet");
+    upstream.reply_with([Reply::Decide(valid)]);
     let id = &recovered.summary.id;
     let response = app
         .post(
@@ -275,131 +373,377 @@ async fn rejected_formats_and_invalid_output_recover_and_reprocess_is_targeted()
     assert_eq!(app.run_jobs().await, 1);
     let reprocessed = detail(&app, id).await;
     assert_eq!(upstream.take_calls().len(), 1);
-    assert_eq!(reprocessed.summary.resolved_kind, "reference");
+    assert_eq!(reprocessed.summary.resolved_kind, "snippet");
     assert_eq!(
         enrichment(&reprocessed, EXTRACTOR),
         enrichment(&recovered, EXTRACTOR)
     );
+    assert_eq!(collection_items(&app, &list).await, [id.as_str()]);
 }
 
 #[tokio::test]
-async fn config_overrides_shape_the_request_and_model_output_is_sanitized() {
+async fn config_overrides_shape_the_questions_and_the_accepted_tags() {
     let upstream = Upstream::start().await;
-    let app = upstream
-        .app(&json!({
-            "model": "tiny-model",
-            "taxonomy": ["recipe", "poem"],
-            "max_prompt_chars": 60,
-        }))
-        .build()
-        .await;
     let tags: Vec<String> = [" Tea ", "tea", " "]
         .into_iter()
         .map(str::to_string)
         .chain((0..10).map(|index| format!("tag-{index}")))
         .collect();
-    let messy = json!({
-        "detected_kind": " Poem\n",
-        "category": "",
-        "title": "  ",
-        "summary": " Verses ",
-        "auto_tags": tags,
-        "confidence": 7,
+    let app = upstream
+        .app(&json!({
+            "protocol": "gemini",
+            "model": "gemini-decision-2",
+            "api_key": "g-key",
+            "taxonomy": ["Recipe", "poem"],
+            "categories": [],
+            "tags": tags,
+            "tag_threshold": 0.3,
+            "max_prompt_chars": 60,
+        }))
+        .build()
+        .await;
+    let mut decided = json!({
+        "detected_kind": { "selected": "poem", "probabilities": { "poem": 0.75, "recipe": 0.25 } },
+        "tag:tea": { "probability": 0.5 },
     });
-    upstream.reply_with([completion(&messy.to_string())]);
+    for index in 0..10 {
+        decided[format!("tag:tag-{index}")] =
+            json!({ "probability": 0.5 + f64::from(index % 5) / 10.0 });
+    }
+    upstream.reply_with([Reply::Decide(decided)]);
 
     let item = capture(&app, json!({ "raw_text": "é".repeat(200) })).await;
 
-    let calls = upstream.take_calls();
-    assert_eq!(calls[0].body["model"], "tiny-model");
-    assert_eq!(calls[0].body["temperature"], json!(0.0));
-    assert!(calls[0].message("system").contains("recipe, poem"));
-    assert_eq!(calls[0].message("user").chars().count(), 60);
-    assert!(calls[0].message("user").ends_with('é'));
+    let call = only_call(&upstream);
+    assert_eq!(
+        (
+            call.path.as_str(),
+            call.header("x-goog-api-key"),
+            call.header("authorization"),
+            &call.body["model"],
+        ),
+        (
+            "/v1/decisions",
+            Some("g-key"),
+            None,
+            &json!("gemini-decision-2")
+        )
+    );
+    let input = call.body["input"].as_str().unwrap();
+    assert_eq!(input.chars().count(), 60);
+    assert!(input.ends_with('é'));
+    assert_eq!(call.question_ids().len(), 12);
+    assert_eq!(call.options("detected_kind"), ["poem", "recipe"]);
 
     let record = enrichment(&item, CLASSIFIER);
     assert_eq!(
         (
             record.detected_kind.as_deref(),
             record.category.as_deref(),
-            record.title.as_deref(),
-            record.summary.as_deref(),
             record.confidence,
         ),
-        (Some("poem"), None, None, Some("Verses"), Some(1.0))
+        (Some("poem"), None, Some(0.75))
     );
     assert_eq!(
         record.auto_tags,
         [
-            "tea", "tag-0", "tag-1", "tag-2", "tag-3", "tag-4", "tag-5", "tag-6"
+            "tag-4", "tag-9", "tag-3", "tag-8", "tag-2", "tag-7", "tag-1", "tag-6"
         ]
-    );
-    assert_eq!(
-        item.summary.resolved_title,
-        enrichment(&item, EXTRACTOR).title
     );
 }
 
 #[tokio::test]
-async fn screenshot_is_read_by_the_model_and_its_text_becomes_searchable() {
+async fn screenshot_is_attached_and_rejected_images_fall_back_to_text() {
     let upstream = Upstream::start().await;
     let app = upstream
         .app(&json!({ "api_key": "sk-vision" }))
         .build()
         .await;
-    let mut reading = classification();
-    reading["detected_kind"] = json!("screenshot");
-    reading["extracted_text"] = json!(" Deploy failed: quokka pipeline \n");
-    upstream.reply_with([completion(&reading.to_string())]);
+    upstream.reply_with([Reply::Decide(decision("screenshot", "engineering"))]);
 
     let item = upload(&app, "Screenshot 1.png").await;
 
     let calls = upstream.take_calls();
-    let content = calls[0].content("user");
-    assert_eq!(calls[0].authorization.as_deref(), Some("Bearer sk-vision"));
-    assert!(
-        content[0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("Screenshot 1.png")
-    );
-    assert_eq!(content[1]["type"], "image_url");
-    let url = content[1]["image_url"]["url"].as_str().unwrap();
-    let encoded = url.strip_prefix("data:image/jpeg;base64,").unwrap();
-    let decoded = STANDARD.decode(encoded).unwrap();
+    let call = &calls[0];
+    assert_eq!(call.header("authorization"), Some("Bearer sk-vision"));
+    assert_eq!(call.header("typesafe-danger-zone-images"), Some("true"));
+    assert_eq!(call.body["state"]["images"], json!(["image-1"]));
+    let text = call.body["state"]["text"].as_str().unwrap();
+    assert!(text.contains("Screenshot 1.png"));
+    let asset = &call.body["assets"]["image-1"];
+    assert_eq!(asset["format"], "jpg");
+    let decoded = STANDARD
+        .decode(asset["data_base64"].as_str().unwrap())
+        .unwrap();
     assert!(decoded.starts_with(&[0xFF, 0xD8, 0xFF]));
     assert_eq!(
         (
             item.summary.resolved_kind.as_str(),
-            item.summary.resolved_title.as_deref(),
-            enrichment(&item, CLASSIFIER).extracted_text.as_deref(),
+            item.summary.resolved_category.as_deref(),
         ),
-        (
-            "screenshot",
-            Some("Orbital Ice Survey"),
-            Some("Deploy failed: quokka pipeline"),
-        )
+        ("screenshot", Some("engineering"))
     );
-    let found: Page<ItemSummary> = app.get("/v1/items?q=quokka%20pipeline").await.json();
-    assert_eq!(found.items, [item.summary]);
 
-    let unsupported = || {
-        let body = r#"{"error":{"message":"model does not support images"}}"#;
-        (StatusCode::BAD_REQUEST, body.to_string())
-    };
+    for status in [
+        StatusCode::BAD_REQUEST,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        StatusCode::UNPROCESSABLE_ENTITY,
+    ] {
+        upstream.reply_with([
+            Reply::Raw(status, r#"{"error":{"message":"no image input"}}"#),
+            Reply::Decide(decision("image", "design")),
+        ]);
+        let text_only = upload(&app, &format!("Screenshot {status}.png")).await;
+        let calls = upstream.take_calls();
+        assert_eq!(calls.len(), 2, "{status}");
+        assert!(calls[0].body.get("assets").is_some(), "{status}");
+        assert!(calls[1].body.get("assets").is_none(), "{status}");
+        assert!(calls[1].body["state"].is_string(), "{status}");
+        assert_eq!(
+            (
+                text_only.summary.status,
+                text_only.summary.resolved_kind.as_str()
+            ),
+            (ItemStatus::Ready, "image"),
+            "{status}"
+        );
+    }
+
     upstream.reply_with([
-        unsupported(),
-        unsupported(),
-        completion(&classification().to_string()),
+        Reply::Raw(StatusCode::SERVICE_UNAVAILABLE, "model returned HTTP 400"),
+        Reply::Decide(decision("image", "design")),
     ]);
-    let text_only = upload(&app, "Screenshot 2.png").await;
+    upload(&app, "Screenshot 9.png").await;
     let calls = upstream.take_calls();
-    assert!(calls[2].message("user").contains("Screenshot 2.png"));
-    assert_eq!(
+    assert_eq!(calls.len(), 2);
+    assert!(calls.iter().all(|call| call.body.get("assets").is_some()));
+}
+
+#[tokio::test]
+async fn gemini_and_openai_receive_the_image_in_their_own_input_format() {
+    let upstream = Upstream::start().await;
+    let named = json!({
+        "detected_kind": { "selected": "screenshot", "probabilities": { "screenshot": 0.875 } },
+        "category": { "selected": "design", "probability": 0.5, "confidence": null },
+        "tag:ui": { "type": "predicate", "probability": 0.9 },
+    });
+    let by_id = json!({
+        "detected_kind": { "choice": "screenshot", "confidence": 0.875 },
+        "category": { "choice": "design" },
+        "tag:ui": { "noul": 0.9 },
+    });
+    let cases = [
         (
-            text_only.summary.status,
-            text_only.summary.resolved_kind.as_str()
+            "gemini",
+            "/v1/",
+            "x-goog-api-key",
+            "sk-vision",
+            Reply::Decide(by_id.clone()),
         ),
-        (ItemStatus::Ready, "paper")
-    );
+        (
+            "openai",
+            "/v1/decisions",
+            "authorization",
+            "Bearer sk-vision",
+            Reply::DecideByName(named),
+        ),
+        (
+            "openai",
+            "/v1",
+            "authorization",
+            "Bearer sk-vision",
+            Reply::Decide(by_id),
+        ),
+    ];
+    for (protocol, base_path, key_header, credential, reply) in cases {
+        let app = upstream
+            .app(&json!({
+                "protocol": protocol,
+                "base_url": upstream.url(base_path),
+                "api_key": "sk-vision",
+                "api_key_env": "UNUSED_KEY",
+            }))
+            .build()
+            .await;
+        upstream.reply_with([reply]);
+
+        let item = upload(&app, "Screenshot 1.png").await;
+
+        let call = only_call(&upstream);
+        assert_eq!(call.path, "/v1/decisions");
+        assert_eq!(call.header("content-type"), Some("application/json"));
+        assert_eq!(call.header(key_header), Some(credential));
+        assert_eq!(
+            call.header("authorization").is_some(),
+            protocol == "openai",
+            "{protocol}"
+        );
+        assert_eq!(call.header("typesafe-danger-zone-images"), None);
+
+        let input = &call.body["input"];
+        let (text, image) = if protocol == "gemini" {
+            assert_eq!(
+                (&input[0]["type"], &input[1]["type"], &input[1]["mime_type"]),
+                (&json!("text"), &json!("image"), &json!("image/jpeg"))
+            );
+            (&input[0]["text"], input[1]["data"].as_str().unwrap())
+        } else {
+            let content = &input[0]["content"];
+            assert_eq!(
+                (&input[0]["role"], &content[0]["type"], &content[1]["type"]),
+                (&json!("user"), &json!("input_text"), &json!("input_image"))
+            );
+            let url = content[1]["image_url"]["url"].as_str().unwrap();
+            let image = url.strip_prefix("data:image/jpeg;base64,").unwrap();
+            (&content[0]["text"], image)
+        };
+        assert!(text.as_str().unwrap().contains("Screenshot 1.png"));
+        let jpeg = STANDARD.decode(image).unwrap();
+        assert!(jpeg.starts_with(&[0xFF, 0xD8, 0xFF]));
+
+        assert_eq!(
+            (
+                item.summary.resolved_kind.as_str(),
+                item.summary.resolved_category.as_deref(),
+                item.summary.resolved_tags.as_slice(),
+                enrichment(&item, CLASSIFIER).confidence,
+            ),
+            (
+                "screenshot",
+                Some("design"),
+                ["ui".to_string()].as_slice(),
+                Some(0.875)
+            ),
+            "{protocol}"
+        );
+    }
+}
+
+async fn failed_classification(upstream: &Upstream, config: &Value) -> (String, usize) {
+    let app = upstream
+        .app(config)
+        .env("TEST_AI_KEY", "sk-secret")
+        .worker(WorkerSettings {
+            poll_interval_ms: 50,
+            base_backoff_ms: 0,
+            max_attempts: 1,
+        })
+        .build()
+        .await;
+    let item = capture(&app, json!({ "raw_text": "a note" })).await;
+    assert_eq!(item.summary.status, ItemStatus::Failed);
+    let error = enrichment(&item, CLASSIFIER).error.clone().unwrap();
+    (error, upstream.take_calls().len())
+}
+
+#[tokio::test]
+async fn unusable_replies_are_reported_without_redirecting_or_leaking_the_key() {
+    let upstream = Upstream::start().await;
+    let replies = [
+        (StatusCode::TEMPORARY_REDIRECT, "", "limit of 0 redirects"),
+        (
+            StatusCode::UNAUTHORIZED,
+            r#"{"error":{"message":"bad key sk-secret"}}"#,
+            "HTTP 401: bad key [redacted]",
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            r#"{"error":"sk-secret is blocked"}"#,
+            "HTTP 403: [redacted] is blocked",
+        ),
+        (
+            StatusCode::BAD_GATEWAY,
+            "proxy saw Bearer sk-secret",
+            "HTTP 502: proxy saw Bearer [redacted]",
+        ),
+        (StatusCode::OK, "sk-secret", "a reply without answers"),
+        (
+            StatusCode::OK,
+            r#"{"answers":"sk-secret"}"#,
+            "a reply without answers",
+        ),
+        (
+            StatusCode::OK,
+            r#"{"answers":{}}"#,
+            "did not answer question \"detected_kind\"",
+        ),
+        (
+            StatusCode::OK,
+            r#"{"answers":{"detected_kind":{"choice":"sk-secret"}}}"#,
+            "\"[redacted]\" is not one of the options",
+        ),
+        (
+            StatusCode::OK,
+            r#"{"answers":{"detected_kind":{"confidence":0.9}}}"#,
+            "it has no choice",
+        ),
+        (
+            StatusCode::OK,
+            r#"{"answers":{"detected_kind":{"choice":"note","confidence":7}}}"#,
+            "confidence must be a number between 0 and 1, got 7",
+        ),
+        (
+            StatusCode::OK,
+            r#"{"answers":[{"name":"detected_kind","choice":"note","probabilities":{"file":-1}}]}"#,
+            "file must be a number between 0 and 1, got -1",
+        ),
+    ];
+    for (status, body, expected) in replies {
+        for key in [
+            json!({ "api_key": " sk-secret " }),
+            json!({ "api_key_env": "TEST_AI_KEY" }),
+        ] {
+            let mut config = json!({ "categories": [], "tags": [] });
+            config
+                .as_object_mut()
+                .unwrap()
+                .extend(key.as_object().unwrap().clone());
+            upstream.reply_with([Reply::Raw(status, body)]);
+            let (error, calls) = failed_classification(&upstream, &config).await;
+            assert!(
+                error.contains(expected) && !error.contains("sk-secret"),
+                "{error} vs {expected}"
+            );
+            assert_eq!(calls, 1, "{expected}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn bad_tag_answers_and_unusable_config_fail_with_a_clear_reason() {
+    let upstream = Upstream::start().await;
+    let only_tags = json!({ "taxonomy": [], "categories": [], "tags": ["rust"] });
+    for (answer, expected) in [
+        (
+            r#"{"answers":{"tag:rust":{"choice":"yes"}}}"#,
+            "it has no probability",
+        ),
+        (
+            r#"{"answers":{"tag:rust":{"noul":1.2}}}"#,
+            "noul must be a number between 0 and 1, got 1.2",
+        ),
+        (
+            r#"{"answers":{"tag:rust":{"probability":"high"}}}"#,
+            "probability must be a number between 0 and 1, got high",
+        ),
+    ] {
+        upstream.reply_with([Reply::Raw(StatusCode::OK, answer)]);
+        let (error, _) = failed_classification(&upstream, &only_tags).await;
+        assert!(error.contains(expected), "{error} vs {expected}");
+    }
+
+    for (config, expected) in [
+        (
+            json!({ "protocol": "chat" }),
+            "unknown decision protocol \"chat\"",
+        ),
+        (
+            json!({ "api_key_env": "MISSING_KEY" }),
+            "missing api key in environment variable MISSING_KEY",
+        ),
+    ] {
+        let (error, calls) = failed_classification(&upstream, &config).await;
+        assert!(error.contains(expected), "{error} vs {expected}");
+        assert_eq!(calls, 0);
+    }
 }

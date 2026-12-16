@@ -2,11 +2,12 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use mimir_protocol::{BlobRole, BlobSummary, EnrichmentRecord, ItemSummary, Visibility};
+use mimir_protocol::{
+    BlobRole, BlobSummary, CollectionSummary, EnrichmentRecord, ItemSummary, Visibility,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::ai::{self, AiPolicy, AiStructuredRequest};
 use crate::error::{PluginError, PluginResult};
 use crate::http;
 
@@ -32,6 +33,8 @@ pub struct HookContext {
     pub item: ItemSummary,
     pub blobs: Vec<BlobSummary>,
     pub enrichments: Vec<EnrichmentRecord>,
+    #[serde(default)]
+    pub collections: Vec<CollectionSummary>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -43,6 +46,8 @@ pub struct EnrichmentOutput {
     pub category: Option<String>,
     #[serde(default)]
     pub auto_tags: Vec<String>,
+    #[serde(default)]
+    pub collection_ids: Vec<String>,
     pub confidence: Option<f32>,
     #[serde(default)]
     pub data: Value,
@@ -56,6 +61,7 @@ pub struct HttpRequest {
     pub body: Option<Vec<u8>>,
     pub timeout: Duration,
     pub max_bytes: usize,
+    pub follow_redirects: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,14 +140,6 @@ pub trait HostBridge: Send + Sync {
         policy: &HttpPolicy,
     ) -> PluginResult<HttpResponse> {
         http::execute(req, policy).await
-    }
-
-    async fn ai_structured(
-        &self,
-        req: AiStructuredRequest,
-        policy: &AiPolicy,
-    ) -> PluginResult<Value> {
-        ai::execute(req, policy).await
     }
 
     async fn blob_read(&self, _owner_id: &str, _blob_id: &str) -> PluginResult<Option<BlobData>> {

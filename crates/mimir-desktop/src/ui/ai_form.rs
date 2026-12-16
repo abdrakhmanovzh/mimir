@@ -1,5 +1,5 @@
 use gpui::{App, Context, Div, Entity, FocusHandle, Focusable, Window, div, prelude::*};
-use mimir_platform::AiClassifierSettings;
+use mimir_platform::{AiClassifierSettings, DEFAULT_AI_BASE_URL};
 
 use super::form::{button, choices, field, heading, neighbor, overlay};
 use super::launcher::Launcher;
@@ -34,6 +34,7 @@ pub struct AiForm {
     enabled_focus: FocusHandle,
     provider_focus: FocusHandle,
     key_focus: FocusHandle,
+    protocol: Entity<TextInput>,
     base_url: Entity<TextInput>,
     model: Entity<TextInput>,
     api_key: Entity<TextInput>,
@@ -48,9 +49,10 @@ impl AiForm {
         let mut input =
             |placeholder, text: &str| cx.new(|cx| TextInput::single_line(placeholder, text, cx));
         Self {
-            base_url: input("https://llm.example.com/v1", &draft.base_url),
-            model: input("A model that reads images", &draft.model),
-            api_key_env: input("LLM_API_KEY", &draft.api_key_env),
+            protocol: input("systemone, gemini, or openai", &draft.protocol),
+            base_url: input(DEFAULT_AI_BASE_URL, &draft.base_url),
+            model: input("jev-latest or gemini-decision-2", &draft.model),
+            api_key_env: input("TYPESAFE_API_KEY", &draft.api_key_env),
             api_key: cx.new(|cx| TextInput::masked("Paste the API key", cx)),
             enabled_focus: cx.focus_handle(),
             provider_focus: cx.focus_handle(),
@@ -64,8 +66,9 @@ impl AiForm {
         }
     }
 
-    pub const fn inputs(&self) -> [&Entity<TextInput>; 4] {
+    pub const fn inputs(&self) -> [&Entity<TextInput>; 5] {
         [
+            &self.protocol,
             &self.base_url,
             &self.model,
             &self.api_key,
@@ -77,17 +80,21 @@ impl AiForm {
         &self.enabled_focus
     }
 
-    pub fn settings(&self, cx: &App) -> Result<AiClassifierSettings, String> {
+    fn draft(&self, cx: &App) -> AiDraft {
         let text = |input: &Entity<TextInput>| input.read(cx).text().to_string();
-        let draft = AiDraft {
+        AiDraft {
             enabled: self.enabled,
+            protocol: text(&self.protocol),
             base_url: text(&self.base_url),
             model: text(&self.model),
             key: self.key,
             api_key: text(&self.api_key),
             api_key_env: text(&self.api_key_env),
-        };
-        draft.into_settings(&self.saved)
+        }
+    }
+
+    pub fn settings(&self, cx: &App) -> Result<AiClassifierSettings, String> {
+        self.draft(cx).into_settings(&self.saved)
     }
 
     pub fn focus_targets(&self, cx: &App) -> Vec<FocusHandle> {
@@ -95,6 +102,7 @@ impl AiForm {
             self.enabled_focus.clone(),
             self.provider_focus.clone(),
             self.base_url.focus_handle(cx),
+            self.protocol.focus_handle(cx),
             self.model.focus_handle(cx),
             self.key_focus.clone(),
         ];
@@ -125,30 +133,21 @@ impl AiForm {
     }
 
     fn choose_provider(&mut self, provider: Option<AiPreset>, cx: &mut App) {
-        let was_saved = matching_preset(&self.saved.base_url) == provider;
-        let (base_url, model) = match provider {
-            _ if was_saved => {
-                self.key = AiDraft::from(&self.saved).key;
-                (self.saved.base_url.as_str(), self.saved.model.as_str())
-            }
-            Some(preset) => {
-                self.key = match (preset.needs_key, self.key) {
-                    (false, _) => KeyKind::None,
-                    (true, KeyKind::None) => KeyKind::Saved,
-                    (true, key) => key,
-                };
-                (preset.base_url, preset.model)
-            }
-            None => ("", ""),
-        };
-        self.api_key.update(cx, |input, cx| input.set_text("", cx));
-        self.base_url
-            .update(cx, |input, cx| input.set_text(base_url, cx));
-        self.model.update(cx, |input, cx| input.set_text(model, cx));
+        let mut draft = self.draft(cx);
+        draft.choose_provider(provider, &self.saved);
+        self.key = draft.key;
+        for (input, text) in [
+            (&self.protocol, draft.protocol),
+            (&self.base_url, draft.base_url),
+            (&self.model, draft.model),
+            (&self.api_key, draft.api_key),
+        ] {
+            input.update(cx, |input, cx| input.set_text(&text, cx));
+        }
     }
 
     fn provider(&self, cx: &App) -> Option<AiPreset> {
-        matching_preset(self.base_url.read(cx).text())
+        matching_preset(self.base_url.read(cx).text(), self.protocol.read(cx).text())
     }
 
     pub fn neighbor_choice(&self, is_forward: bool, window: &Window, cx: &App) -> Option<AiChoice> {
@@ -173,7 +172,7 @@ impl AiForm {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(heading("AI classifier"))
+                        .child(heading("System 1 classifier"))
                         .children(self.is_saving.then(|| pill(theme::WARNING, "saving"))),
                 )
                 .children(
@@ -199,7 +198,18 @@ impl AiForm {
                     cx,
                 ))
                 .child(field("Base URL", &self.base_url, window, cx))
-                .child(field("Model", &self.model, window, cx))
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .gap_3()
+                        .child(
+                            field("Protocol", &self.protocol, window, cx)
+                                .flex_1()
+                                .min_w_0(),
+                        )
+                        .child(field("Model", &self.model, window, cx).flex_1().min_w_0()),
+                )
                 .child(choices(
                     "Sign in with",
                     KEY_KINDS.map(|(key, label)| (AiChoice::Key(key), label)),
@@ -258,6 +268,6 @@ impl AiForm {
 }
 
 fn providers() -> [(Option<AiPreset>, &'static str); 5] {
-    let [ollama, gemini, openai, openrouter] = PRESETS.map(|preset| (Some(preset), preset.name));
-    [ollama, gemini, openai, openrouter, (None, "Custom")]
+    let [jev, gemini, openai, local] = PRESETS.map(|preset| (Some(preset), preset.name));
+    [jev, gemini, openai, local, (None, "Custom")]
 }

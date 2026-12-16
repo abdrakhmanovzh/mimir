@@ -14,7 +14,7 @@ Commands:
   capture-screenshot Select a screen region and save it in the background
   quit               Stop the launcher and the server it manages
   profile            Manage the servers Mimir connects to
-  ai                 Set up automatic tagging on the local server
+  ai                 Set up the System 1 classifier on the local server
 
 Profile commands:
   profile list                   List profiles; * marks the active one (alias: ls)
@@ -38,14 +38,15 @@ Profile settings:
 
 AI commands:
   ai status                      Show the classifier settings
-  ai enable                      Tag new items automatically
-  ai disable                     Stop tagging, but remember the settings
+  ai enable                      Classify, tag, and file new items automatically
+  ai disable                     Stop classifying, but remember the settings
   ai configure [settings]        Change the given classifier settings
 
 AI settings:
   --enable, --disable            Turn the classifier on or off
-  --url <url>                    OpenAI-compatible endpoint, e.g. http://localhost:11434/v1
-  --model <model>                Model name; it needs image input to read screenshots
+  --protocol <protocol>          Wire format: systemone, gemini, openai, or your plugin's own
+  --url <url>                    Decision endpoint, e.g. https://api.typesafe.ai/v1
+  --model <model>                Decision model, e.g. jev-latest or gemini-decision-2
   --api-key <secret>             Save this API key
   --api-key-stdin                Save an API key read from standard input
   --api-key-env <variable>       Read the API key from an environment variable
@@ -76,11 +77,12 @@ const PROFILE_SETTING_FLAGS: [&str; 12] = [
 ];
 
 const AI_FLAGS: [&str; 2] = ["--config", "--socket"];
-const AI_SETTING_FLAGS: [&str; 10] = [
+const AI_SETTING_FLAGS: [&str; 11] = [
     "--config",
     "--socket",
     "--enable",
     "--disable",
+    "--protocol",
     "--url",
     "--model",
     "--api-key",
@@ -199,6 +201,7 @@ impl fmt::Debug for ApiKeySource {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AiChange {
     pub enabled: Option<bool>,
+    pub protocol: Option<String>,
     pub base_url: Option<String>,
     pub model: Option<String>,
     pub api_key: Option<ApiKeySource>,
@@ -339,6 +342,7 @@ impl Arguments {
                 self.bind = Some(bind);
             }
             "--data-dir" => self.data_dir = Some(value.into()),
+            "--protocol" => self.ai.protocol = Some(value),
             "--model" => self.ai.model = Some(value),
             "--api-key" => self.set_api_key(ApiKeySource::Given(value))?,
             "--api-key-env" => self.set_api_key(ApiKeySource::Env(value))?,
@@ -719,9 +723,10 @@ mod tests {
             ("enable", AiCommand::Configure(toggled(true))),
             ("disable", AiCommand::Configure(toggled(false))),
             (
-                "configure --enable --url http://a.b/v1 --model m --api-key=--k",
+                "configure --enable --protocol in-house-v2 --url http://a.b/v1 --model m --api-key=--k",
                 AiCommand::Configure(AiChange {
                     enabled: Some(true),
+                    protocol: Some("in-house-v2".into()),
                     base_url: Some("http://a.b/v1".into()),
                     model: Some("m".into()),
                     api_key: Some(ApiKeySource::Given("--k".into())),
@@ -803,6 +808,9 @@ mod tests {
             "ai enable --enable",
             "ai configure",
             "ai configure --enable --disable",
+            "ai configure --protocol",
+            "ai configure --protocol=",
+            "ai enable --protocol gemini",
             "ai configure --api-key",
             "ai configure --api-key k --clear-api-key",
             "ai configure --token k",

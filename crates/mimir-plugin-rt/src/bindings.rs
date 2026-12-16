@@ -2,12 +2,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use mimir_protocol::BlobRole;
-use mlua::serde::DeserializeOptions;
 use mlua::{Lua, LuaSerdeExt, LuaString, Table, Value as LuaValue};
 use serde_json::Value;
 
-use crate::ai::{AiImage, AiPolicy, AiStructuredRequest, SchemaSpec};
 use crate::error::PluginError;
 use crate::host::{BlobWriteRequest, HostBridge, HttpPolicy, HttpRequest};
 use crate::html;
@@ -49,9 +49,6 @@ impl Access {
     }
 }
 
-const MAX_AI_IMAGES: usize = 4;
-const MAX_AI_IMAGE_BYTES: usize = 8 * 1024 * 1024;
-
 struct HttpBinding {
     access: Access,
     host: Arc<dyn HostBridge>,
@@ -82,6 +79,7 @@ impl HttpBinding {
                 .map(|body| body.as_bytes().to_vec()),
             timeout,
             max_bytes,
+            follow_redirects: optional_field(options, "follow_redirects")?,
         };
 
         let response = self
@@ -106,13 +104,19 @@ pub fn build_http_table(
     config: &RuntimeConfig,
     deadline: Instant,
 ) -> mlua::Result<Table> {
+    let is_local_allowed = manifest.has_permission(Permission::NetworkLocal);
+    let access = if is_local_allowed {
+        Access::Granted
+    } else {
+        Access::of(manifest, Permission::Network)
+    };
     let binding = Arc::new(HttpBinding {
-        access: Access::of(manifest, Permission::Network),
+        access,
         host: Arc::clone(host),
         policy: HttpPolicy {
             allowed_hosts: manifest.manifest.allowed_hosts.clone(),
             max_redirects: config.http_max_redirects,
-            allow_private_ips: config.allow_private_ips,
+            allow_private_ips: is_local_allowed,
         },
         max_timeout: config.http_timeout,
         max_bytes: config.http_max_response_bytes,
@@ -149,139 +153,37 @@ pub fn build_http_table(
     Ok(table)
 }
 
-struct AiBinding {
-    access: Access,
-    host: Arc<dyn HostBridge>,
-    policy: AiPolicy,
-    max_timeout: Duration,
-    deadline: Instant,
-}
-
-impl AiBinding {
-    async fn structured(&self, lua: &Lua, options: &Table) -> mlua::Result<LuaValue> {
-        self.access.ensure()?;
-        let request = AiStructuredRequest {
-            base_url: options.get("base_url")?,
-            model: options.get("model")?,
-            api_key: self.resolve_api_key(options)?,
-            system: options.get("system")?,
-            prompt: options.get("prompt")?,
-            images: ai_images(options.get("images")?)?,
-            schema: schema_spec(lua, options.get("schema")?)?,
-            temperature: options.get("temperature")?,
-            max_tokens: options.get("max_tokens")?,
-            timeout: clamped_timeout(Some(options), self.max_timeout, self.deadline)?,
-        };
-        let output = self
-            .host
-            .ai_structured(request, &self.policy)
-            .await
-            .map_err(|e| host_error(&e))?;
-        lua.to_value_with(&output, lua_serialize_options())
-    }
-
-    fn resolve_api_key(&self, options: &Table) -> mlua::Result<Option<String>> {
-        let env_name = options.get::<Option<String>>("api_key_env")?;
-        let env_name = env_name.as_deref().map_or_default(str::trim);
-        if env_name.is_empty() {
-            let api_key = options.get::<Option<String>>("api_key")?;
-            return Ok(api_key
-                .map(|key| key.trim().to_string())
-                .filter(|key| !key.is_empty()));
-        }
-        let secret = self.host.env_var(env_name).unwrap_or_default();
-        let secret = secret.trim();
-        if secret.is_empty() {
-            return Err(mlua::Error::RuntimeError(format!(
-                "missing api key in environment variable {env_name}"
-            )));
-        }
-        Ok(Some(secret.to_string()))
-    }
-}
-
-fn ai_images(images: Option<Table>) -> mlua::Result<Vec<AiImage>> {
-    let Some(images) = images else {
-        return Ok(Vec::new());
-    };
-    if images.raw_len() > MAX_AI_IMAGES {
-        return Err(invalid_images(format!(
-            "at most {MAX_AI_IMAGES} images are allowed"
-        )));
-    }
-    images
-        .sequence_values::<Table>()
-        .map(|image| ai_image(&image?))
-        .collect()
-}
-
-fn ai_image(image: &Table) -> mlua::Result<AiImage> {
-    let mime_type: String = image.get("mime_type")?;
-    if !is_image_mime(&mime_type) {
-        return Err(invalid_images(format!(
-            "mime_type must be an image type, got `{mime_type}`"
-        )));
-    }
-    let data: LuaString = image.get("data")?;
-    let data = data.as_bytes();
-    if data.is_empty() {
-        return Err(invalid_images("data must not be empty"));
-    }
-    if data.len() > MAX_AI_IMAGE_BYTES {
-        return Err(invalid_images(format!(
-            "data exceeds {MAX_AI_IMAGE_BYTES} bytes"
-        )));
-    }
-    Ok(AiImage {
-        mime_type,
-        data: data.to_vec(),
-    })
-}
-
-fn is_image_mime(mime_type: &str) -> bool {
-    mime_type.strip_prefix("image/").is_some_and(|subtype| {
-        !subtype.is_empty()
-            && subtype
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte))
-    })
-}
-
-fn invalid_images(message: impl std::fmt::Display) -> mlua::Error {
-    mlua::Error::RuntimeError(format!("invalid images: {message}"))
-}
-
-fn schema_spec(lua: &Lua, schema: LuaValue) -> mlua::Result<SchemaSpec> {
-    let options = DeserializeOptions::new().detect_mixed_tables(true);
-    let raw: Value = lua
-        .from_value_with(schema, options)
-        .map_err(|e| mlua::Error::RuntimeError(format!("invalid schema: {e}")))?;
-    SchemaSpec::parse(&raw).map_err(|e| host_error(&e))
-}
-
-pub fn build_ai_table(
-    lua: &Lua,
-    manifest: &LoadedManifest,
-    host: &Arc<dyn HostBridge>,
-    config: &RuntimeConfig,
-    deadline: Instant,
-) -> mlua::Result<Table> {
-    let binding = Arc::new(AiBinding {
-        access: Access::of(manifest, Permission::AiCall),
-        host: Arc::clone(host),
-        policy: AiPolicy {
-            allowed_hosts: manifest.manifest.allowed_hosts.clone(),
-            max_response_bytes: config.http_max_response_bytes,
-        },
-        max_timeout: config.async_timeout,
-        deadline,
-    });
+pub fn build_json_table(lua: &Lua) -> mlua::Result<Table> {
     let table = lua.create_table()?;
-    let structured_fn = lua.create_async_function(move |lua, options: Table| {
-        let binding = Arc::clone(&binding);
-        async move { binding.structured(&lua, &options).await }
+    let encode_fn = lua.create_function(|lua, value: LuaValue| {
+        let mut value: Value = lua
+            .from_value(value)
+            .map_err(|e| mlua::Error::RuntimeError(format!("cannot encode as json: {e}")))?;
+        value.sort_all_objects();
+        Ok(value.to_string())
     })?;
-    table.set("structured", structured_fn)?;
+    let decode_fn = lua.create_function(|lua, text: LuaString| {
+        let value: Value = serde_json::from_slice(&text.as_bytes())
+            .map_err(|e| mlua::Error::RuntimeError(format!("invalid json: {e}")))?;
+        lua.to_value_with(&value, lua_serialize_options())
+    })?;
+    table.set("encode", encode_fn)?;
+    table.set("decode", decode_fn)?;
+    Ok(table)
+}
+
+pub fn build_base64_table(lua: &Lua) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    let encode_fn =
+        lua.create_function(|_, bytes: LuaString| Ok(STANDARD.encode(bytes.as_bytes())))?;
+    let decode_fn = lua.create_function(|lua, text: LuaString| {
+        let bytes = STANDARD
+            .decode(text.as_bytes())
+            .map_err(|e| mlua::Error::RuntimeError(format!("invalid base64: {e}")))?;
+        lua.create_string(&bytes)
+    })?;
+    table.set("encode", encode_fn)?;
+    table.set("decode", decode_fn)?;
     Ok(table)
 }
 

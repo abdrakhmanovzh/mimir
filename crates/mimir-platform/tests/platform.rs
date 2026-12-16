@@ -410,20 +410,42 @@ fn desktop_config_with_secrets_is_private_and_keeps_symlinks() {
     );
 }
 
+const EXISTING_SERVER_CONFIG: &str = r#"
+[server]
+max_upload_bytes = 1024
+
+[auth]
+plugin = "auth-token"
+
+[plugins]
+dirs = ["/opt/plugins"]
+enabled = ["auth-token", "my-plugin"]
+
+[plugins.config.auth-token]
+token_env = "VAULT_TOKEN"
+
+[plugins.config.classifier-system1]
+api_key = "old"
+max_prompt_chars = 100
+"#;
+
 #[cfg(unix)]
 #[test]
 fn ai_settings_edit_only_the_classifier_and_stay_private() {
     use std::os::unix::fs::PermissionsExt;
 
-    use mimir_platform::{AiClassifierSettings, load_ai_settings, save_ai_settings};
+    use mimir_platform::{
+        AiClassifierSettings, DEFAULT_AI_PROTOCOL, load_ai_settings, save_ai_settings,
+    };
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mimir/mimir.toml");
     let read = || -> toml::Table { fs::read_to_string(&path).unwrap().parse().unwrap() };
     let direct = AiClassifierSettings {
         enabled: true,
+        protocol: "in-house-v2".into(),
         base_url: "https://api.example.com/v1".into(),
-        model: "vision-1".into(),
+        model: "decision-1".into(),
         api_key: Some("sk-secret".into()),
         api_key_env: None,
     };
@@ -441,53 +463,43 @@ fn ai_settings_edit_only_the_classifier_and_stay_private() {
     );
     assert_eq!(
         read()["plugins"]["enabled"],
-        toml::Value::from(vec!["auth-none", "extractor-web", "classifier-llm"])
+        toml::Value::from(vec!["auth-none", "extractor-web", "classifier-system1"])
     );
 
-    fs::write(
-        &path,
-        r#"
-        [server]
-        max_upload_bytes = 1024
-
-        [auth]
-        plugin = "auth-token"
-
-        [plugins]
-        dirs = ["/opt/plugins"]
-        enabled = ["auth-token", "my-plugin"]
-
-        [plugins.config.auth-token]
-        token_env = "VAULT_TOKEN"
-
-        [plugins.config.classifier-llm]
-        api_key = "old"
-        max_prompt_chars = 100
-        "#,
-    )
-    .unwrap();
+    fs::write(&path, EXISTING_SERVER_CONFIG).unwrap();
+    let loaded = load_ai_settings(&path).unwrap();
+    assert_eq!(
+        (loaded.enabled, loaded.protocol.as_str()),
+        (false, DEFAULT_AI_PROTOCOL)
+    );
     let mut expected = read();
     let disabled = AiClassifierSettings {
         enabled: false,
         api_key: None,
-        api_key_env: Some("LLM_KEY".into()),
+        api_key_env: Some("AI_KEY".into()),
         ..direct
     };
     let enabled = AiClassifierSettings {
         enabled: true,
         ..disabled.clone()
     };
-    expected["plugins"]["config"]["classifier-llm"] = toml::toml! {
+    expected["plugins"]["config"]["classifier-system1"] = toml::toml! {
+        protocol = "in-house-v2"
         base_url = "https://api.example.com/v1"
-        model = "vision-1"
-        api_key_env = "LLM_KEY"
+        model = "decision-1"
+        api_key_env = "AI_KEY"
         max_prompt_chars = 100
     }
     .into();
     for (settings, plugins) in [
         (
             &enabled,
-            vec!["auth-token", "my-plugin", "extractor-web", "classifier-llm"],
+            vec![
+                "auth-token",
+                "my-plugin",
+                "extractor-web",
+                "classifier-system1",
+            ],
         ),
         (&disabled, vec!["auth-token", "my-plugin", "extractor-web"]),
     ] {
@@ -503,6 +515,10 @@ fn ai_settings_edit_only_the_classifier_and_stay_private() {
             ..enabled.clone()
         },
         AiClassifierSettings {
+            protocol: " ".into(),
+            ..enabled.clone()
+        },
+        AiClassifierSettings {
             model: " ".into(),
             ..enabled
         },
@@ -510,9 +526,16 @@ fn ai_settings_edit_only_the_classifier_and_stay_private() {
         assert!(save_ai_settings(&path, &invalid).is_err(), "{invalid:?}");
     }
     assert_eq!(read(), expected);
+}
 
+#[test]
+fn unreadable_ai_settings_are_reported_without_leaking_the_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mimir.toml");
     fs::write(&path, "api_key = \"sk-secret").unwrap();
-    let error = load_ai_settings(&path).unwrap_err().to_string();
+    let error = mimir_platform::load_ai_settings(&path)
+        .unwrap_err()
+        .to_string();
     assert!(!error.contains("sk-secret"), "{error}");
 }
 

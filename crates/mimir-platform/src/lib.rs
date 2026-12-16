@@ -25,6 +25,7 @@ pub use profile::{
 pub use screenshot::{ScreenshotCapturer, SystemScreenshot};
 pub use server::ManagedServer;
 pub use server_config::{
-    AiClassifierSettings, default_server_config_path, load_ai_settings, save_ai_settings,
+    AiClassifierSettings, DEFAULT_AI_BASE_URL, DEFAULT_AI_MODEL, DEFAULT_AI_PROTOCOL,
+    default_server_config_path, load_ai_settings, save_ai_settings,
 };
 pub use tray::{TrayEvent, TrayHandle};

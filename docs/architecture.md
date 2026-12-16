@@ -33,7 +33,7 @@ mimir/
 │   ├── auth-none/          (Default single-owner local auth)
 │   ├── auth-token/         (Bearer token auth for personal VPS hosting)
 │   ├── extractor-web/      (URL sniffer, readability extraction, media metadata, thumbnails)
-│   └── classifier-llm/     (System 1 OpenAI-compatible structured classifier)
+│   └── classifier-system1/ (System 1 decision classifier: kind, category, tags, collections)
 └── docs/
     ├── architecture.md
     └── plugins.md
@@ -78,6 +78,7 @@ Every saved `Item` separates immutable **user capture data** from re-runnable **
 
 - **Raw Capture (user truth)**: `source_url`, `raw_text`, attached `original` blobs, `user_note`, `user_tags`, `owner_id`. Plugins never overwrite user-authored fields.
 - **Per-Plugin Enrichments (`item_enrichments`)**: Each plugin writes its own namespaced record (`detected_kind`, `title`, `summary`, `extracted_text`, `auto_tags`, `category`, `confidence`, arbitrary JSON `data`).
+- **Collection Filing**: A plugin can return `collection_ids` with its enrichment. `mimir-server` adds the item to those of the owner's manual collections. Smart, missing, and other owners' collections are ignored, and an item is never removed automatically.
 - **Resolved View**: `mimir-core` projects the active enrichments (ordered by plugin priority) onto the `Item` response and full-text search index. Swapping or disabling a classifier plugin and triggering reprocess cleanly replaces only that plugin's output.
 
 ### Core Entities
@@ -273,7 +274,7 @@ pub trait PluginKvStore: Send + Sync {
 The built-in plugins are compiled into `mimir-server`, so the binary works from any directory. Every other plugin is a directory discovered from `[plugins].dirs`, and a directory with the same `id` as a built-in plugin replaces it:
 
 ```text
-plugins/classifier-llm/
+plugins/classifier-system1/
 ├── mimir-plugin.json
 ├── init.luau
 └── mimir.luau
@@ -285,28 +286,35 @@ plugins/classifier-llm/
 
 ```json
 {
-  "id": "classifier-llm",
-  "name": "System 1 LLM Classifier",
+  "id": "classifier-system1",
+  "name": "System 1 Decision Classifier",
   "version": "0.1.0",
   "target": "server",
   "entry": "init.luau",
   "priority": 50,
   "hooks": ["item.classify"],
-  "permissions": [
-    "items.read",
-    "items.enrich",
-    "ai.call",
-    "blobs.read",
-    "kv"
-  ],
+  "permissions": ["items.enrich", "blobs.read", "env.read", "network", "network.local"],
   "config_schema": {
-    "base_url": { "type": "string", "default": "http://localhost:11434/v1" },
-    "model": { "type": "string", "default": "qwen2.5vl:7b" },
+    "protocol": { "type": "string", "default": "systemone" },
+    "base_url": { "type": "string", "default": "https://api.typesafe.ai/v1" },
+    "model": { "type": "string", "default": "jev-latest" },
     "api_key": { "type": "string", "default": "" },
     "api_key_env": { "type": "string", "default": "" },
+    "timeout_ms": { "type": "number", "default": 15000 },
+    "max_prompt_chars": { "type": "number", "default": 16000 },
+    "tag_threshold": { "type": "number", "default": 0.65 },
+    "collection_threshold": { "type": "number", "default": 0.75 },
     "taxonomy": {
       "type": "string_array",
-      "default": ["article", "image", "screenshot", "code", "video", "paper", "tool", "design", "reference", "note"]
+      "default": ["article", "snippet", "note", "image", "screenshot", "file", "bookmark", "reference"]
+    },
+    "categories": {
+      "type": "string_array",
+      "default": ["engineering", "research", "design", "finance", "personal", "reference", "work", "other"]
+    },
+    "tags": {
+      "type": "string_array",
+      "default": ["rust", "ai", "web", "linux", "docs", "tutorial", "tool", "idea", "quote", "bug", "receipt", "todo", "design", "reading", "security", "database", "cli", "api", "ui", "video"]
     }
   }
 }
@@ -322,10 +330,10 @@ Every host API call checks the calling plugin's manifest permissions at runtime.
 | Server | `items.read` | Read item metadata, enrichments, and search within authorized owner scope |
 | Server | `items.write` | Create/update item metadata or trigger reprocessing |
 | Server | `items.enrich` | Write namespaced enrichment output for an item |
-| Server | `blobs.read` | Read blob bytes (e.g., images for vision/OCR or thumbnailing) |
+| Server | `blobs.read` | Read blob bytes (e.g., images to classify or thumbnail) |
 | Server | `blobs.write` | Store derived blobs (`preview`, `archive`) |
-| Server | `network` | Outbound HTTP via `mimir.http` (supports optional `allowed_hosts` restriction) |
-| Server | `ai.call` | Structured LLM calls via `mimir.ai.structured` |
+| Server | `network` | Outbound HTTP to public addresses via `mimir.http` (supports optional `allowed_hosts` restriction) |
+| Server | `network.local` | Everything `network` grants, plus loopback, LAN, and other private addresses |
 | Server | `kv` | Per-plugin persistent key-value storage |
 | Client | `ui.commands` | Register launcher commands and quick capture actions |
 | Client | `ui.preview` | Register custom item preview renderers for specific `detected_kind` values |
@@ -351,52 +359,74 @@ flowchart LR
 - **`auth.resolve(req)`**: Synchronous, runs on every API request. Exactly one auth plugin is active (configured in `mimir.toml`, defaults to `auth-none`). Returns `{ id = "...", role = "owner" | "member" }` or `nil` (HTTP 401).
 - **`item.ingest.before(draft)`**: Synchronous, strict 200ms timeout. Allows lightweight URL normalization, deduplication hints, or validation before persistence.
 - **`item.extract(ctx)`**: Async job stage. Fetches remote URLs, sniffs MIME/content types, extracts readable text, generates thumbnails.
-- **`item.classify(ctx)`**: Async job stage. Runs after extraction so System 1 models receive clean extracted text, or the image itself for screenshots and pictures, and emit structured classification (`detected_kind`, `category`, `auto_tags`, `summary`, `confidence`).
+- **`item.classify(ctx)`**: Async job stage. Runs after extraction so System 1 models receive clean extracted text, or the image itself for screenshots and pictures, and emit a classification (`detected_kind`, `category`, `auto_tags`, `collection_ids`, `confidence`).
 - **`item.post(ctx)`**: Async job stage. Runs after classification for archivers, external sync, or notifications.
 - **`item.deleted(ctx)`**: Async cleanup notification.
 
 ### Host Primitives (`mimir` Global in Luau)
 
-Native Rust functions exposed to Luau scripts so plugins stay concise and fast:
+Native Rust functions exposed to Luau scripts so plugins stay concise and fast. They are generic: HTTP, JSON, base64, HTML, images, blobs, and key-value storage. No primitive knows about a specific service.
 
 ```lua
-local mimir = require("mimir")
-
 return {
     ["item.classify"] = function(ctx)
         local item = ctx.item
-        local content = item.extracted_text or item.raw_text or item.source_url or ""
+        local content = item.raw_text or item.source_url or ""
         if content == "" then
             return nil
         end
 
-        local result = mimir.ai.structured({
-            base_url = mimir.config.base_url,
-            model = mimir.config.model,
-            api_key_env = mimir.config.api_key_env,
-            system = "Classify the saved research item into the configured taxonomy.",
-            prompt = content,
-            schema = {
-                detected_kind = "string",
-                category = "string",
-                title = "string",
-                summary = "string",
-                auto_tags = { "string" },
-                confidence = "number",
+        local response = mimir.http.request({
+            method = "POST",
+            url = mimir.config.base_url .. "/systemone",
+            headers = {
+                ["Content-Type"] = "application/json",
+                Authorization = "Bearer " .. mimir.env.get(mimir.config.api_key_env),
             },
+            body = mimir.json.encode({
+                model = mimir.config.model,
+                state = content,
+                questions = {
+                    kind = {
+                        type = "choice",
+                        instructions = "What kind of item is this?",
+                        criteria = {
+                            article = "A written piece to read",
+                            snippet = "A fragment of source code or a command",
+                        },
+                    },
+                    rust = { type = "noul", instructions = "Should this item be tagged \"rust\"?" },
+                },
+            }),
+            follow_redirects = false,
         })
+        if response.status ~= 200 then
+            error(`decision endpoint returned HTTP {response.status}`)
+        end
 
+        local answers = mimir.json.decode(response.body).answers
         return {
-            detected_kind = result.detected_kind,
-            category = result.category,
-            title = result.title,
-            summary = result.summary,
-            auto_tags = result.auto_tags,
-            confidence = result.confidence,
+            detected_kind = answers.kind.choice,
+            confidence = answers.kind.confidence,
+            auto_tags = if answers.rust.noul >= 0.65 then { "rust" } else {},
         }
     end,
 }
 ```
+
+### System 1 Decision Models
+
+`classifier-system1` talks to decision models: non-autoregressive models that answer a fixed set of questions in a single pass with calibrated probabilities. They never generate text, so Mimir stores no AI-written titles, summaries, or transcriptions.
+
+**All AI wire formats live in Luau.** No Rust crate builds a provider's request, parses its answers, or lists the valid protocols. `mimir ai` and the launcher's settings form store `protocol` as plain text, and the plugin interprets it. The bundled plugin supports three:
+
+| Protocol | Endpoint | API key header | Servers |
+|---|---|---|---|
+| `systemone` | `POST <base_url>/systemone` | `Authorization: Bearer` | TypeSafe Jev, Ollama, `ollaya`, LocalAI, OpenRouter |
+| `gemini` | `POST <base_url>/decisions` | `x-goog-api-key` | Google Gemini Decision |
+| `openai` | `POST <base_url>/decisions` | `Authorization: Bearer` | OpenAI Decisions API |
+
+The plugin builds each request with `mimir.json` and `mimir.base64`, sends it with `mimir.http`, and normalizes the answers. It asks for the kind, the category, every configured tag, and every manual collection in one call. To support another provider, put a directory with the id `classifier-system1` in `~/.config/mimir/plugins`; it replaces the bundled plugin and can accept any `protocol` name. Rust does not need to be recompiled.
 
 ### Sandboxing & Failure Isolation
 
@@ -482,7 +512,7 @@ All built-in plugins use the exact same `mimir-plugin-rt` interface as third-par
 | `auth-none` | Server | 1 | Default local owner (`id = "local"`), zero auth friction |
 | `auth-token` | Server | 1 | Constant-time bearer token validation against env/config secret |
 | `extractor-web` | Server | 2 | HEAD/GET content sniffing (direct image/PDF vs HTML), OpenGraph/oEmbed, readability extraction, thumbnail generation |
-| `classifier-llm` | Server | 2 | OpenAI-compatible structured System 1 classification (Ollama, vLLM, llama.cpp, OpenRouter, OpenAI, Gemini, Anthropic). Sends images and screenshots to multimodal models and stores their visible text as searchable `extracted_text`, so no separate OCR plugin is needed |
+| `classifier-system1` | Server | 2 | System 1 classification in one decision call: kind, category, tags above a probability threshold, and filing into matching manual collections. Sends images and screenshots to the model and falls back to text when it rejects them. Generates no text, so titles and summaries come only from extractors |
 | `auth-accounts` | Server | 4 | Multi-user accounts, password/passkey/OAuth sessions, JWT/cookie validation |
 | `archiver-web` | Server | 4 | Stores local readable snapshot/assets to protect against link rot |
 | `share-links` | Server | 4 | Public/unlisted share URLs and RSS/JSON feeds for shared items and collections |
@@ -507,12 +537,14 @@ plugin = "auth-none"
 
 [plugins]
 dirs = ["./plugins", "~/.config/mimir/plugins"]
-enabled = ["auth-none", "extractor-web", "classifier-llm"]
+enabled = ["auth-none", "extractor-web", "classifier-system1"]
 hot_reload = false
 
-[plugins.config.classifier-llm]
-base_url = "http://localhost:11434/v1"
-model = "qwen2.5vl:7b"
+[plugins.config.classifier-system1]
+protocol = "systemone"
+base_url = "https://api.typesafe.ai/v1"
+model = "jev-latest"
+api_key_env = "TYPESAFE_API_KEY"
 ```
 
 ---
@@ -525,9 +557,9 @@ Each phase delivers complete, tested modules rather than shallow prototypes:
   - Workspace setup, `mimir-protocol`, `mimir-core`, `mimir-storage` (complete SQLite + FTS5 + LocalFS), `mimir-plugin-rt` (Luau sandbox, manifest loader, permission enforcement, `mimir.luau` SDK generation, hot-reload), `mimir-server` (full `/v1` HTTP + SSE + durable job worker), `mimir-client-sdk`, plus `auth-none` and `auth-token` plugins.
   - Verified with end-to-end integration tests covering capture, blob streaming, search, auth plugins, job retries, and SSE updates.
 - **Phase 2 — Built-In Extraction, System 1 Classification & Search**
-  - Native Rust host primitives (`mimir.http`, `mimir.html`, `mimir.image`, `mimir.ai.structured`).
-  - Complete `extractor-web` and `classifier-llm` Luau plugins, structured search query parser, and `docs/plugins.md` agent authoring guide.
-  - Verified against real URLs (direct images, articles, non-HTML files) and mock/local OpenAI-compatible endpoints.
+  - Native Rust host primitives (`mimir.http`, `mimir.json`, `mimir.base64`, `mimir.html`, `mimir.image`).
+  - Complete `extractor-web` and `classifier-system1` Luau plugins, structured search query parser, and `docs/plugins.md` agent authoring guide.
+  - Verified against real URLs (direct images, articles, non-HTML files) and mock System 1 decision endpoints.
 - **Phase 3 — Native GPUI Desktop Launcher**
   - `mimir-platform` (global shortcuts, IPC wake CLI, region screenshots, clipboard, tray) and `mimir-desktop` (GPUI overlay, capture flows, live search, rich native previews, local managed server + remote profile switching, client-side Luau plugin hooks).
 - **Phase 4 — Personal Self-Hosting Polish, Web App & Power Plugins**

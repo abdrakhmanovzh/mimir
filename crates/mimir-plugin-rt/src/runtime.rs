@@ -14,8 +14,8 @@ use subtle::ConstantTimeEq;
 use thiserror::Error;
 
 use crate::bindings::{
-    HookScope, build_ai_table, build_blobs_table, build_html_table, build_http_table,
-    build_image_table,
+    HookScope, build_base64_table, build_blobs_table, build_html_table, build_http_table,
+    build_image_table, build_json_table,
 };
 use crate::client_ui::{
     ClientCommand, ClientCommandsContext, ClientPreviewOutput, PluginCommand, PluginPreview,
@@ -64,7 +64,6 @@ pub struct RuntimeConfig {
     pub http_max_response_bytes: usize,
     pub http_timeout: Duration,
     pub http_max_redirects: usize,
-    pub allow_private_ips: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -81,7 +80,6 @@ impl Default for RuntimeConfig {
             http_max_response_bytes: DEFAULT_HTTP_MAX_RESPONSE_BYTES,
             http_timeout: DEFAULT_HTTP_TIMEOUT,
             http_max_redirects: DEFAULT_HTTP_MAX_REDIRECTS,
-            allow_private_ips: false,
         }
     }
 }
@@ -694,10 +692,8 @@ fn build_mimir_global(
         "http",
         build_http_table(lua, &plugin.loaded, host, config, scope.deadline)?,
     )?;
-    mimir.set(
-        "ai",
-        build_ai_table(lua, &plugin.loaded, host, config, scope.deadline)?,
-    )?;
+    mimir.set("json", build_json_table(lua)?)?;
+    mimir.set("base64", build_base64_table(lua)?)?;
     mimir.set("html", build_html_table(lua)?)?;
     mimir.set("image", build_image_table(lua)?)?;
     mimir.set(

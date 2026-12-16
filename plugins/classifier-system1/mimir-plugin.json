@@ -1,0 +1,60 @@
+{
+  "id": "classifier-system1",
+  "name": "System 1 Decision Classifier",
+  "version": "0.1.0",
+  "target": "server",
+  "entry": "init.luau",
+  "priority": 50,
+  "hooks": ["item.classify"],
+  "permissions": ["items.enrich", "blobs.read", "env.read", "network", "network.local"],
+  "config_schema": {
+    "protocol": {
+      "type": "string",
+      "default": "systemone"
+    },
+    "base_url": {
+      "type": "string",
+      "default": "https://api.typesafe.ai/v1"
+    },
+    "model": {
+      "type": "string",
+      "default": "jev-latest"
+    },
+    "api_key": {
+      "type": "string",
+      "default": ""
+    },
+    "api_key_env": {
+      "type": "string",
+      "default": ""
+    },
+    "timeout_ms": {
+      "type": "number",
+      "default": 15000
+    },
+    "max_prompt_chars": {
+      "type": "number",
+      "default": 16000
+    },
+    "tag_threshold": {
+      "type": "number",
+      "default": 0.65
+    },
+    "collection_threshold": {
+      "type": "number",
+      "default": 0.75
+    },
+    "taxonomy": {
+      "type": "string_array",
+      "default": ["article", "snippet", "note", "image", "screenshot", "file", "bookmark", "reference"]
+    },
+    "categories": {
+      "type": "string_array",
+      "default": ["engineering", "research", "design", "finance", "personal", "reference", "work", "other"]
+    },
+    "tags": {
+      "type": "string_array",
+      "default": ["rust", "ai", "web", "linux", "docs", "tutorial", "tool", "idea", "quote", "bug", "receipt", "todo", "design", "reading", "security", "database", "cli", "api", "ui", "video"]
+    }
+  }
+}
