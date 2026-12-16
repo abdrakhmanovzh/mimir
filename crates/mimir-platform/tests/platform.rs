@@ -1,0 +1,561 @@
+use std::fs;
+
+use mimir_platform::{
+    DesktopConfig, DesktopPluginsConfig, LocalServerConfig, PlatformError, ProfileConfig, open_url,
+};
+use serde_json::json;
+
+#[cfg(unix)]
+mod ipc {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use mimir_platform::{IpcCommand, IpcResponse, IpcServer, PlatformError, send_command};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{UnixSocket, UnixStream};
+    use tokio::sync::Notify;
+
+    const LIMIT: Duration = Duration::from_secs(2);
+
+    #[tokio::test]
+    async fn serves_commands_until_quit_and_guards_the_live_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mimir/ipc.sock");
+        let server = IpcServer::bind(&path).await.unwrap();
+        let mode = |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode();
+        assert_eq!(mode(&path) & 0o777, 0o600);
+        assert_eq!(mode(path.parent().unwrap()) & 0o777, 0o700);
+
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let quit = Arc::new(Notify::new());
+        let serving = tokio::spawn({
+            let (received, quit) = (Arc::clone(&received), Arc::clone(&quit));
+            async move {
+                let shutdown = Arc::clone(&quit);
+                let handler = move |command| {
+                    received.lock().unwrap().push(command);
+                    let quit = Arc::clone(&quit);
+                    async move {
+                        match command {
+                            IpcCommand::CaptureScreenshot => IpcResponse::Error {
+                                message: "no display".into(),
+                            },
+                            IpcCommand::Quit => {
+                                quit.notify_one();
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                IpcResponse::Ok
+                            }
+                            _ => IpcResponse::Ok,
+                        }
+                    }
+                };
+                server.serve(handler, shutdown.notified()).await;
+            }
+        });
+
+        let _silent_client = UnixStream::connect(&path).await.unwrap();
+        let mut malformed_client = UnixStream::connect(&path).await.unwrap();
+        malformed_client
+            .write_all(b"GET / HTTP/1.1\n")
+            .await
+            .unwrap();
+        let mut rejection = String::new();
+        malformed_client
+            .read_to_string(&mut rejection)
+            .await
+            .unwrap();
+        assert!(rejection.contains("invalid command"), "{rejection}");
+
+        assert_eq!(
+            send_command(&path, IpcCommand::Toggle, LIMIT)
+                .await
+                .unwrap(),
+            IpcResponse::Ok
+        );
+        assert_eq!(
+            send_command(&path, IpcCommand::CaptureScreenshot, LIMIT)
+                .await
+                .unwrap(),
+            IpcResponse::Error {
+                message: "no display".into()
+            }
+        );
+
+        let conflict = IpcServer::bind(&path).await.unwrap_err();
+        assert!(
+            matches!(&conflict, PlatformError::Ipc(message) if message == "another mimir instance is already running"),
+            "{conflict}"
+        );
+
+        assert_eq!(
+            send_command(&path, IpcCommand::Quit, LIMIT).await.unwrap(),
+            IpcResponse::Ok
+        );
+        serving.await.unwrap();
+        assert_eq!(
+            *received.lock().unwrap(),
+            [
+                IpcCommand::Toggle,
+                IpcCommand::CaptureScreenshot,
+                IpcCommand::Quit
+            ]
+        );
+        assert!(!path.exists());
+        assert!(matches!(
+            send_command(&path, IpcCommand::Toggle, LIMIT).await,
+            Err(PlatformError::NotRunning { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn bind_recovers_stale_sockets_without_clobbering_anything_else() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let stale = dir.path().join("stale.sock");
+        let never_listening = UnixSocket::new_stream().unwrap();
+        never_listening.bind(&stale).unwrap();
+        assert!(matches!(
+            send_command(&stale, IpcCommand::Show, LIMIT).await,
+            Err(PlatformError::NotRunning { .. })
+        ));
+        let server = IpcServer::bind(&stale).await.unwrap();
+        let (accepted, response) = tokio::join!(
+            async {
+                let (command, responder) = server.accept_one().await.unwrap();
+                responder.respond(&IpcResponse::Ok).await.unwrap();
+                command
+            },
+            send_command(&stale, IpcCommand::Show, LIMIT)
+        );
+        assert_eq!(
+            (accepted, response.unwrap()),
+            (IpcCommand::Show, IpcResponse::Ok)
+        );
+
+        let foreign = dir.path().join("foreign.sock");
+        let listener = UnixListener::bind(&foreign).unwrap();
+        assert!(IpcServer::bind(&foreign).await.is_err());
+        assert!(foreign.exists());
+        drop(listener);
+
+        let document = dir.path().join("notes.txt");
+        fs::write(&document, "keep me").unwrap();
+        assert!(IpcServer::bind(&document).await.is_err());
+        assert_eq!(fs::read_to_string(&document).unwrap(), "keep me");
+    }
+
+    #[tokio::test]
+    async fn send_command_gives_up_on_an_unresponsive_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hung.sock");
+        let _listener = UnixListener::bind(&path).unwrap();
+
+        let err = send_command(&path, IpcCommand::Toggle, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, PlatformError::Ipc(_)), "{err}");
+    }
+}
+
+#[cfg(unix)]
+mod server {
+    use std::fs;
+    use std::net::{SocketAddr, TcpListener};
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    use axum::Router;
+    use axum::routing::get;
+    use mimir_platform::{LocalServerConfig, ManagedServer, PlatformError};
+    use tokio::net::TcpStream;
+    use tokio::signal::unix::{SignalKind, signal};
+
+    fn health_router() -> Router {
+        Router::new().route("/v1/health", get(|| async { "ok" }))
+    }
+
+    fn unused_addr() -> SocketAddr {
+        let offset = u16::try_from(std::process::id() % 10_000).unwrap();
+        (20_000 + offset..32_000)
+            .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
+            .find(|addr| TcpListener::bind(addr).is_ok())
+            .unwrap()
+    }
+
+    fn fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name)
+    }
+
+    #[tokio::test]
+    async fn attaches_to_a_running_server_and_leaves_it_running() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bind = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, health_router()).await });
+        let config = LocalServerConfig {
+            bind,
+            server_bin: Some("/nonexistent/mimir-server".into()),
+            ..LocalServerConfig::default()
+        };
+
+        let attached = ManagedServer::ensure_running(&config).await.unwrap();
+        assert!(!attached.is_owned());
+        attached.shutdown().await.unwrap();
+
+        let reattached = ManagedServer::ensure_running(&config).await.unwrap();
+        assert!(!reattached.is_owned());
+    }
+
+    #[tokio::test]
+    async fn spawns_a_healthy_child_and_stops_it_gracefully() {
+        let data_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            data_dir.path().join("test-binary"),
+            std::env::current_exe().unwrap().to_str().unwrap(),
+        )
+        .unwrap();
+        let config = LocalServerConfig {
+            bind: unused_addr(),
+            data_dir: Some(data_dir.path().to_path_buf()),
+            server_bin: Some(fixture("fake-server.sh")),
+            ..LocalServerConfig::default()
+        };
+
+        let server = ManagedServer::ensure_running(&config).await.unwrap();
+        assert!(server.is_owned());
+        assert_eq!(server.base_url(), format!("http://{}", config.bind));
+        TcpStream::connect(config.bind).await.unwrap();
+
+        server.shutdown().await.unwrap();
+        assert!(data_dir.path().join("stopped-gracefully").exists());
+        assert!(TcpStream::connect(config.bind).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn reports_stderr_immediately_when_the_child_exits_early() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bind = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, Router::new()).await });
+        let config = LocalServerConfig {
+            bind,
+            server_bin: Some(fixture("failing-server.sh")),
+            startup_timeout_ms: 30_000,
+            ..LocalServerConfig::default()
+        };
+
+        let started = Instant::now();
+        let err = ManagedServer::ensure_running(&config).await.unwrap_err();
+
+        assert!(
+            matches!(&err, PlatformError::ServerStartup(message) if message.contains("database is locked")),
+            "{err}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    #[ignore = "helper process launched by fixtures/fake-server.sh"]
+    async fn fake_server_process() {
+        let (Ok(bind), Ok(data_dir)) = (
+            std::env::var("MIMIR_FAKE_SERVER_BIND"),
+            std::env::var("MIMIR_FAKE_SERVER_DATA_DIR"),
+        ) else {
+            return;
+        };
+        let mut terminate = signal(SignalKind::terminate()).unwrap();
+        let listener = tokio::net::TcpListener::bind(bind).await.unwrap();
+        axum::serve(listener, health_router())
+            .with_graceful_shutdown(async move {
+                terminate.recv().await;
+            })
+            .await
+            .unwrap();
+        fs::write(Path::new(&data_dir).join("stopped-gracefully"), "").unwrap();
+    }
+}
+
+#[test]
+fn desktop_config_persists_profile_switches_and_expands_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nested/desktop.toml");
+    let mut config = DesktopConfig::from_toml_str(
+        r#"
+        [profiles.local]
+        mode = "local_managed"
+        data_dir = "~/vault"
+
+        [profiles.vps]
+        mode = "remote"
+        base_url = "https://vault.example.com/"
+        auth = { type = "header_env", name = "x-api-key", env = "MIMIR_KEY" }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        config.active().unwrap(),
+        (
+            "local",
+            &ProfileConfig::LocalManaged(LocalServerConfig {
+                data_dir: std::env::home_dir().map(|home| home.join("vault")),
+                ..LocalServerConfig::default()
+            })
+        )
+    );
+    config.save(&path).unwrap();
+
+    config.active_profile = "vps".into();
+    config.save(&path).unwrap();
+
+    let reloaded = DesktopConfig::load(Some(&path)).unwrap();
+    assert_eq!(reloaded, config);
+    let (name, profile) = reloaded.active().unwrap();
+    assert_eq!(
+        (name, profile.base_url().as_str()),
+        ("vps", "https://vault.example.com")
+    );
+    assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+
+    let mut dangling = reloaded;
+    dangling.active_profile = "missing".into();
+    assert!(dangling.save(&path).is_err());
+    assert_eq!(DesktopConfig::load(Some(&path)).unwrap(), config);
+}
+
+#[test]
+fn desktop_config_round_trips_plugins_and_omits_them_when_unused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("desktop.toml");
+
+    DesktopConfig::default().save(&path).unwrap();
+    let untouched = fs::read_to_string(&path).unwrap();
+    assert!(!untouched.contains("plugins"), "{untouched}");
+    assert_eq!(
+        DesktopConfig::load(Some(&path)).unwrap().plugins,
+        DesktopPluginsConfig::default()
+    );
+
+    let config = DesktopConfig::from_toml_str(
+        r#"
+        [plugins]
+        dirs = ["~/mimir-plugins", "/opt/plugins"]
+        enabled = ["quick-note"]
+
+        [plugins.config.quick-note]
+        prefix = "todo"
+        limit = 3
+        ratio = 0.5
+        tags = ["inbox", "todo"]
+        "#,
+    )
+    .unwrap();
+    let home = std::env::home_dir().unwrap();
+    assert_eq!(
+        config.plugins.dirs,
+        [home.join("mimir-plugins"), "/opt/plugins".into()]
+    );
+    assert_eq!(config.plugins.enabled, Some(vec!["quick-note".into()]));
+    assert_eq!(
+        json!(config.plugins.config["quick-note"]),
+        json!({ "prefix": "todo", "limit": 3, "ratio": 0.5, "tags": ["inbox", "todo"] })
+    );
+    config.save(&path).unwrap();
+    assert_eq!(DesktopConfig::load(Some(&path)).unwrap(), config);
+
+    let none_enabled = DesktopConfig {
+        plugins: DesktopPluginsConfig {
+            enabled: Some(vec![]),
+            ..DesktopPluginsConfig::default()
+        },
+        ..DesktopConfig::default()
+    };
+    none_enabled.save(&path).unwrap();
+    assert_eq!(DesktopConfig::load(Some(&path)).unwrap(), none_enabled);
+}
+
+#[cfg(unix)]
+#[test]
+fn desktop_config_with_secrets_is_private_and_keeps_symlinks() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use mimir_platform::{RemoteAuth, RemoteProfileConfig};
+
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("dotfiles.toml");
+    let link = dir.path().join("desktop.toml");
+    fs::write(&target, "").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let mut config = DesktopConfig::load(Some(&link)).unwrap();
+    let remote = ProfileConfig::Remote(RemoteProfileConfig {
+        base_url: "https://vault.example.com".into(),
+        auth: RemoteAuth::Bearer {
+            token: "top-secret".into(),
+        },
+    });
+    assert!(!format!("{remote:?}").contains("top-secret"));
+    config.profiles.insert("vps".into(), remote);
+
+    config.save(&link).unwrap();
+
+    assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert_eq!(DesktopConfig::load(Some(&target)).unwrap(), config);
+    assert_eq!(
+        fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ai_settings_edit_only_the_classifier_and_stay_private() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use mimir_platform::{AiClassifierSettings, load_ai_settings, save_ai_settings};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mimir/mimir.toml");
+    let read = || -> toml::Table { fs::read_to_string(&path).unwrap().parse().unwrap() };
+    let direct = AiClassifierSettings {
+        enabled: true,
+        base_url: "https://api.example.com/v1".into(),
+        model: "vision-1".into(),
+        api_key: Some("sk-secret".into()),
+        api_key_env: None,
+    };
+    assert!(!format!("{direct:?}").contains("sk-secret"));
+    assert_eq!(
+        load_ai_settings(&path).unwrap(),
+        AiClassifierSettings::default()
+    );
+
+    save_ai_settings(&path, &direct).unwrap();
+    assert_eq!(load_ai_settings(&path).unwrap(), direct);
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        read()["plugins"]["enabled"],
+        toml::Value::from(vec!["auth-none", "extractor-web", "classifier-llm"])
+    );
+
+    fs::write(
+        &path,
+        r#"
+        [server]
+        max_upload_bytes = 1024
+
+        [auth]
+        plugin = "auth-token"
+
+        [plugins]
+        dirs = ["/opt/plugins"]
+        enabled = ["auth-token", "my-plugin"]
+
+        [plugins.config.auth-token]
+        token_env = "VAULT_TOKEN"
+
+        [plugins.config.classifier-llm]
+        api_key = "old"
+        max_prompt_chars = 100
+        "#,
+    )
+    .unwrap();
+    let mut expected = read();
+    let disabled = AiClassifierSettings {
+        enabled: false,
+        api_key: None,
+        api_key_env: Some("LLM_KEY".into()),
+        ..direct
+    };
+    let enabled = AiClassifierSettings {
+        enabled: true,
+        ..disabled.clone()
+    };
+    expected["plugins"]["config"]["classifier-llm"] = toml::toml! {
+        base_url = "https://api.example.com/v1"
+        model = "vision-1"
+        api_key_env = "LLM_KEY"
+        max_prompt_chars = 100
+    }
+    .into();
+    for (settings, plugins) in [
+        (
+            &enabled,
+            vec!["auth-token", "my-plugin", "extractor-web", "classifier-llm"],
+        ),
+        (&disabled, vec!["auth-token", "my-plugin", "extractor-web"]),
+    ] {
+        save_ai_settings(&path, settings).unwrap();
+        expected["plugins"]["enabled"] = plugins.into();
+        assert_eq!(read(), expected);
+        assert_eq!(&load_ai_settings(&path).unwrap(), settings);
+    }
+
+    for invalid in [
+        AiClassifierSettings {
+            base_url: "localhost:11434".into(),
+            ..enabled.clone()
+        },
+        AiClassifierSettings {
+            model: " ".into(),
+            ..enabled
+        },
+    ] {
+        assert!(save_ai_settings(&path, &invalid).is_err(), "{invalid:?}");
+    }
+    assert_eq!(read(), expected);
+
+    fs::write(&path, "api_key = \"sk-secret").unwrap();
+    let error = load_ai_settings(&path).unwrap_err().to_string();
+    assert!(!error.contains("sk-secret"), "{error}");
+}
+
+#[test]
+fn desktop_config_rejects_invalid_profiles() {
+    let cases = [
+        "active_profile = \"missing\"",
+        "[profiles.local]\nmode = \"local_managed\"\nstartup_timeout_ms = 0",
+        "[profiles.local]\nmode = \"local_managed\"\nbind = \"127.0.0.1:0\"",
+        "[profiles.local]\nmode = \"local_managed\"\nprot = 1",
+        "[profiles.local]\nmode = \"remote\"\nbase_url = \"ftp://example.com\"",
+        "[profiles.local]\nmode = \"remote\"\nbase_url = \"example.com\"",
+        "[profiles.local]\nmode = \"remote\"\nbase_url = \"https://a.b\"\nauth = { type = \"bearer\", token = \" \" }",
+        "[profiles.local]\nmode = \"remote\"\nbase_url = \"https://a.b\"\nauth = { type = \"bearer_env\", env = \"\" }",
+        "[profiles.local]\nmode = \"remote\"\nbase_url = \"https://a.b\"\nauth = { type = \"header_env\", name = \"\", env = \"KEY\" }",
+        "[plugins]\ndir = [\"/opt/plugins\"]",
+    ];
+
+    for raw in cases {
+        assert!(
+            matches!(
+                DesktopConfig::from_toml_str(raw),
+                Err(PlatformError::Config(_))
+            ),
+            "{raw}"
+        );
+    }
+}
+
+#[test]
+fn open_url_rejects_everything_but_http_urls() {
+    for url in [
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "-flag",
+        "--help",
+        "/usr/bin/true",
+        "https://",
+        "",
+    ] {
+        assert!(
+            matches!(open_url(url), Err(PlatformError::Unsupported(_))),
+            "{url}"
+        );
+    }
+}

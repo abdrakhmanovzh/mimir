@@ -93,7 +93,7 @@ local function truncate_chars(value, max_chars)
 end
 
 local function bounded_text(value)
-	return truncate_chars(value, sinus.config.max_extracted_chars)
+	return truncate_chars(value, mimir.config.max_extracted_chars)
 end
 
 local function first_line(text)
@@ -179,12 +179,12 @@ local function preview_filename(source_name, format)
 end
 
 local function write_preview(bytes, source_name)
-	local thumbnail = sinus.image.thumbnail(bytes, {
-		max_width = sinus.config.thumbnail_max_width,
-		max_height = sinus.config.thumbnail_max_height,
-		format = sinus.config.thumbnail_format,
+	local thumbnail = mimir.image.thumbnail(bytes, {
+		max_width = mimir.config.thumbnail_max_width,
+		max_height = mimir.config.thumbnail_max_height,
+		format = mimir.config.thumbnail_format,
 	})
-	local preview = sinus.blobs.write({
+	local preview = mimir.blobs.write({
 		role = "preview",
 		mime_type = thumbnail.mime_type,
 		bytes = thumbnail.bytes,
@@ -200,12 +200,12 @@ local function best_effort(label, action, ...)
 	if ok then
 		return result
 	end
-	sinus.log.warn(`{label}: {string.match(tostring(result), "^[^\r\n]*")}`)
+	mimir.log.warn(`{label}: {string.match(tostring(result), "^[^\r\n]*")}`)
 	return nil
 end
 
 local function describe_image(bytes, source_name)
-	local info = best_effort("image inspection failed", sinus.image.inspect, bytes)
+	local info = best_effort("image inspection failed", mimir.image.inspect, bytes)
 	if info == nil then
 		return nil
 	end
@@ -220,10 +220,10 @@ end
 
 local function read_blob_bytes(blob)
 	if blob.byte_size > MAX_BLOB_READ_BYTES then
-		sinus.log.warn(`blob {blob.id} is too large to inspect`)
+		mimir.log.warn(`blob {blob.id} is too large to inspect`)
 		return nil
 	end
-	local stored = sinus.blobs.read(blob.id)
+	local stored = mimir.blobs.read(blob.id)
 	if stored == nil then
 		error(`blob {blob.id} is missing from storage`, 0)
 	end
@@ -269,7 +269,7 @@ local function is_success(response)
 end
 
 local function fetch(url, timeout_ms)
-	local response = sinus.http.get(url, { timeout_ms = timeout_ms, max_bytes = MAX_FETCH_BYTES })
+	local response = mimir.http.get(url, { timeout_ms = timeout_ms, max_bytes = MAX_FETCH_BYTES })
 	if not is_success(response) then
 		error(`source returned HTTP {response.status}`, 0)
 	end
@@ -289,7 +289,7 @@ local function needs_body(mime, content_length)
 end
 
 local function probe(url)
-	local ok, head = pcall(sinus.http.head, url, { timeout_ms = HEAD_TIMEOUT_MS })
+	local ok, head = pcall(mimir.http.head, url, { timeout_ms = HEAD_TIMEOUT_MS })
 	if ok and is_success(head) then
 		local mime = normalize_mime(head.headers["content-type"])
 		if not needs_body(mime, content_length_of(head)) then
@@ -306,9 +306,9 @@ local function fetch_og_preview(og_image)
 end
 
 local function extract_html(response, body, mime)
-	local page = sinus.html.extract(body, response.url)
+	local page = mimir.html.extract(body, response.url)
 	local preview_blob_id = nil
-	if sinus.config.fetch_og_image and page.og_image then
+	if mimir.config.fetch_og_image and page.og_image then
 		preview_blob_id = best_effort("og:image preview failed", fetch_og_preview, page.og_image)
 	end
 

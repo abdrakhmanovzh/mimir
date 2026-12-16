@@ -1,14 +1,14 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/sinus-protocol",
-    "crates/sinus-core",
-    "crates/sinus-storage",
-    "crates/sinus-plugin-rt",
-    "crates/sinus-server",
-    "crates/sinus-client-sdk",
-    "crates/sinus-platform",
-    "crates/sinus-desktop",
+    "crates/mimir-protocol",
+    "crates/mimir-core",
+    "crates/mimir-storage",
+    "crates/mimir-plugin-rt",
+    "crates/mimir-server",
+    "crates/mimir-client-sdk",
+    "crates/mimir-platform",
+    "crates/mimir-desktop",
 ]
 
 [workspace.package]
@@ -70,10 +70,10 @@ ulid = "1"
 unicode-segmentation = "1"
 url = "2"
 wl-clipboard-rs = "0.9"
-sinus-protocol = { path = "crates/sinus-protocol" }
-sinus-core = { path = "crates/sinus-core" }
-sinus-storage = { path = "crates/sinus-storage" }
-sinus-plugin-rt = { path = "crates/sinus-plugin-rt" }
-sinus-server = { path = "crates/sinus-server" }
-sinus-client-sdk = { path = "crates/sinus-client-sdk" }
-sinus-platform = { path = "crates/sinus-platform" }
+mimir-protocol = { path = "crates/mimir-protocol" }
+mimir-core = { path = "crates/mimir-core" }
+mimir-storage = { path = "crates/mimir-storage" }
+mimir-plugin-rt = { path = "crates/mimir-plugin-rt" }
+mimir-server = { path = "crates/mimir-server" }
+mimir-client-sdk = { path = "crates/mimir-client-sdk" }
+mimir-platform = { path = "crates/mimir-platform" }

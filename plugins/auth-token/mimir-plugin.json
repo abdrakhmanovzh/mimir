@@ -1,0 +1,20 @@
+{
+  "id": "auth-token",
+  "name": "Bearer Token Auth",
+  "version": "0.1.0",
+  "target": "server",
+  "entry": "init.luau",
+  "priority": 10,
+  "hooks": ["auth.resolve"],
+  "permissions": ["auth.provide", "env.read"],
+  "config_schema": {
+    "token_env": {
+      "type": "string",
+      "default": "MIMIR_API_TOKEN"
+    },
+    "owner_id": {
+      "type": "string",
+      "default": "local"
+    }
+  }
+}

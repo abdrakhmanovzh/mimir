@@ -1,0 +1,49 @@
+use std::io;
+
+use mimir_client_sdk::ClientError;
+use mimir_platform::PlatformError;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum DesktopError {
+    #[error(transparent)]
+    Platform(#[from] PlatformError),
+    #[error(transparent)]
+    Client(#[from] ClientError),
+    #[error("profile {name:?} is not defined; available profiles: {available}")]
+    UnknownProfile { name: String, available: String },
+    #[error("profile {0:?} already exists; edit it instead, or pick another name")]
+    DuplicateProfile(String),
+    #[error("profile name {0:?} is invalid: it must not be empty or contain spaces")]
+    InvalidProfileName(String),
+    #[error("{0:?} is the only profile, so it cannot be removed")]
+    LastProfile(String),
+    #[error("could not reach {url}: {reason}")]
+    Unreachable { url: String, reason: String },
+    #[error("{url} rejected the credentials: {reason}")]
+    Unauthorized { url: String, reason: String },
+    #[error("{url} did not answer like a Mimir server: {reason}")]
+    UnexpectedAnswer { url: String, reason: String },
+    #[error("failed to read the secret from standard input: {0}")]
+    SecretInput(#[source] io::Error),
+    #[error("environment variable {0} is required by the selected profile but is missing or empty")]
+    MissingAuthEnv(String),
+    #[error(
+        "the local server was not started by Mimir, so restart it yourself to apply the change"
+    )]
+    UnmanagedServer,
+    #[error("{0}")]
+    Rejected(String),
+    #[error("{0}")]
+    Capture(String),
+    #[error("{0} cannot be copied as a PNG image")]
+    UnsupportedImage(String),
+    #[error("interrupted before the server confirmed it")]
+    Interrupted,
+    #[error("failed to start the async runtime: {0}")]
+    Runtime(#[source] io::Error),
+    #[error("failed to open the launcher window: {0}")]
+    Window(String),
+}
+
+pub type DesktopResult<T> = Result<T, DesktopError>;

@@ -1,43 +1,43 @@
-# Writing Sinus Plugins
+# Writing Mimir Plugins
 
-Sinus plugins are small Luau programs that authenticate requests, rewrite captures, enrich saved items, and extend the desktop launcher. Each plugin is a directory with a JSON manifest and an entry script. The script returns a table of hook functions and talks to the host through one injected global, `sinus`.
+Mimir plugins are small Luau programs that authenticate requests, rewrite captures, enrich saved items, and extend the desktop launcher. Each plugin is a directory with a JSON manifest and an entry script. The script returns a table of hook functions and talks to the host through one injected global, `mimir`.
 
-Sections 1 to 6 describe server plugins, which run in `sinus-server`. Plugins that run in Sinus Desktop share the same format and sandbox; [section 7](#7-client-plugins-sinus-desktop) lists what differs. For the system around it, see [architecture.md](architecture.md).
+Sections 1 to 6 describe server plugins, which run in `mimir-server`. Plugins that run in Mimir Desktop share the same format and sandbox; [section 7](#7-client-plugins-mimir-desktop) lists what differs. For the system around it, see [architecture.md](architecture.md).
 
 ## 1. Directory Layout & Quick Start
 
 ```text
 plugins/reading-time/
-├── sinus-plugin.json
+├── mimir-plugin.json
 ├── init.luau
-└── sinus.luau
+└── mimir.luau
 ```
 
 | File | Required | Purpose |
 |---|---|---|
-| `sinus-plugin.json` | yes | Manifest: identity, hooks, permissions, config schema |
+| `mimir-plugin.json` | yes | Manifest: identity, hooks, permissions, config schema |
 | `init.luau` | yes | Entry script (rename it with `entry`) |
-| `sinus.luau` | no | Generated type reference for people, editors, and coding agents |
+| `mimir.luau` | no | Generated type reference for people, editors, and coding agents |
 
 ### Generate the SDK types
 
 ```bash
-sinus-server --emit-sdk ./plugins/reading-time/sinus.luau
+mimir-server --emit-sdk ./plugins/reading-time/mimir.luau
 ```
 
-From a source checkout, use `cargo run -p sinus-server -- --emit-sdk ./plugins/reading-time/sinus.luau`. The command expands a leading `~/`, creates missing parent directories, overwrites an existing file, and exits without reading `sinus.toml`, opening the database, or starting the server. Run it again after upgrading Sinus.
+From a source checkout, use `cargo run -p mimir-server -- --emit-sdk ./plugins/reading-time/mimir.luau`. The command expands a leading `~/`, creates missing parent directories, overwrites an existing file, and exits without reading `mimir.toml`, opening the database, or starting the server. Run it again after upgrading Mimir.
 
-The runtime never loads `sinus.luau`. **Do not write `require("sinus")`**: `require` is `nil` in the sandbox and `sinus` is already a global. To stop Luau tooling from reporting an unknown global, put this `.luaurc` next to your plugin:
+The runtime never loads `mimir.luau`. **Do not write `require("mimir")`**: `require` is `nil` in the sandbox and `mimir` is already a global. To stop Luau tooling from reporting an unknown global, put this `.luaurc` next to your plugin:
 
 ```json
-{ "globals": ["sinus"] }
+{ "globals": ["mimir"] }
 ```
 
 ### Discovery and overriding
 
-- `[plugins].dirs` defaults to `["./plugins", "~/.config/sinus/plugins"]`. Relative paths resolve against the server's working directory, and missing directories are skipped.
-- Each direct subdirectory containing `sinus-plugin.json` is a plugin. Its identity is the manifest `id`, not the directory name.
-- Directories are scanned in the listed order, and subdirectories in sorted order. When two plugins share an `id`, **the last one found wins** and replaces the earlier one completely, including its permissions and defaults. The built-in plugins are embedded in `sinus-server` and load before any directory. To override one, put a plugin with the same `id` in any listed directory.
+- `[plugins].dirs` defaults to `["./plugins", "~/.config/mimir/plugins"]`. Relative paths resolve against the server's working directory, and missing directories are skipped.
+- Each direct subdirectory containing `mimir-plugin.json` is a plugin. Its identity is the manifest `id`, not the directory name.
+- Directories are scanned in the listed order, and subdirectories in sorted order. When two plugins share an `id`, **the last one found wins** and replaces the earlier one completely, including its permissions and defaults. The built-in plugins are embedded in `mimir-server` and load before any directory. To override one, put a plugin with the same `id` in any listed directory.
 - An invalid manifest stops the server from starting, even if that plugin is not enabled.
 - Plugins load once at startup. `plugins.hot_reload` is accepted but not supported by this build, so restart the server after every change.
 
@@ -48,7 +48,7 @@ The runtime never loads `sinus.luau`. **Do not write `require("sinus")`**: `requ
 plugin = "auth-none"
 
 [plugins]
-dirs = ["./plugins", "~/.config/sinus/plugins"]
+dirs = ["./plugins", "~/.config/mimir/plugins"]
 enabled = ["auth-none", "extractor-web", "classifier-llm", "reading-time"]
 
 [plugins.config.reading-time]
@@ -60,7 +60,7 @@ words_per_minute = 200
 - An `enabled` entry that matches no discovered plugin is silently ignored. Check `GET /v1/plugins`, which lists every discovered plugin with its `enabled` flag, hooks, and permissions.
 - Keys under `[plugins.config.<id>]` must exist in that plugin's `config_schema`.
 
-## 2. Manifest Schema (`sinus-plugin.json`)
+## 2. Manifest Schema (`mimir-plugin.json`)
 
 ```json
 {
@@ -84,12 +84,12 @@ words_per_minute = 200
 | `id` | string | required | `^[a-z0-9][a-z0-9-]{1,39}$`: 2–40 lowercase ASCII letters, digits, or dashes, not starting with a dash |
 | `name` | string | required | Not blank |
 | `version` | string | required | Not blank; the format is not checked |
-| `target` | string | required | `server`, `client`, or `both`. `sinus-server` skips `client` plugins, and Sinus Desktop skips `server` plugins |
+| `target` | string | required | `server`, `client`, or `both`. `mimir-server` skips `client` plugins, and Mimir Desktop skips `server` plugins |
 | `entry` | string | `"init.luau"` | Relative path inside the plugin directory. No `./` prefix, `..`, backslashes, absolute paths, or symlinks that leave the directory |
 | `priority` | integer | `100` | **Lower number = higher precedence** |
 | `hooks` | string[] | `[]` | Names from [section 3](#3-hook-lifecycle--contracts). Unknown names are rejected |
 | `permissions` | string[] | `[]` | Names from [section 4](#4-permissions--sandbox-model). Unknown names are rejected |
-| `allowed_hosts` | string[] | `[]` | Outbound host allowlist for `sinus.http` and `sinus.ai`. Empty means no host restriction |
+| `allowed_hosts` | string[] | `[]` | Outbound host allowlist for `mimir.http` and `mimir.ai`. Empty means no host restriction |
 | `config_schema` | object | `{}` | Config keys mapped to field specs |
 
 Unknown top-level fields are ignored, so check spelling: a misspelled `permissions` grants nothing and reports nothing.
@@ -117,7 +117,7 @@ For example, a title from `classifier-llm` (50) beats one from `extractor-web` (
 | `*.example.com` or `.example.com` | Subdomains at any depth | `example.com` |
 | `10.0.0.5`, `[::1]` | That exact IP address | Anything else |
 
-Matching ignores case and port. Patterns are bare hosts, so an entry with a scheme, port, or path never matches. `*` alone is not a wildcard for every host. `sinus.http` checks the list again on every redirect.
+Matching ignores case and port. Patterns are bare hosts, so an entry with a scheme, port, or path never matches. `*` alone is not a wildcard for every host. `mimir.http` checks the list again on every redirect.
 
 ### `config_schema`
 
@@ -133,12 +133,12 @@ Matching ignores case and port. Patterns are bare hosts, so an entry with a sche
 | Property | Meaning |
 |---|---|
 | `type` | `string`, `number`, `boolean`, or `string_array` |
-| `default` | Used when `sinus.toml` does not set the key. Must match `type` |
+| `default` | Used when `mimir.toml` does not set the key. Must match `type` |
 | `required` | Defaults to `false`. With no configured value and no `default`, loading fails |
 
-Resolved values are available as `sinus.config.<key>`. An optional key with neither a value nor a default is `nil`. For an enabled plugin, an unknown key, a wrong type, or a missing required key stops the server from starting. Disabled plugins are not config-checked.
+Resolved values are available as `mimir.config.<key>`. An optional key with neither a value nor a default is `nil`. For an enabled plugin, an unknown key, a wrong type, or a missing required key stops the server from starting. Disabled plugins are not config-checked.
 
-Prefer not to put secrets in config. Store the *name* of an environment variable, as `auth-token` does with `token_env`, and read it with `sinus.env.get`. `classifier-llm` also accepts a literal `api_key`, because `sinus ai configure` and the desktop settings form write it to a `sinus.toml` that only its owner can read.
+Prefer not to put secrets in config. Store the *name* of an environment variable, as `auth-token` does with `token_env`, and read it with `mimir.env.get`. `classifier-llm` also accepts a literal `api_key`, because `mimir ai configure` and the desktop settings form write it to a `mimir.toml` that only its owner can read.
 
 ## 3. Hook Lifecycle & Contracts
 
@@ -163,15 +163,15 @@ A hook runs only if it is **both** listed in the manifest and present in the tab
 | `item.post` | Background stage 3 | 30 s | `EnrichmentOutput` or `nil` | Recorded and retried |
 | `item.deleted` | After an item is deleted | 30 s | Ignored | Logged only |
 
-The `ui.commands` and `ui.preview` hooks run only in Sinus Desktop. See [section 7](#7-client-plugins-sinus-desktop).
+The `ui.commands` and `ui.preview` hooks run only in Mimir Desktop. See [section 7](#7-client-plugins-mimir-desktop).
 
 ### Execution model
 
 Every invocation creates a fresh VM and runs the entry script again, and that time counts toward the limit. This has three consequences:
 
-- Globals and upvalues do not survive between calls. Persist state with `sinus.kv`.
+- Globals and upvalues do not survive between calls. Persist state with `mimir.kv`.
 - Top-level code also runs once at startup to validate the plugin, under the 200 ms limit. Keep it to constants and function definitions.
-- `sinus.kv`, `sinus.http`, `sinus.ai`, `sinus.html`, `sinus.image`, and `sinus.blobs` are asynchronous. Call them like normal functions from inside a hook. They fail at the top level of the script and do not work inside coroutines you create yourself. `pcall` around them works.
+- `mimir.kv`, `mimir.http`, `mimir.ai`, `mimir.html`, `mimir.image`, and `mimir.blobs` are asynchronous. Call them like normal functions from inside a hook. They fail at the top level of the script and do not work inside coroutines you create yourself. `pcall` around them works.
 
 Absent optional fields are `nil`, not a null value. The exception is a JSON `null` nested inside `data` or a stored KV value, which arrives as a non-`nil` userdata sentinel. Check `type(value) == "string"` there rather than `value ~= nil`.
 
@@ -194,8 +194,8 @@ type Actor = {
 - Header names are lowercase, repeated headers are joined with `", "`, and headers that are not plain visible text are omitted. `path` has no query string.
 - `Actor.id` becomes the `owner_id` for all data the request touches.
 - `nil` gives HTTP 401. An error, timeout, or malformed actor gives HTTP 500.
-- There is no owner yet, so `sinus.kv` and `sinus.blobs` raise an error here.
-- Compare secrets with `sinus.crypto.constant_time_eq`, never `==`.
+- There is no owner yet, so `mimir.kv` and `mimir.blobs` raise an error here.
+- Compare secrets with `mimir.crypto.constant_time_eq`, never `==`.
 
 ### `item.ingest.before`
 
@@ -214,7 +214,7 @@ type IngestDraft = {
 - Return the **whole** draft. `owner_id`, `user_tags`, and `visibility` are mandatory, and an omitted optional field is cleared. Changing the table without returning it has no effect. `nil` keeps the draft as it was.
 - **`owner_id` cannot be changed.** Returning a different value fails the capture.
 - To reject a capture, call `error("reason")`. The client gets HTTP 400 with code `ingest_rejected`. A timeout, missing permission, or malformed draft gives HTTP 500 with code `plugin_error`. Nothing is saved in either case, so wrap optional work in `pcall`.
-- Uploaded files are not visible in the draft. The item does not exist yet, so `sinus.blobs.write` raises an error.
+- Uploaded files are not visible in the draft. The item does not exist yet, so `mimir.blobs.write` raises an error.
 - The server validates `source_url` after this hook. Editing an existing item does not run it.
 
 ```lua
@@ -308,7 +308,7 @@ Use each stage for its purpose: `item.extract` fetches and reads content, `item.
 **How output is stored.**
 
 - There is one record per item, plugin, and stage. A new result replaces the whole record.
-- Text fields must be valid UTF-8, and `data` must be JSON-compatible. Binary strings cause an invalid output error. Store bytes with `sinus.blobs.write`.
+- Text fields must be valid UTF-8, and `data` must be JSON-compatible. Binary strings cause an invalid output error. Store bytes with `mimir.blobs.write`.
 - Unknown output fields are dropped without warning. Put custom values in `data`.
 - Plugins never overwrite what the user entered.
 
@@ -333,7 +333,7 @@ type DeletedPayload = {
 }
 ```
 
-Runs in the background after a soft or hard delete, once and without retries. The item is already gone: `sinus.blobs.read` returns `nil` for its blobs and `sinus.blobs.write` raises an error. Use this hook to clean up `sinus.kv` keys or external copies.
+Runs in the background after a soft or hard delete, once and without retries. The item is already gone: `mimir.blobs.read` returns `nil` for its blobs and `mimir.blobs.write` raises an error. Use this hook to clean up `mimir.kv` keys or external copies.
 
 ## 4. Permissions & Sandbox Model
 
@@ -343,18 +343,18 @@ Runs in the background after a soft or hard delete, once and without retries. Th
 |---|---|
 | `auth.provide` | Required to declare `auth.resolve` |
 | `items.enrich` | Required to declare `item.extract` or `item.classify` |
-| `env.read` | `sinus.env.get` for **any** server environment variable |
-| `kv` | `sinus.kv.*` |
-| `network` | `sinus.http.*` |
-| `ai.call` | `sinus.ai.structured` |
-| `blobs.read` | `sinus.blobs.read` |
-| `blobs.write` | `sinus.blobs.write` |
+| `env.read` | `mimir.env.get` for **any** server environment variable |
+| `kv` | `mimir.kv.*` |
+| `network` | `mimir.http.*` |
+| `ai.call` | `mimir.ai.structured` |
+| `blobs.read` | `mimir.blobs.read` |
+| `blobs.write` | `mimir.blobs.write` |
 | `items.read` | Declarative: states that the plugin reads item context. Not enforced, since pipeline hooks always receive `ctx` |
 | `items.write` | Reserved: no host function uses it yet |
-| `ui.commands`, `ui.preview` | Required to run the [client hook](#7-client-plugins-sinus-desktop) of the same name. No effect in `sinus-server` |
+| `ui.commands`, `ui.preview` | Required to run the [client hook](#7-client-plugins-mimir-desktop) of the same name. No effect in `mimir-server` |
 | `ui.slot`, `clipboard.read`, `clipboard.write` | Reserved: no hook or host function uses them yet |
 
-`sinus.plugin_id`, `sinus.config`, `sinus.log`, `sinus.crypto`, `sinus.html`, and `sinus.image` need no permission.
+`mimir.plugin_id`, `mimir.config`, `mimir.log`, `mimir.crypto`, `mimir.html`, and `mimir.image` need no permission.
 
 Permissions are checked when a function is called. Without `pcall`, a missing permission fails the hook with `permission denied for plugin <id>: missing <permission>`. Request only what you call. As a convention, also declare `items.read` when you read `ctx`, and `items.enrich` when `item.post` returns output.
 
@@ -366,7 +366,7 @@ Permissions are checked when a function is called. Without `pcall`, a missing pe
 | Startup load, `auth.resolve`, `item.ingest.before`, `ui.commands`, `ui.preview` | 200 ms wall clock, including all host calls |
 | `item.extract`, `item.classify`, `item.post`, `item.deleted` | 30 s wall clock, including all host calls |
 
-These are not configurable in `sinus.toml`. Running past a limit fails the hook, and `pcall` cannot be used to keep running after a timeout.
+These are not configurable in `mimir.toml`. Running past a limit fails the hook, and `pcall` cannot be used to keep running after a timeout.
 
 ### Luau environment
 
@@ -374,11 +374,11 @@ These are not configurable in `sinus.toml`. Running past a limit fails the hook,
 - `require`, `io`, `os.execute`, `dofile`, `loadfile`, and `package` do not exist. A plugin is a single script.
 - `os` has only `clock`, `date`, `difftime`, and `time`.
 - The standard Lua `debug` library is not available. Luau's introspection-only `debug.info` and `debug.traceback` remain; do not depend on them.
-- Standard libraries and the top level of `sinus` are read-only.
+- Standard libraries and the top level of `mimir` are read-only.
 
 ### Network access
 
-| | `sinus.http` | `sinus.ai.structured` |
+| | `mimir.http` | `mimir.ai.structured` |
 |---|---|---|
 | Permission | `network` | `ai.call` |
 | `allowed_hosts` | Enforced on every hop | Enforced |
@@ -387,7 +387,7 @@ These are not configurable in `sinus.toml`. Running past a limit fails the hook,
 | Schemes | `http`, `https` | `http`, `https` |
 | Proxy environment variables | Ignored | Ignored |
 
-For `sinus.http`, the host resolves the name, rejects the request if **any** address is loopback, private, link-local, or otherwise reserved, and then connects only to the addresses it checked. Listing a private host in `allowed_hosts` does not lift this block.
+For `mimir.http`, the host resolves the name, rejects the request if **any** address is loopback, private, link-local, or otherwise reserved, and then connects only to the addresses it checked. Listing a private host in `allowed_hosts` does not lift this block.
 
 Redirects to another origin drop the `Authorization`, `Cookie`, and `Proxy-Authorization` headers. Custom headers such as `X-Api-Key` **are forwarded**, so set `allowed_hosts` when you send one.
 
@@ -397,7 +397,7 @@ Redirects to another origin drop the `Authorization`, `Cookie`, and `Proxy-Autho
 
 The host fixes `owner_id` and `item_id` for each invocation, and no API accepts them as arguments.
 
-| Hook | `sinus.kv` | `sinus.blobs.read` | `sinus.blobs.write` |
+| Hook | `mimir.kv` | `mimir.blobs.read` | `mimir.blobs.write` |
 |---|---|---|---|
 | `auth.resolve` | Error | Error | Error |
 | `item.ingest.before` | Owner | Owner | Error |
@@ -406,14 +406,14 @@ The host fixes `owner_id` and `item_id` for each invocation, and no API accepts 
 
 KV data is separate for each plugin and owner. Blob reads can reach any of the owner's blobs, not only those of the current item, and never another owner's.
 
-## 5. Host API Reference (`sinus` global)
+## 5. Host API Reference (`mimir` global)
 
-`sinus-server --emit-sdk` writes these signatures as Luau types. Failures raise errors rather than returning them, so use `pcall` for work that may fail:
+`mimir-server --emit-sdk` writes these signatures as Luau types. Failures raise errors rather than returning them, so use `pcall` for work that may fail:
 
 ```lua
-local ok, result = pcall(sinus.http.get, "https://example.com/feed.json")
+local ok, result = pcall(mimir.http.get, "https://example.com/feed.json")
 if not ok then
-	sinus.log.warn(`feed unavailable: {tostring(result)}`)
+	mimir.log.warn(`feed unavailable: {tostring(result)}`)
 	return nil
 end
 ```
@@ -423,53 +423,53 @@ Caught errors may be userdata, so convert them with `tostring`.
 ### Identity and config
 
 ```lua
-sinus.plugin_id: string
-sinus.config: { [string]: any }
+mimir.plugin_id: string
+mimir.config: { [string]: any }
 ```
 
-### `sinus.log`
+### `mimir.log`
 
 ```lua
-sinus.log.debug(message: string) -> ()
-sinus.log.info(message: string) -> ()
-sinus.log.warn(message: string) -> ()
-sinus.log.error(message: string) -> ()
+mimir.log.debug(message: string) -> ()
+mimir.log.info(message: string) -> ()
+mimir.log.warn(message: string) -> ()
+mimir.log.error(message: string) -> ()
 ```
 
 Writes to the server log, tagged with the plugin id. The default level is `info`; start the server with `RUST_LOG=debug` to see debug messages. Never log secrets.
 
-### `sinus.env`
+### `mimir.env`
 
 ```lua
-sinus.env.get(name: string) -> string?
+mimir.env.get(name: string) -> string?
 ```
 
 Requires `env.read`. Returns `nil` when the variable is unset.
 
-### `sinus.crypto`
+### `mimir.crypto`
 
 ```lua
-sinus.crypto.constant_time_eq(a: string, b: string) -> boolean
+mimir.crypto.constant_time_eq(a: string, b: string) -> boolean
 ```
 
 Both arguments must be valid UTF-8.
 
-### `sinus.kv`
+### `mimir.kv`
 
 ```lua
-sinus.kv.get(key: string) -> any?
-sinus.kv.set(key: string, value: any) -> ()
-sinus.kv.delete(key: string) -> ()
+mimir.kv.get(key: string) -> any?
+mimir.kv.set(key: string, value: any) -> ()
+mimir.kv.delete(key: string) -> ()
 ```
 
 Requires `kv` and an owner scope. Values are any JSON-compatible value and persist across restarts. `get` returns `nil` for a missing key. Use `delete` to remove a key instead of setting it to `nil`.
 
-### `sinus.http`
+### `mimir.http`
 
 ```lua
-sinus.http.get(url: string, options: HttpOptions?) -> HttpResponse
-sinus.http.head(url: string, options: HttpOptions?) -> HttpResponse
-sinus.http.request(options: HttpRequestOptions) -> HttpResponse
+mimir.http.get(url: string, options: HttpOptions?) -> HttpResponse
+mimir.http.head(url: string, options: HttpOptions?) -> HttpResponse
+mimir.http.request(options: HttpRequestOptions) -> HttpResponse
 
 type HttpOptions = {
 	headers: { [string]: string }?,
@@ -504,10 +504,10 @@ Requires `network`.
 - `Host`, `Connection`, `Content-Length`, `TE`, `Trailer`, `Transfer-Encoding`, and `Upgrade` are managed by the host, and setting one raises an error.
 - There is no JSON encoder or decoder in the sandbox.
 
-### `sinus.html`
+### `mimir.html`
 
 ```lua
-sinus.html.extract(html: string, base_url: string?) -> HtmlExtract
+mimir.html.extract(html: string, base_url: string?) -> HtmlExtract
 
 type HtmlExtract = {
 	title: string?,
@@ -522,11 +522,11 @@ type HtmlExtract = {
 
 `text` is the readable content of the longest suitable `<article>`, then `<main>`, then the whole body, without scripts, navigation, headers, footers, and asides. It may be empty. With `base_url`, relative `canonical_url` and `og_image` values become absolute. Pass `response.url`, not the URL you requested. Documents that take longer than 5 seconds to parse raise an error.
 
-### `sinus.image`
+### `mimir.image`
 
 ```lua
-sinus.image.inspect(bytes: string) -> ImageInfo
-sinus.image.thumbnail(bytes: string, options: ThumbnailOptions?) -> Thumbnail
+mimir.image.inspect(bytes: string) -> ImageInfo
+mimir.image.thumbnail(bytes: string, options: ThumbnailOptions?) -> Thumbnail
 
 type ImageInfo = {
 	format: "png" | "jpeg" | "webp" | "gif",
@@ -552,11 +552,11 @@ type Thumbnail = {
 
 Input may be PNG, JPEG, WebP, or GIF, up to 16384 pixels per side and 64 MiB of decode memory. Thumbnails keep the aspect ratio, apply EXIF orientation, and are never enlarged. `max_width` and `max_height` default to 512 and are clamped to 1–4096. `format` defaults to `"png"`; `"jpg"` is not accepted. JPEG output places transparent pixels on white.
 
-### `sinus.blobs`
+### `mimir.blobs`
 
 ```lua
-sinus.blobs.read(blob_id: string) -> BlobData?
-sinus.blobs.write(options: BlobWriteOptions) -> BlobSummary
+mimir.blobs.read(blob_id: string) -> BlobData?
+mimir.blobs.write(options: BlobWriteOptions) -> BlobSummary
 
 type BlobData = BlobSummary & {
 	bytes: string,
@@ -577,8 +577,8 @@ type BlobWriteOptions = {
 - Writing a `preview` also sets the item's `preview_blob_id`, so the last preview written is the one shown.
 
 ```lua
-local thumbnail = sinus.image.thumbnail(bytes, { max_width = 320, format = "webp" })
-local preview = sinus.blobs.write({
+local thumbnail = mimir.image.thumbnail(bytes, { max_width = 320, format = "webp" })
+local preview = mimir.blobs.write({
 	role = "preview",
 	mime_type = thumbnail.mime_type,
 	bytes = thumbnail.bytes,
@@ -587,10 +587,10 @@ local preview = sinus.blobs.write({
 })
 ```
 
-### `sinus.ai.structured`
+### `mimir.ai.structured`
 
 ```lua
-sinus.ai.structured(options: AiStructuredOptions) -> { [string]: any }
+mimir.ai.structured(options: AiStructuredOptions) -> { [string]: any }
 
 type AiStructuredOptions = {
 	base_url: string,
@@ -619,7 +619,7 @@ Requires `ai.call`. Sends a request to `<base_url>/chat/completions` on any Open
 - `base_url` includes the version prefix, such as `http://localhost:11434/v1`.
 - `api_key_env` is the **name** of an environment variable, not the key. `nil` or `""` sends no key. If the named variable is unset or blank, the call raises an error.
 - `api_key` is the key itself, for plugins whose users enter it as config. It is used only when `api_key_env` is empty. The resolved key is redacted from upstream error messages.
-- `images` attaches up to 4 images of at most 8 MiB each to the user message. `mime_type` must be an `image/` type and `data` holds the raw bytes, such as `sinus.blobs.read(id).bytes`; the host encodes them as base64. The images count towards the VM memory limit, and the model must accept image input.
+- `images` attaches up to 4 images of at most 8 MiB each to the user message. `mime_type` must be an `image/` type and `data` holds the raw bytes, such as `mimir.blobs.read(id).bytes`; the host encodes them as base64. The images count towards the VM memory limit, and the model must accept image input.
 - `timeout_ms` is capped at 30000 and never exceeds the hook's remaining time.
 - The host requests strict JSON Schema output first. If the server answers 400 or 422, it retries once in JSON object mode with the schema added to the system prompt.
 - A non-2xx status, invalid JSON, or output that does not match the schema raises an error.
@@ -635,7 +635,7 @@ Requires `ai.call`. Sends a request to `<base_url>/chat/completions` on any Open
 | `{ { name = "string" } }` | Array of objects |
 
 ```lua
-local result = sinus.ai.structured({
+local result = mimir.ai.structured({
 	base_url = "http://localhost:11434/v1",
 	model = "qwen2.5:7b",
 	prompt = text,
@@ -657,8 +657,8 @@ local result = sinus.ai.structured({
 To read an image, pass its bytes next to the prompt:
 
 ```lua
-local blob = sinus.blobs.read(preview_id)
-local result = blob and sinus.ai.structured({
+local blob = mimir.blobs.read(preview_id)
+local result = blob and mimir.ai.structured({
 	base_url = "http://localhost:11434/v1",
 	model = "qwen2.5vl:7b",
 	prompt = "Transcribe the visible text.",
@@ -671,7 +671,7 @@ local result = blob and sinus.ai.structured({
 
 `reading-time` estimates how long an item takes to read and tags long ones.
 
-`plugins/reading-time/sinus-plugin.json`:
+`plugins/reading-time/mimir-plugin.json`:
 
 ```json
 {
@@ -715,9 +715,9 @@ return {
 		end
 
 		local words = count_words(text)
-		local minutes = math.ceil(words / sinus.config.words_per_minute)
+		local minutes = math.ceil(words / mimir.config.words_per_minute)
 		local tags = {}
-		if minutes >= sinus.config.long_read_minutes then
+		if minutes >= mimir.config.long_read_minutes then
 			table.insert(tags, "long-read")
 		end
 
@@ -729,7 +729,7 @@ return {
 }
 ```
 
-`sinus.toml`:
+`mimir.toml`:
 
 ```toml
 [plugins]
@@ -743,7 +743,7 @@ long_read_minutes = 3
 The low thresholds make a short note count as a long read. Start the server, save a note, and read it back using the `id` from the first response:
 
 ```bash
-sinus-server --config sinus.toml
+mimir-server --config mimir.toml
 ```
 
 ```bash
@@ -758,8 +758,8 @@ Once `status` is `ready`, `resolved_tags` contains `long-read`, and `enrichments
 
 ### Checklist for coding agents
 
-1. Run `sinus-server --emit-sdk <plugin-dir>/sinus.luau` and use only the functions it lists.
-2. Use the `sinus` global. Never call `require`.
+1. Run `mimir-server --emit-sdk <plugin-dir>/mimir.luau` and use only the functions it lists.
+2. Use the `mimir` global. Never call `require`.
 3. Keep the plugin in one script, with only constants and functions at the top level.
 4. Make the manifest `hooks` match the keys of the returned table exactly.
 5. Declare every permission you use, and set `allowed_hosts` whenever you use `network` or `ai.call` with known hosts.
@@ -768,10 +768,10 @@ Once `status` is `ready`, `resolved_tags` contains `long-read`, and `enrichments
 8. Return `nil` for items that do not apply. Return the full draft from `item.ingest.before`.
 9. Check `response.status`, and wrap optional host calls in `pcall`.
 10. Make external side effects idempotent, because stages can be retried.
-11. Keep returned text valid UTF-8, and store binary data with `sinus.blobs.write`.
+11. Keep returned text valid UTF-8, and store binary data with `mimir.blobs.write`.
 12. Add the plugin to `[plugins].enabled` alongside the auth plugin, restart the server, and confirm it in `GET /v1/plugins`.
 
-## 7. Client Plugins (Sinus Desktop)
+## 7. Client Plugins (Mimir Desktop)
 
 Client plugins set `"target": "client"` in the manifest. They add commands to the launcher and draw custom previews from declarative blocks.
 
@@ -793,11 +793,11 @@ Each hook needs the permission of the same name.
 
 ### Install and configure
 
-Sinus Desktop looks in `~/.config/sinus/plugins`. To change that, edit `~/.config/sinus/desktop.toml` and restart the app:
+Mimir Desktop looks in `~/.config/mimir/plugins`. To change that, edit `~/.config/mimir/desktop.toml` and restart the app:
 
 ```toml
 [plugins]
-dirs = ["~/.config/sinus/plugins"]
+dirs = ["~/.config/mimir/plugins"]
 enabled = ["recipes"]
 
 [plugins.config.recipes]
@@ -853,7 +853,7 @@ Runs when an item is selected and receives its `ItemDetail`. Return `nil` or an 
 ```lua
 return {
 	["ui.preview"] = function(item)
-		local servings = tostring(sinus.config.servings)
+		local servings = tostring(mimir.config.servings)
 		if not table.find(item.resolved_tags, "recipe") then
 			return nil
 		end
@@ -884,6 +884,6 @@ return {
 
 ### Differences from server plugins
 
-- Both hooks have a 200 ms limit, including any `sinus.http` or `sinus.ai` call. An error is logged, and the plugin contributes nothing to that view.
-- `sinus.kv` and `sinus.blobs` raise an error, even with the permission.
-- `sinus.env` reads the environment of the desktop app, not the server.
+- Both hooks have a 200 ms limit, including any `mimir.http` or `mimir.ai` call. An error is logged, and the plugin contributes nothing to that view.
+- `mimir.kv` and `mimir.blobs` raise an error, even with the permission.
+- `mimir.env` reads the environment of the desktop app, not the server.
