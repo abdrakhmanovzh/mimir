@@ -1,7 +1,7 @@
 use gpui::{App, Context, Div, Entity, FocusHandle, Focusable, Task, Window, div, prelude::*};
 use mimir_platform::ProfileConfig;
 
-use super::form::{button, choices, field, heading, neighbor, overlay};
+use super::form::{button, choices, field, heading, neighbor, page};
 use super::launcher::Launcher;
 use super::results::{banner, pill};
 use super::text_input::TextInput;
@@ -182,7 +182,7 @@ impl ProfileForm {
                     .items_center()
                     .gap_2()
                     .child(heading(title))
-                    .children(self.is_saving.then(|| pill(theme::WARNING, "saving"))),
+                    .children(self.is_saving.then(|| pill(theme::TEAL, "saving"))),
             )
             .child(choices(
                 "Mode",
@@ -211,7 +211,7 @@ impl ProfileForm {
                 .child(field("Bind address", &self.bind, window, cx))
                 .child(field("Data directory", &self.data_dir, window, cx)),
         };
-        overlay(
+        page(
             panel
                 .children(self.render_check())
                 .child(Self::render_buttons(cx)),

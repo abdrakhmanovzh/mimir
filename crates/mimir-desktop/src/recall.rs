@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -72,6 +73,12 @@ impl Toast {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrashState {
+    pub items: Loadable<Arc<Vec<ItemSummary>>>,
+    pub pending_purge: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RecallState {
     pub session: u64,
@@ -91,6 +98,7 @@ pub struct RecallState {
     pub custom_preview: Option<Arc<PluginPreview>>,
     pub connection: ConnectionStatus,
     pub pending_delete: Option<String>,
+    pub trash: TrashState,
     pub toast: Option<Toast>,
 }
 
@@ -103,6 +111,14 @@ impl RecallState {
     #[must_use]
     pub fn selected_item(&self) -> Option<&ItemSummary> {
         self.selected.and_then(|index| self.items.get(index))
+    }
+
+    #[must_use]
+    pub fn selected_detail(&self) -> Option<&Arc<ItemDetail>> {
+        let selected = self.selected_item()?;
+        self.detail
+            .ready()
+            .filter(|detail| detail.summary.id == selected.id)
     }
 }
 
@@ -122,6 +138,9 @@ pub enum RecallCommand {
     Reprocess,
     Delete,
     CancelDelete,
+    LoadTrash,
+    Restore(String),
+    Purge(String),
 }
 
 type Reply<T = ()> = oneshot::Sender<DesktopResult<T>>;
@@ -136,6 +155,12 @@ enum Message {
     Update {
         item_id: String,
         request: UpdateItemRequest,
+        reply: Reply,
+    },
+    SaveBlob {
+        item_id: String,
+        blob_id: String,
+        path: PathBuf,
         reply: Reply,
     },
     Garden(GardenRequest),
@@ -186,6 +211,22 @@ impl RecallHandle {
         self.post(Message::Update {
             item_id,
             request,
+            reply,
+        });
+        confirmed(outcome)
+    }
+
+    pub fn save_blob(
+        &self,
+        item_id: String,
+        blob_id: String,
+        path: PathBuf,
+    ) -> impl Future<Output = DesktopResult<()>> + Send + use<> {
+        let (reply, outcome) = oneshot::channel();
+        self.post(Message::SaveBlob {
+            item_id,
+            blob_id,
+            path,
             reply,
         });
         confirmed(outcome)

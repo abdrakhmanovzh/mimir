@@ -1,10 +1,10 @@
 use gpui::{
-    App, Context, Div, FocusHandle, FontWeight, ScrollHandle, SharedString, Stateful, Task, Window,
-    div, prelude::*, px, rgb,
+    App, Context, Div, FocusHandle, FontWeight, ScrollHandle, SharedString, Stateful, Task, div,
+    prelude::*, px, rgb,
 };
 
 use super::ai_form::REMOTE_NOTICE;
-use super::form::{button, heading, wide_overlay};
+use super::form::{button, frame};
 use super::launcher::Launcher;
 use super::results::{banner, pill};
 use super::theme;
@@ -18,14 +18,9 @@ mod settings;
 pub use settings::{GardenerChoice, GardenerForm};
 
 pub const REVIEW_KEY_CONTEXT: &str = "GardenReview";
-const LIST_HEIGHT: f32 = 340.;
-
-pub enum GardenerModal {
-    Settings(GardenerForm),
-    Review(GardenReview),
-}
 
 pub enum ReviewPhase {
+    Idle { model: String, max_items: u32 },
     Analyzing { _task: Task<()> },
     Failed(String),
     Ready(Review),
@@ -58,7 +53,7 @@ impl Review {
 }
 
 pub struct GardenReview {
-    focus: FocusHandle,
+    pub focus: FocusHandle,
     scroll: ScrollHandle,
     is_remote: bool,
     pub phase: ReviewPhase,
@@ -103,9 +98,13 @@ impl GardenReview {
         self.toggle_current();
     }
 
-    fn render(&self, cx: &Context<Launcher>) -> Div {
-        wide_overlay(
+    pub fn render(&self, cx: &Context<Launcher>) -> Div {
+        frame(
             div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .gap_3()
                 .key_context(REVIEW_KEY_CONTEXT)
                 .track_focus(&self.focus)
                 .child(self.render_header())
@@ -121,12 +120,7 @@ impl GardenReview {
     }
 
     fn render_header(&self) -> Div {
-        let header = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_2()
-            .child(heading("Taxonomy Gardener"));
+        let header = div().flex().flex_none().items_center().gap_2();
         let ReviewPhase::Ready(review) = &self.phase else {
             return header;
         };
@@ -137,8 +131,7 @@ impl GardenReview {
             ..
         } = &review.proposal;
         header
-            .children(review.is_applying.then(|| pill(theme::WARNING, "applying")))
-            .child(div().flex_1())
+            .children(review.is_applying.then(|| pill(theme::TEAL, "applying")))
             .child(
                 div()
                     .min_w_0()
@@ -154,6 +147,9 @@ impl GardenReview {
 
     fn render_body(&self, cx: &Context<Launcher>) -> Div {
         let review = match &self.phase {
+            ReviewPhase::Idle { model, max_items } => {
+                return notice(format!("Ready · {model} · up to {max_items} items"));
+            }
             ReviewPhase::Analyzing { .. } => return notice("Analyzing vault with System 2..."),
             ReviewPhase::Failed(problem) => {
                 return banner(theme::DANGER, single_line(problem).into());
@@ -178,7 +174,8 @@ impl GardenReview {
         div()
             .flex()
             .flex_col()
-            .flex_none()
+            .flex_1()
+            .min_h_0()
             .gap_3()
             .children(
                 review
@@ -192,7 +189,8 @@ impl GardenReview {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .max_h(px(LIST_HEIGHT))
+                    .flex_1()
+                    .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .children(rows),
@@ -205,6 +203,7 @@ impl GardenReview {
             ReviewPhase::Ready(review) if !review.suggestions.is_empty() && !review.is_applying
         );
         let can_rerun = !self.is_applying() && !matches!(self.phase, ReviewPhase::Analyzing { .. });
+        let is_idle = matches!(self.phase, ReviewPhase::Idle { .. });
         div()
             .flex()
             .flex_none()
@@ -216,17 +215,18 @@ impl GardenReview {
                 ),
             )
             .children(can_rerun.then(|| {
-                button("rerun-gardener", "Re-run", theme::TEXT_MUTED)
+                let (label, color) = if is_idle {
+                    ("Run review", theme::ACCENT)
+                } else {
+                    ("Re-run", theme::TEXT_MUTED)
+                };
+                button("rerun-gardener", label, color)
                     .on_click(cx.listener(|launcher, _, _, cx| launcher.rerun_gardener(cx)))
             }))
             .child(div().flex_1())
-            .child(
-                button("close-gardener", "Close", theme::TEXT_MUTED)
-                    .on_click(cx.listener(|launcher, _, _, cx| launcher.leave_gardener(cx))),
-            )
             .when(can_apply, |buttons| {
                 buttons
-                    .child(button("apply-garden", "Apply", theme::ACCENT).on_click(
+                    .child(button("apply-garden", "Apply", theme::TEXT).on_click(
                         cx.listener(|launcher, _, _, cx| launcher.apply_garden(false, cx)),
                     ))
                     .child(
@@ -235,44 +235,6 @@ impl GardenReview {
                         ),
                     )
             })
-    }
-}
-
-impl GardenerModal {
-    pub fn initial_focus(&self) -> FocusHandle {
-        match self {
-            Self::Settings(form) => form.initial_focus().clone(),
-            Self::Review(review) => review.focus.clone(),
-        }
-    }
-
-    pub fn focus_targets(&self, cx: &App) -> Vec<FocusHandle> {
-        match self {
-            Self::Settings(form) => form.focus_targets(cx),
-            Self::Review(review) => vec![review.focus.clone()],
-        }
-    }
-
-    pub const fn hints(&self) -> &'static str {
-        match self {
-            Self::Settings(_) => {
-                "Enter Save · Ctrl+Enter Save & Run · Tab Next field · ←→ Choose · Esc Cancel"
-            }
-            Self::Review(GardenReview {
-                phase: ReviewPhase::Ready(review),
-                ..
-            }) if !review.suggestions.is_empty() => {
-                "Space Toggle · Enter Apply · Ctrl+Enter Apply & Reprocess · Esc Close"
-            }
-            Self::Review(_) => "Ctrl+R Re-run · Esc Close",
-        }
-    }
-
-    pub fn render(&self, window: &Window, cx: &Context<Launcher>) -> Div {
-        match self {
-            Self::Settings(form) => form.render(window, cx),
-            Self::Review(review) => review.render(cx),
-        }
     }
 }
 
@@ -364,7 +326,7 @@ impl Card {
             .gap_3()
             .px_3()
             .py_2()
-            .rounded(px(8.))
+            .rounded(px(theme::RADIUS))
             .cursor_pointer()
             .hover(|row| row.bg(rgb(theme::HOVERED)))
             .on_click(cx.listener(move |launcher, _, _, cx| {

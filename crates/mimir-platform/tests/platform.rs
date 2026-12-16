@@ -1,7 +1,8 @@
 use std::fs;
 
 use mimir_platform::{
-    DesktopConfig, DesktopPluginsConfig, LocalServerConfig, PlatformError, ProfileConfig, open_url,
+    DesktopConfig, DesktopPluginsConfig, LocalServerConfig, PlatformError, ProfileConfig,
+    open_file, open_url,
 };
 use serde_json::json;
 
@@ -885,4 +886,15 @@ fn open_url_rejects_everything_but_http_urls() {
             "{url}"
         );
     }
+}
+
+#[test]
+fn open_file_rejects_everything_but_existing_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing.pdf");
+    assert!(matches!(open_file(&missing), Err(PlatformError::Io { .. })));
+    assert!(matches!(
+        open_file(dir.path()),
+        Err(PlatformError::Unsupported(_))
+    ));
 }

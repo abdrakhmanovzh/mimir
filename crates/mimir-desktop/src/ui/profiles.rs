@@ -2,7 +2,7 @@ use gpui::{
     App, Context, Div, FocusHandle, FontWeight, ScrollHandle, Stateful, div, prelude::*, px, rgb,
 };
 
-use super::form::{button, heading, overlay};
+use super::form::{button, frame};
 use super::launcher::Launcher;
 use super::results::pill;
 use super::theme;
@@ -55,21 +55,19 @@ impl ProfilePicker {
             row(index, profile, profile.name == active, is_pending, cx)
                 .when(index == self.selected, |row| row.bg(rgb(theme::SELECTED)))
         });
-        overlay(
+        frame(
             div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .gap_3()
                 .key_context(PICKER_KEY_CONTEXT)
                 .track_focus(&self.focus)
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(heading("Profiles"))
-                        .child(
-                            button("new-profile", "+ New", theme::ACCENT).on_click(
-                                cx.listener(|launcher, _, _, cx| launcher.add_profile(cx)),
-                            ),
-                        ),
+                    div().flex().flex_none().justify_end().child(
+                        button("new-profile", "+ New", theme::ACCENT)
+                            .on_click(cx.listener(|launcher, _, _, cx| launcher.add_profile(cx))),
+                    ),
                 )
                 .child(
                     div()
@@ -77,7 +75,8 @@ impl ProfilePicker {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .max_h(px(320.))
+                        .flex_1()
+                        .min_h_0()
                         .overflow_y_scroll()
                         .track_scroll(&self.scroll)
                         .children(rows),
@@ -104,7 +103,7 @@ fn row(
         .gap_3()
         .px_3()
         .py_2()
-        .rounded(px(8.))
+        .rounded(px(theme::RADIUS))
         .cursor_pointer()
         .hover(|row| row.bg(rgb(theme::HOVERED)))
         .on_click(cx.listener(move |launcher, _, _, cx| {
@@ -118,10 +117,7 @@ fn row(
                         .min_w_0()
                         .truncate()
                         .text_color(rgb(theme::DANGER))
-                        .child(format!(
-                            "Press Ctrl+D again to delete {} · Esc to cancel",
-                            profile.name
-                        )),
+                        .child(format!("Delete {}?", profile.name)),
                 )
             } else {
                 describe(row, profile, is_active)

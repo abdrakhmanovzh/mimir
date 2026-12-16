@@ -51,14 +51,26 @@ pub const fn status_label(status: ItemStatus) -> Option<&'static str> {
     }
 }
 
-pub fn tags(item: &ItemSummary) -> Vec<&str> {
-    let mut tags: Vec<&str> = Vec::new();
-    for tag in item.user_tags.iter().chain(&item.resolved_tags) {
-        if !tags.contains(&tag.as_str()) {
-            tags.push(tag);
-        }
-    }
-    tags
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tag<'a> {
+    pub name: &'a str,
+    pub is_auto: bool,
+}
+
+pub fn tags(item: &ItemSummary) -> Vec<Tag<'_>> {
+    let chosen = item.user_tags.iter().map(|name| Tag {
+        name,
+        is_auto: false,
+    });
+    let auto = item
+        .resolved_tags
+        .iter()
+        .filter(|name| !item.user_tags.contains(name))
+        .map(|name| Tag {
+            name,
+            is_auto: true,
+        });
+    chosen.chain(auto).collect()
 }
 
 pub fn age(created_at: i64, now: i64) -> String {

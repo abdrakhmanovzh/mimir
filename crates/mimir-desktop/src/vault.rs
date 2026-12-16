@@ -1,4 +1,4 @@
-use mimir_client_sdk::{ListItemsParams, MimirClient};
+use mimir_client_sdk::{ClientResult, ListItemsParams, MimirClient};
 use mimir_protocol::{
     CollectionKind, CollectionSummary, CreateCollectionRequest, ItemSummary, PluginInfo,
     UpdateCollectionRequest, Visibility,
@@ -146,13 +146,9 @@ async fn run_trash_command(client: &MimirClient, command: TrashCommand) -> Deskt
             Err(err) => Err(err.into()),
         },
         TrashCommand::Purge(id) => {
-            let deleted = deleted_items(client).await?;
-            let item = deleted
-                .iter()
-                .find(|item| item.id == id)
-                .ok_or_else(|| not_in_trash(&id))?;
-            client.hard_delete_item(&id).await?;
-            Ok(format!("Permanently deleted {}", cell(&title(item))))
+            let purged = purge_item(client, &id).await?;
+            let item = purged.ok_or_else(|| not_in_trash(&id))?;
+            Ok(format!("Permanently deleted {}", cell(&title(&item))))
         }
     }
 }
@@ -163,7 +159,19 @@ fn not_in_trash(id: &str) -> DesktopError {
     ))
 }
 
-async fn deleted_items(client: &MimirClient) -> DesktopResult<Vec<ItemSummary>> {
+pub(crate) async fn purge_item(
+    client: &MimirClient,
+    id: &str,
+) -> ClientResult<Option<ItemSummary>> {
+    let mut deleted = deleted_items(client).await?;
+    let Some(index) = deleted.iter().position(|item| item.id == id) else {
+        return Ok(None);
+    };
+    client.hard_delete_item(id).await?;
+    Ok(Some(deleted.swap_remove(index)))
+}
+
+pub(crate) async fn deleted_items(client: &MimirClient) -> ClientResult<Vec<ItemSummary>> {
     let mut params = ListItemsParams::new()
         .with_deleted(true)
         .with_limit(TRASH_PAGE_SIZE);

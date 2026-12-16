@@ -1,4 +1,6 @@
+use std::collections::VecDeque;
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,7 +14,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinError, JoinSet};
 use tokio::time::{Instant, sleep_until};
 
-use super::actions::copy_primary;
+use super::actions::{copy_primary, save_blob};
 use super::blob_cache::{BlobCache, CachedBlob};
 use super::live::{LiveUpdate, follow_events};
 use super::{
@@ -21,11 +23,14 @@ use super::{
 };
 use crate::capture::Capture;
 use crate::error::DesktopResult;
+use crate::files::preview_blob_id;
 use crate::garden;
 use crate::plugins::ClientPlugins;
+use crate::vault::{deleted_items, purge_item};
 
 const PAGE_SIZE: u32 = 50;
 const PREFETCH_DISTANCE: usize = 10;
+const NOT_IN_TRASH: &str = "This item is no longer in the trash";
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);
 
 pub struct RecallDriver {
@@ -93,7 +98,10 @@ impl RecallDriver {
                     Some(Message::Command(command)) => controller.handle(command),
                     Some(Message::Capture { capture, reply }) => controller.capture(capture, reply),
                     Some(Message::Update { item_id, request, reply }) => {
-                        controller.update_item(item_id, request, reply);
+                        controller.update_item(PendingUpdate { item_id, request, reply });
+                    }
+                    Some(Message::SaveBlob { item_id, blob_id, path, reply }) => {
+                        controller.save_blob(item_id, blob_id, path, reply);
                     }
                     Some(Message::Garden(request)) => controller.garden(request),
                     None => break,
@@ -106,6 +114,12 @@ impl RecallDriver {
             }
         }
     }
+}
+
+struct PendingUpdate {
+    item_id: String,
+    request: UpdateItemRequest,
+    reply: Reply,
 }
 
 enum Outcome {
@@ -142,6 +156,15 @@ enum Outcome {
         item_id: String,
         result: ClientResult<()>,
     },
+    Trash(ClientResult<Vec<ItemSummary>>),
+    Restored {
+        item_id: String,
+        result: ClientResult<()>,
+    },
+    Purged {
+        item_id: String,
+        result: ClientResult<bool>,
+    },
     CollectionsCreated {
         result: ClientResult<usize>,
         reply: Reply<usize>,
@@ -169,6 +192,9 @@ struct Controller {
     custom_preview_serial: u64,
     collections_task: Option<AbortHandle>,
     copy_task: Option<AbortHandle>,
+    trash_task: Option<AbortHandle>,
+    update_task: Option<AbortHandle>,
+    pending_updates: VecDeque<PendingUpdate>,
 }
 
 impl Controller {
@@ -197,6 +223,9 @@ impl Controller {
             custom_preview_serial: 0,
             collections_task: None,
             copy_task: None,
+            trash_task: None,
+            update_task: None,
+            pending_updates: VecDeque::new(),
         }
     }
 
@@ -227,6 +256,9 @@ impl Controller {
             RecallCommand::Reprocess => self.reprocess_selected(),
             RecallCommand::Delete => self.delete_selected(),
             RecallCommand::CancelDelete => self.cancel_delete(),
+            RecallCommand::LoadTrash => self.load_trash(),
+            RecallCommand::Restore(id) => self.restore(id),
+            RecallCommand::Purge(id) => self.purge(id),
         }
     }
 
@@ -304,6 +336,54 @@ impl Controller {
         if let Some(item_id) = self.selected_id() {
             self.load_detail(item_id);
         }
+        if self.shows_trash() {
+            self.load_trash();
+        }
+    }
+
+    fn shows_trash(&self) -> bool {
+        self.state.borrow().trash.items != Loadable::Empty
+    }
+
+    fn load_trash(&mut self) {
+        cancel(&mut self.trash_task);
+        self.state.send_modify(|state| {
+            if state.trash.items.ready().is_none() {
+                state.trash.items = Loadable::Loading;
+            }
+        });
+        let client = self.client.clone();
+        self.trash_task = Some(
+            self.tasks
+                .spawn(async move { Outcome::Trash(deleted_items(&client).await) }),
+        );
+    }
+
+    fn restore(&mut self, item_id: String) {
+        self.cancel_delete();
+        let client = self.client.clone();
+        self.tasks.spawn(async move {
+            let result = client.restore_item(&item_id).await.map(|_| ());
+            Outcome::Restored { item_id, result }
+        });
+    }
+
+    fn purge(&mut self, item_id: String) {
+        let is_confirmed = self.state.borrow().trash.pending_purge.as_ref() == Some(&item_id);
+        if !is_confirmed {
+            self.state
+                .send_modify(|state| state.trash.pending_purge = Some(item_id));
+            return;
+        }
+        self.cancel_delete();
+        let client = self.client.clone();
+        self.tasks.spawn(async move {
+            let result = purge_item(&client, &item_id).await;
+            Outcome::Purged {
+                item_id,
+                result: result.map(|purged| purged.is_some()),
+            }
+        });
     }
 
     fn load_collections(&mut self) {
@@ -437,11 +517,34 @@ impl Controller {
         });
     }
 
-    fn update_item(&mut self, item_id: String, request: UpdateItemRequest, reply: Reply) {
-        let client = self.client.clone();
+    fn update_item(&mut self, update: PendingUpdate) {
+        self.pending_updates.push_back(update);
+        if self.update_task.is_none() {
+            self.start_next_update();
+        }
+    }
+
+    fn start_next_update(&mut self) {
+        self.update_task = self.pending_updates.pop_front().map(|update| {
+            let client = self.client.clone();
+            self.tasks.spawn(async move {
+                let PendingUpdate {
+                    item_id,
+                    request,
+                    reply,
+                } = update;
+                let result = client.update_item(&item_id, &request).await.map(Box::new);
+                Outcome::Updated { result, reply }
+            })
+        });
+    }
+
+    fn save_blob(&mut self, item_id: String, blob_id: String, path: PathBuf, reply: Reply) {
+        let (client, blobs) = (self.client.clone(), Arc::clone(&self.blobs));
         self.tasks.spawn(async move {
-            let result = client.update_item(&item_id, &request).await.map(Box::new);
-            Outcome::Updated { result, reply }
+            let saved = save_blob(&client, &blobs, &item_id, &blob_id, path).await;
+            respond(reply, saved);
+            Outcome::Answered
         });
     }
 
@@ -536,8 +639,11 @@ impl Controller {
     }
 
     fn cancel_delete(&self) {
-        self.state
-            .send_if_modified(|state| state.pending_delete.take().is_some());
+        self.state.send_if_modified(|state| {
+            let deletes = state.pending_delete.take().is_some();
+            let purges = state.trash.pending_purge.take().is_some();
+            deletes || purges
+        });
     }
 
     fn notify(&self, toast: Toast) {
@@ -554,6 +660,9 @@ impl Controller {
                 }
             }
             LiveUpdate::Event(event) => {
+                if self.changes_trash(&event) {
+                    self.load_trash();
+                }
                 let item_id = match event {
                     ServerEvent::ItemDeleted { item_id } => {
                         self.blobs.invalidate_item(&item_id);
@@ -570,6 +679,18 @@ impl Controller {
                     self.load_detail(item_id);
                 }
             }
+        }
+    }
+
+    fn changes_trash(&self, event: &ServerEvent) -> bool {
+        match event {
+            ServerEvent::ItemDeleted { .. } => self.shows_trash(),
+            ServerEvent::ItemUpdated { item_id, .. } => {
+                let state = self.state.borrow();
+                let trash = state.trash.items.ready();
+                trash.is_some_and(|items| items.iter().any(|item| item.id == *item_id))
+            }
+            ServerEvent::ItemCreated { .. } | ServerEvent::JobFailed { .. } => false,
         }
     }
 
@@ -596,7 +717,23 @@ impl Controller {
             }
             Ok(Outcome::Collections(result)) => self.apply_collections(result),
             Ok(Outcome::Captured { result, reply }) => self.apply_capture(result, reply),
-            Ok(Outcome::Updated { result, reply }) => self.apply_update(result, reply),
+            Ok(Outcome::Updated { result, reply }) => {
+                self.start_next_update();
+                self.apply_update(result, reply);
+            }
+            Ok(Outcome::Trash(result)) => self.apply_trash(result),
+            Ok(Outcome::Restored { item_id, result }) => {
+                if result.is_ok() {
+                    self.schedule_refresh();
+                }
+                self.leave_trash(&item_id, result.map(|()| true), "Item restored");
+            }
+            Ok(Outcome::Purged { item_id, result }) => {
+                if matches!(result, Ok(true)) {
+                    self.blobs.invalidate_item(&item_id);
+                }
+                self.leave_trash(&item_id, result, "Item deleted forever");
+            }
             Ok(Outcome::Deleted { item_id, result }) => match result {
                 Ok(()) => self.remove_item(&item_id),
                 Err(err) => self.notify(Toast::new(Tone::Error, err.to_string())),
@@ -638,6 +775,38 @@ impl Controller {
         }
     }
 
+    fn apply_trash(&self, result: ClientResult<Vec<ItemSummary>>) {
+        self.state.send_modify(|state| match result {
+            Ok(items) => {
+                state
+                    .trash
+                    .pending_purge
+                    .take_if(|pending| !items.iter().any(|item| item.id == *pending));
+                state.trash.items = Loadable::Ready(Arc::new(items));
+            }
+            Err(err) => state.trash.items = Loadable::Failed(err.to_string()),
+        });
+    }
+
+    fn leave_trash(&mut self, item_id: &str, result: ClientResult<bool>, message: &'static str) {
+        let toast = match result {
+            Ok(true) => Toast::new(Tone::Success, message),
+            Ok(false) => Toast::new(Tone::Warning, NOT_IN_TRASH),
+            Err(err) if err.is_not_found() => Toast::new(Tone::Warning, NOT_IN_TRASH),
+            Err(err) => {
+                self.notify(Toast::new(Tone::Error, err.to_string()));
+                return;
+            }
+        };
+        self.state.send_modify(|state| {
+            if let Loadable::Ready(items) = &mut state.trash.items {
+                Arc::make_mut(items).retain(|item| item.id != item_id);
+            }
+        });
+        self.notify(toast);
+        self.load_trash();
+    }
+
     fn apply_capture(&mut self, result: ClientResult<()>, reply: Reply) {
         if result.is_ok() {
             let message = format!("Saved to {}", self.state.borrow().profile);
@@ -662,7 +831,6 @@ impl Controller {
                     *item = *summary;
                 }
             });
-            self.notify(Toast::new(Tone::Success, "Changes saved"));
             self.schedule_refresh();
             if is_selected {
                 self.load_detail(item_id);
@@ -853,16 +1021,6 @@ fn carry_selection(state: &RecallState, items: &[ItemSummary]) -> Option<usize> 
             .filter(|_| state.is_showing_current_results())
             .unwrap_or(0);
         Some(nearest.min(last))
-    })
-}
-
-fn preview_blob_id(detail: &ItemDetail) -> Option<&str> {
-    detail.summary.preview_blob_id.as_deref().or_else(|| {
-        detail
-            .blobs
-            .iter()
-            .find(|blob| blob.mime_type.starts_with("image/"))
-            .map(|blob| blob.id.as_str())
     })
 }
 

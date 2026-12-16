@@ -2,11 +2,12 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, ClipboardEntry, Context, CursorStyle, Element, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, ImageFormat,
-    InspectorElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, Pixels, Point, Rgba,
-    SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
-    actions, div, fill, point, prelude::*, px, relative, rgb, rgba, size,
+    App, AvailableSpace, Bounds, ClipboardEntry, Context, CursorStyle, Element, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
+    GlobalElementId, ImageFormat, InspectorElementId, KeyBinding, LayoutId, MouseButton,
+    MouseDownEvent, Pixels, Point, Rgba, SharedString, Style, TextAlign, TextRun, TextStyle,
+    UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, point, prelude::*, px,
+    relative, rgb, rgba, size,
 };
 
 use super::text_buffer::TextBuffer;
@@ -67,6 +68,7 @@ pub struct TextInput {
     focus: FocusHandle,
     placeholder: SharedString,
     rows: u8,
+    max_rows: u8,
     is_masked: bool,
     buffer: TextBuffer,
     layout: Option<Rc<TextLayout>>,
@@ -151,6 +153,7 @@ impl TextInput {
             focus: cx.focus_handle(),
             placeholder: placeholder.into(),
             rows: 1,
+            max_rows: 1,
             is_masked: false,
             buffer: TextBuffer::new(text, false),
             layout: None,
@@ -178,10 +181,34 @@ impl TextInput {
             focus: cx.focus_handle(),
             placeholder: placeholder.into(),
             rows,
+            max_rows: rows,
             is_masked: false,
             buffer,
             layout: None,
         }
+    }
+
+    pub fn growing(self, max_rows: u8) -> Self {
+        Self { max_rows, ..self }
+    }
+
+    const fn grows(&self) -> bool {
+        self.max_rows > self.rows
+    }
+
+    const fn wraps(&self) -> bool {
+        self.buffer.is_multiline() || self.grows()
+    }
+
+    pub fn set_placeholder(&mut self, placeholder: String, cx: &mut Context<Self>) {
+        if self.placeholder != placeholder {
+            self.placeholder = placeholder.into();
+            cx.notify();
+        }
+    }
+
+    pub fn insert_newline(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.edit(window, cx, |buffer| buffer.insert(None, "\n"));
     }
 
     pub fn text(&self) -> &str {
@@ -284,6 +311,23 @@ impl TextInput {
 
     fn shown_range(&self, range: &Range<usize>) -> Range<usize> {
         self.shown_offset(range.start)..self.shown_offset(range.end)
+    }
+
+    fn shown(&self, style: &TextStyle) -> (SharedString, Vec<TextRun>) {
+        let (text, color) = if self.is_empty() {
+            (self.placeholder.clone(), rgb(theme::TEXT_FAINT).into())
+        } else {
+            (SharedString::from(self.shown_text()), style.color)
+        };
+        let runs = self.text_runs(&TextRun {
+            len: text.len(),
+            font: style.font(),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+        (text, runs)
     }
 
     fn text_runs(&self, base: &TextRun) -> Vec<TextRun> {
@@ -443,7 +487,7 @@ impl Render for TextInput {
                 this.edit(window, cx, TextBuffer::home);
             }))
             .on_action(cx.listener(|this, _: &InsertNewline, window, cx| {
-                this.edit(window, cx, |buffer| buffer.insert(None, "\n"));
+                this.insert_newline(window, cx);
             }))
             .on_action(cx.listener(|this, _: &MoveDown, window, cx| {
                 this.move_rows(1., window, cx);
@@ -497,10 +541,34 @@ impl Element for InputText {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
+        let input = self.input.read(cx);
+        let line_height = window.line_height();
+        let min_height = line_height * f32::from(input.rows);
         let mut style = Style::default();
         style.size.width = relative(1.).into();
-        style.size.height = (window.line_height() * f32::from(self.input.read(cx).rows)).into();
-        (window.request_layout(style, [], cx), ())
+        if !input.grows() {
+            style.size.height = min_height.into();
+            return (window.request_layout(style, [], cx), ());
+        }
+
+        let max_height = line_height * f32::from(input.max_rows);
+        let (text, runs) = input.shown(&window.text_style());
+        let layout = window.request_measured_layout(style, move |known, available, window, _| {
+            let width = known.width.or(match available.width {
+                AvailableSpace::Definite(width) => Some(width),
+                AvailableSpace::MinContent | AvailableSpace::MaxContent => None,
+            });
+            let height = shape(text.clone(), &runs, width, window)
+                .iter()
+                .fold(px(0.), |height, line| {
+                    height + line.size(line_height).height
+                });
+            size(
+                width.unwrap_or_default(),
+                height.max(min_height).min(max_height),
+            )
+        });
+        (layout, ())
     }
 
     fn prepaint(
@@ -514,28 +582,10 @@ impl Element for InputText {
     ) -> Self::PrepaintState {
         let input = self.input.read(cx);
         let buffer = &input.buffer;
-        let style = window.text_style();
-        let (text, color) = if input.is_empty() {
-            (input.placeholder.clone(), rgb(theme::TEXT_FAINT).into())
-        } else {
-            (SharedString::from(input.shown_text()), style.color)
-        };
-        let runs = input.text_runs(&TextRun {
-            len: text.len(),
-            font: style.font(),
-            color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        });
-        let font_size = style.font_size.to_pixels(window.rem_size());
+        let (text, runs) = input.shown(&window.text_style());
         let line_height = window.line_height();
-        let wrap_width = buffer.is_multiline().then_some(bounds.size.width);
-        let shaped = window
-            .text_system()
-            .shape_text(text, font_size, &runs, wrap_width, None)
-            .inspect_err(|err| tracing::warn!(error = %err, "failed to shape the input text"))
-            .unwrap_or_default();
+        let wrap_width = input.wraps().then_some(bounds.size.width);
+        let shaped = shape(text, &runs, wrap_width, window);
         let mut start = 0;
         let lines = shaped
             .into_iter()
@@ -555,18 +605,20 @@ impl Element for InputText {
         let cursor = layout.position(input.shown_offset(buffer.cursor()));
         let previous = input.layout.as_ref().map(|layout| layout.scroll);
         let previous = previous.unwrap_or_default();
-        layout.scroll = point(
-            reveal(
-                previous.x,
-                cursor.x..cursor.x + CURSOR_WIDTH,
-                bounds.size.width,
-            ),
-            reveal(
-                previous.y,
-                cursor.y..cursor.y + line_height,
-                bounds.size.height,
-            ),
-        );
+        if input.focus.is_focused(window) {
+            layout.scroll = point(
+                reveal(
+                    previous.x,
+                    cursor.x..cursor.x + CURSOR_WIDTH,
+                    bounds.size.width,
+                ),
+                reveal(
+                    previous.y,
+                    cursor.y..cursor.y + line_height,
+                    bounds.size.height,
+                ),
+            );
+        }
         layout.origin = bounds.origin - layout.scroll;
 
         let selection = input.shown_range(buffer.selection());
@@ -634,6 +686,20 @@ impl Element for InputText {
         self.input
             .update(cx, |input, _| input.layout = Some(layout));
     }
+}
+
+fn shape(
+    text: SharedString,
+    runs: &[TextRun],
+    wrap_width: Option<Pixels>,
+    window: &Window,
+) -> Vec<WrappedLine> {
+    let font_size = window.text_style().font_size.to_pixels(window.rem_size());
+    window
+        .text_system()
+        .shape_text(text, font_size, runs, wrap_width, None)
+        .inspect_err(|err| tracing::warn!(error = %err, "failed to shape the input text"))
+        .map_or_default(|lines| lines.into_iter().collect())
 }
 
 fn reveal(scroll: Pixels, target: Range<Pixels>, viewport: Pixels) -> Pixels {

@@ -1,22 +1,13 @@
-use gpui::{Context, Focusable, Window};
+use gpui::{Context, Window};
 use mimir_platform::{ProfileConfig, load_ai_settings, save_ai_settings};
 
 use super::super::ai_form::{AiChoice, AiForm};
 use super::super::text_input::InputEvent;
-use super::{Launcher, Mode};
+use super::{Launcher, Page};
 use crate::error::DesktopResult;
-use crate::recall::{RecallCommand, Toast, Tone};
+use crate::recall::{Toast, Tone};
 
 impl Launcher {
-    pub(super) fn toggle_ai_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.mode {
-            Mode::Recall | Mode::Profiles(_) => self.open_ai_form(cx),
-            Mode::AiForm(_) => self.leave_ai_form(cx),
-            Mode::Capture(_) | Mode::Edit(_) | Mode::ProfileForm(_) | Mode::Gardener(_) => return,
-        }
-        window.focus(&self.focus_handle(cx), cx);
-    }
-
     pub(super) fn open_ai_form(&mut self, cx: &mut Context<Self>) {
         let active = &self.state.profile;
         let is_remote = matches!(self.profiles.get(active), Some(ProfileConfig::Remote(_)));
@@ -27,24 +18,17 @@ impl Launcher {
                 return;
             }
         };
-        self.recall.send(RecallCommand::CancelDelete);
         let form = AiForm::new(saved, is_remote, cx);
         for input in form.inputs() {
             cx.subscribe(input, |this, _, event, cx| {
-                if let (InputEvent::Edited(_), Mode::AiForm(form)) = (event, &mut this.mode) {
+                if let (InputEvent::Edited(_), Page::Classifier(form)) = (event, &mut this.page) {
                     form.problem = None;
                     cx.notify();
                 }
             })
             .detach();
         }
-        self.set_mode(Mode::AiForm(Box::new(form)), cx);
-    }
-
-    pub fn leave_ai_form(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.mode, Mode::AiForm(_)) {
-            self.set_mode(Mode::Recall, cx);
-        }
+        self.set_page(Page::Classifier(Box::new(form)), cx);
     }
 
     pub fn choose_in_ai_form(
@@ -53,14 +37,14 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Mode::AiForm(form) = &mut self.mode {
+        if let Page::Classifier(form) = &mut self.page {
             form.choose(choice, window, cx);
             cx.notify();
         }
     }
 
     pub fn save_ai_form(&mut self, cx: &mut Context<Self>) {
-        let Mode::AiForm(form) = &mut self.mode else {
+        let Page::Classifier(form) = &mut self.page else {
             return;
         };
         if form.is_saving {
@@ -81,13 +65,13 @@ impl Launcher {
         };
         form.is_saving = true;
 
-        let serial = self.mode_serial;
+        let serial = self.page_serial;
         let profiles = self.profiles.clone();
         cx.spawn(async move |this, cx| {
             let restarted = profiles.restart_managed_server().await;
             let finished = this.update(cx, |this, cx| {
-                if this.mode_serial == serial {
-                    this.set_mode(Mode::Recall, cx);
+                if this.page_serial == serial {
+                    this.open_ai_form(cx);
                 }
                 this.show_toast(saved_toast(settings.enabled, restarted), cx);
             });

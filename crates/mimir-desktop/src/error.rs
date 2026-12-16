@@ -1,4 +1,5 @@
 use std::io;
+use std::path::PathBuf;
 
 use mimir_client_sdk::ClientError;
 use mimir_platform::PlatformError;
@@ -42,6 +43,12 @@ pub enum DesktopError {
     Capture(String),
     #[error("{0} cannot be copied as a PNG image")]
     UnsupportedImage(String),
+    #[error("failed to write {}: {source}", path.display())]
+    WriteFile {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
     #[error("interrupted before the server confirmed it")]
     Interrupted,
     #[error("failed to start the async runtime: {0}")]

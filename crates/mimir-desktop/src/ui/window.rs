@@ -13,6 +13,7 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use super::icons::MimirAssets;
 use super::launcher::{self, Launcher};
 use super::text_input;
 use crate::capture::CaptureDraft;
@@ -31,6 +32,7 @@ const MAIN_MIN_WIDTH: f32 = 360.;
 const MAIN_MIN_HEIGHT: f32 = 480.;
 const SLIP_WIDTH: f32 = 440.;
 const SLIP_HEIGHT: f32 = 500.;
+const SAVE_TIMEOUT: Duration = Duration::from_secs(3);
 const UNMAP_DELAY: Duration = Duration::from_millis(150);
 
 #[derive(Debug)]
@@ -51,6 +53,7 @@ pub fn run(session: LauncherSession) -> DesktopResult<()> {
     let failure = Rc::new(RefCell::new(None));
     let reported = Rc::clone(&failure);
     gpui_platform::application()
+        .with_assets(MimirAssets)
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx: &mut App| {
             cx.bind_keys(launcher::key_bindings());
@@ -194,6 +197,7 @@ impl LauncherWindow {
             WindowCommand::Quit => {
                 self.cancel_staging();
                 self.hide(cx);
+                self.finish_saves(cx).await;
                 request.complete(Ok(()));
                 return ControlFlow::Break(());
             }
@@ -341,9 +345,24 @@ impl LauncherWindow {
         }
     }
 
+    async fn finish_saves(&self, cx: &mut AsyncApp) {
+        let saved = self
+            .launcher
+            .read_with(cx, |launcher, _| launcher.saves_finished());
+        tokio::select! {
+            () = saved => {}
+            () = cx.background_executor().timer(SAVE_TIMEOUT) => {
+                tracing::warn!("quit before every edit was saved");
+            }
+        }
+    }
+
     fn hide(&mut self, cx: &mut AsyncApp) {
         if let Some((_, handle)) = self.open.take()
-            && let Err(err) = handle.update(cx, |_, window, _| window.remove_window())
+            && let Err(err) = handle.update(cx, |launcher, window, cx| {
+                launcher.commit_edits(cx);
+                window.remove_window();
+            })
         {
             tracing::debug!(error = %err, "launcher window was already closed");
         }

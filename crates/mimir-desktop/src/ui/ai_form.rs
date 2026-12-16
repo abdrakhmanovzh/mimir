@@ -1,7 +1,7 @@
 use gpui::{App, Context, Div, Entity, FocusHandle, Focusable, Window, div, prelude::*, px};
 use mimir_platform::{AiClassifierSettings, DEFAULT_AI_BASE_URL};
 
-use super::form::{button, choices, field, heading, neighbor, wide_overlay};
+use super::form::{button, choices, field, neighbor, page};
 use super::launcher::Launcher;
 use super::results::{banner, pill};
 use super::text_input::TextInput;
@@ -186,16 +186,13 @@ impl AiForm {
     }
 
     pub fn render(&self, window: &Window, cx: &Context<Launcher>) -> Div {
-        wide_overlay(
+        page(
             div()
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(heading("System 1 classifier"))
-                        .children(self.is_saving.then(|| pill(theme::WARNING, "saving")))
-                        .child(div().flex_1())
                         .child(choices(
                             "Status",
                             STATES.map(|(enabled, label)| (AiChoice::Enabled(enabled), label)),
@@ -204,7 +201,8 @@ impl AiForm {
                             Launcher::choose_in_ai_form,
                             window,
                             cx,
-                        )),
+                        ))
+                        .children(self.is_saving.then(|| pill(theme::TEAL, "saving"))),
                 )
                 .children(self.render_banner())
                 .child(choices(
@@ -220,11 +218,12 @@ impl AiForm {
                     div()
                         .flex()
                         .flex_none()
+                        .flex_wrap()
                         .gap_3()
                         .child(
                             field("Base URL", &self.base_url, window, cx)
                                 .flex_1()
-                                .min_w_0(),
+                                .min_w(px(180.)),
                         )
                         .child(field("Protocol", &self.protocol, window, cx).w(px(PROTOCOL_WIDTH)))
                         .child(field("Model", &self.model, window, cx).w(px(MODEL_WIDTH))),
@@ -233,6 +232,7 @@ impl AiForm {
                     div()
                         .flex()
                         .flex_none()
+                        .flex_wrap()
                         .items_end()
                         .gap_3()
                         .child(choices(
@@ -246,7 +246,7 @@ impl AiForm {
                         ))
                         .children(
                             self.render_key(window, cx)
-                                .map(|field| field.flex_1().min_w_0()),
+                                .map(|field| field.flex_1().min_w(px(180.))),
                         ),
                 )
                 .child(field("Categories", &self.categories, window, cx))
@@ -254,8 +254,13 @@ impl AiForm {
                     div()
                         .flex()
                         .flex_none()
+                        .flex_wrap()
                         .gap_3()
-                        .child(field("Tags", &self.tags, window, cx).flex_1().min_w_0())
+                        .child(
+                            field("Tags", &self.tags, window, cx)
+                                .flex_1()
+                                .min_w(px(180.)),
+                        )
                         .child(
                             field("Tag threshold", &self.tag_threshold, window, cx)
                                 .w(px(THRESHOLD_WIDTH)),
@@ -292,19 +297,10 @@ impl AiForm {
     }
 
     fn render_buttons(cx: &Context<Launcher>) -> Div {
-        div()
-            .flex()
-            .items_center()
-            .justify_end()
-            .gap_2()
-            .child(
-                button("cancel-ai", "Cancel", theme::TEXT_MUTED)
-                    .on_click(cx.listener(|launcher, _, _, cx| launcher.leave_ai_form(cx))),
-            )
-            .child(
-                button("save-ai", "Save", theme::ACCENT)
-                    .on_click(cx.listener(|launcher, _, _, cx| launcher.save_ai_form(cx))),
-            )
+        div().flex().items_center().justify_end().gap_2().child(
+            button("save-ai", "Save", theme::ACCENT)
+                .on_click(cx.listener(|launcher, _, _, cx| launcher.save_ai_form(cx))),
+        )
     }
 }
 

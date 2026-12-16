@@ -1,9 +1,12 @@
 use std::sync::Arc;
 
-use gpui::{AnyElement, App, Div, Entity, Image, ScrollHandle, Window, div, prelude::*, px, rgb};
+use gpui::{
+    AnyElement, App, Context, Div, Entity, Image, ScrollHandle, Window, div, prelude::*, px, rgb,
+};
 use mimir_client_sdk::UploadFile;
 
-use super::form::{field, heading};
+use super::form::{button, field, frame, heading};
+use super::launcher::Launcher;
 use super::preview::thumbnail;
 use super::results::pill;
 use super::text_input::TextInput;
@@ -11,7 +14,7 @@ use super::theme;
 use crate::capture::{Capture, CaptureDraft, CaptureSeed, single_url};
 use crate::presentation;
 
-const CONTENT_ROWS: u8 = 10;
+const CONTENT_ROWS: u8 = 8;
 const THUMBNAIL_HEIGHT: f32 = 220.;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,42 +83,56 @@ impl CaptureForm {
         draft.into_capture(self.note.read(cx).text(), self.tags.read(cx).text())
     }
 
-    pub fn render(&self, window: &Window, cx: &App) -> Div {
+    pub fn render(&self, window: &Window, cx: &Context<Launcher>) -> Div {
         let (color, label) = match (self.phase, &self.draft, &self.content) {
-            (Phase::Saving, ..) => (theme::WARNING, "saving".to_string()),
+            (Phase::Saving, ..) => (theme::TEAL, "saving".to_string()),
             (Phase::Saved, ..) => (theme::SUCCESS, "saved".to_string()),
             (Phase::Editing, CaptureDraft::Files { files, .. }, _) => match files.len() {
-                1 => (theme::ACCENT, "1 file".to_string()),
-                count => (theme::ACCENT, format!("{count} files")),
+                1 => (theme::TEXT_MUTED, "1 file".to_string()),
+                count => (theme::TEXT_MUTED, format!("{count} files")),
             },
             (Phase::Editing, CaptureDraft::Text(_), content) => {
                 let is_link = content
                     .as_ref()
                     .is_some_and(|content| single_url(content.read(cx).text()).is_some());
                 let label = if is_link { "link" } else { "text" };
-                (theme::ACCENT, label.to_string())
+                (theme::TEXT_MUTED, label.to_string())
             }
         };
 
+        let status = div().flex().flex_none().items_center().gap_2();
+        frame(
+            div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .gap_3()
+                .child(if self.hides_window {
+                    status.child(heading("Capture")).child(pill(color, label))
+                } else {
+                    status.child(pill(color, label))
+                })
+                .child(self.render_payload(window, cx))
+                .child(field("Note", &self.note, window, cx))
+                .child(field("Tags", &self.tags, window, cx))
+                .child(Self::render_buttons(cx)),
+        )
+    }
+
+    fn render_buttons(cx: &Context<Launcher>) -> Div {
         div()
             .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .gap_3()
-            .p_5()
+            .flex_none()
+            .justify_end()
+            .gap_2()
             .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_2()
-                    .child(heading("Capture"))
-                    .child(pill(color, label)),
+                button("cancel-capture", "Cancel", theme::TEXT_MUTED)
+                    .on_click(cx.listener(|launcher, _, _, cx| launcher.cancel_capture(cx))),
             )
-            .child(self.render_payload(window, cx))
-            .child(field("Note", &self.note, window, cx))
-            .child(field("Tags", &self.tags, window, cx))
+            .child(
+                button("save-capture", "Save", theme::ACCENT)
+                    .on_click(cx.listener(|launcher, _, _, cx| launcher.save_capture(cx))),
+            )
     }
 
     fn render_payload(&self, window: &Window, cx: &App) -> AnyElement {
@@ -156,7 +173,7 @@ fn file_row(file: &UploadFile) -> Div {
         .gap_3()
         .px_3()
         .py_1()
-        .rounded(px(6.))
+        .rounded(px(theme::RADIUS))
         .bg(rgb(theme::SURFACE))
         .child(
             div()

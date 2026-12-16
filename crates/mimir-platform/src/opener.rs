@@ -1,8 +1,68 @@
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use url::Url;
 
 use crate::error::{PlatformError, PlatformResult};
+use crate::paths::default_opened_files_dir;
+
+pub fn open_file(path: &Path) -> PlatformResult<()> {
+    let shown = path.display();
+    let metadata =
+        fs::metadata(path).map_err(PlatformError::io(format!("failed to open {shown}")))?;
+    if !metadata.is_file() {
+        return Err(PlatformError::Unsupported(format!(
+            "refusing to open {shown}: it is not a file"
+        )));
+    }
+    let path = fs::canonicalize(path).map_err(PlatformError::io(format!(
+        "failed to resolve {}",
+        path.display()
+    )))?;
+    open::that_detached(&path).map_err(PlatformError::io(format!(
+        "no application could open {}",
+        path.display()
+    )))
+}
+
+pub fn opened_files_dir() -> PlatformResult<PathBuf> {
+    let dir = default_opened_files_dir();
+    create_private_dir(&dir)?;
+    Ok(dir)
+}
+
+#[cfg(unix)]
+fn create_private_dir(dir: &Path) -> PlatformResult<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+    let failed = || PlatformError::io(format!("failed to create {}", dir.display()));
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(failed())?;
+    let metadata = fs::symlink_metadata(dir).map_err(failed())?;
+    let is_private = metadata.is_dir()
+        && metadata.uid() == rustix::process::geteuid().as_raw()
+        && metadata.mode() & 0o777 == 0o700;
+    if is_private {
+        Ok(())
+    } else {
+        Err(PlatformError::Unsupported(format!(
+            "refusing to use {}: other users can access it",
+            dir.display()
+        )))
+    }
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(dir: &Path) -> PlatformResult<()> {
+    fs::create_dir_all(dir).map_err(PlatformError::io(format!(
+        "failed to create {}",
+        dir.display()
+    )))
+}
 
 pub fn open_url(url: &str) -> PlatformResult<()> {
     let url = parse_http_url(url).map_err(|reason| {

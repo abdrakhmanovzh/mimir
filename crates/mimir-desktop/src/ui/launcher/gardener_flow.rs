@@ -1,36 +1,29 @@
-use gpui::{Context, Focusable, Window};
+use gpui::{Context, Window};
 use mimir_platform::{
     GardenerSettings, ProfileConfig, load_ai_settings, load_gardener_settings,
     save_gardener_settings,
 };
 
-use super::super::gardener::{
-    GardenReview, GardenerChoice, GardenerForm, GardenerModal, Review, ReviewPhase,
-};
+use super::super::gardener::{GardenReview, GardenerChoice, GardenerForm, Review, ReviewPhase};
 use super::super::text_input::InputEvent;
-use super::{Launcher, Mode};
+use super::{Launcher, Page};
 use crate::error::DesktopResult;
 use crate::garden::{ApplyReport, GardenTarget, apply_proposal};
-use crate::recall::{ConnectionStatus, RecallCommand, RecallHandle, Toast, Tone};
+use crate::recall::{ConnectionStatus, RecallHandle, Toast, Tone};
 use crate::services::ProfileSwitcher;
 
 impl Launcher {
-    pub(super) fn toggle_gardener(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.mode {
-            Mode::Recall | Mode::Profiles(_) => self.open_gardener(cx),
-            Mode::Gardener(_) => self.leave_gardener(cx),
-            Mode::Capture(_) | Mode::Edit(_) | Mode::ProfileForm(_) | Mode::AiForm(_) => return,
-        }
-        window.focus(&self.focus_handle(cx), cx);
-    }
-
-    pub(super) fn open_gardener(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn open_garden(&mut self, cx: &mut Context<Self>) {
         let Some(saved) = self.gardener_settings(cx) else {
             return;
         };
-        self.recall.send(RecallCommand::CancelDelete);
         if saved.enabled {
-            self.start_garden_review(cx);
+            let phase = ReviewPhase::Idle {
+                model: saved.model,
+                max_items: saved.max_items,
+            };
+            let review = GardenReview::new(phase, self.uses_remote_profile(), cx);
+            self.set_page(Page::Garden(review), cx);
         } else {
             self.show_gardener_form(saved, cx);
         }
@@ -39,12 +32,6 @@ impl Launcher {
     pub fn open_gardener_settings(&mut self, cx: &mut Context<Self>) {
         if let Some(saved) = self.gardener_settings(cx) {
             self.show_gardener_form(saved, cx);
-        }
-    }
-
-    pub fn leave_gardener(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.mode, Mode::Gardener(_)) {
-            self.set_mode(Mode::Recall, cx);
         }
     }
 
@@ -77,25 +64,19 @@ impl Launcher {
             })
             .detach();
         }
-        self.set_mode(Mode::Gardener(Box::new(GardenerModal::Settings(form))), cx);
+        self.set_page(Page::Gardener(Box::new(form)), cx);
     }
 
     fn gardener_form(&mut self) -> Option<&mut GardenerForm> {
-        match &mut self.mode {
-            Mode::Gardener(modal) => match modal.as_mut() {
-                GardenerModal::Settings(form) => Some(form),
-                GardenerModal::Review(_) => None,
-            },
+        match &mut self.page {
+            Page::Gardener(form) => Some(form),
             _ => None,
         }
     }
 
-    pub(super) fn garden_review(&mut self) -> Option<&mut GardenReview> {
-        match &mut self.mode {
-            Mode::Gardener(modal) => match modal.as_mut() {
-                GardenerModal::Review(review) => Some(review),
-                GardenerModal::Settings(_) => None,
-            },
+    const fn garden_review(&mut self) -> Option<&mut GardenReview> {
+        match &mut self.page {
+            Page::Garden(review) => Some(review),
             _ => None,
         }
     }
@@ -109,14 +90,6 @@ impl Launcher {
         if let Some(form) = self.gardener_form() {
             form.choose(choice, window, cx);
             cx.notify();
-        }
-    }
-
-    pub(super) fn confirm_gardener(&mut self, runs: bool, cx: &mut Context<Self>) {
-        if self.gardener_form().is_some() {
-            self.save_gardener(runs, cx);
-        } else {
-            self.apply_garden(runs, cx);
         }
     }
 
@@ -142,16 +115,16 @@ impl Launcher {
         };
         form.is_saving = true;
 
-        let serial = self.mode_serial;
+        let serial = self.page_serial;
         let profiles = self.profiles.clone();
         cx.spawn(async move |this, cx| {
             let restarted = profiles.restart_managed_server().await;
             let finished = this.update(cx, |this, cx| {
-                let is_current = this.mode_serial == serial;
+                let is_current = this.page_serial == serial;
                 if is_current && runs {
                     this.start_garden_review(cx);
                 } else if is_current {
-                    this.set_mode(Mode::Recall, cx);
+                    this.open_gardener_settings(cx);
                 }
                 this.show_toast(saved_toast(is_enabled, restarted), cx);
             });
@@ -197,7 +170,7 @@ impl Launcher {
             }
         };
         let review = GardenReview::new(phase, self.uses_remote_profile(), cx);
-        self.set_mode(Mode::Gardener(Box::new(GardenerModal::Review(review))), cx);
+        self.set_page(Page::Garden(review), cx);
     }
 
     pub(super) fn fail_garden_review(&mut self, reason: &str) {
@@ -243,7 +216,7 @@ impl Launcher {
         review.problem = None;
         cx.notify();
 
-        let serial = self.mode_serial;
+        let serial = self.page_serial;
         cx.spawn(async move |this, cx| {
             let applied = apply_proposal(&accepted, &path, reprocesses, &mut target).await;
             let finished = this.update(cx, |this, cx| this.finish_garden(serial, applied, cx));
@@ -260,11 +233,11 @@ impl Launcher {
         applied: DesktopResult<ApplyReport>,
         cx: &mut Context<Self>,
     ) {
-        let is_current = self.mode_serial == serial;
+        let is_current = self.page_serial == serial;
         let toast = match applied {
             Ok(report) => {
                 if is_current {
-                    self.set_mode(Mode::Recall, cx);
+                    self.set_page(Page::Browse, cx);
                 }
                 applied_toast(&report)
             }

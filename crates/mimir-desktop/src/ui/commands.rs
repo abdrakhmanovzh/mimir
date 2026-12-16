@@ -10,7 +10,7 @@ use super::results::{centered, pill};
 use super::theme;
 use crate::palette::{PaletteEntry, PaletteState};
 
-const ROW_HEIGHT: f32 = 44.;
+const ROW_HEIGHT: f32 = 40.;
 
 pub fn render(
     palette: &PaletteState,
@@ -61,14 +61,14 @@ fn row(entry: &PaletteEntry, is_selected: bool) -> Div {
     } else {
         theme::HOVERED
     };
-    div().h(px(ROW_HEIGHT)).w_full().px_2().py(px(2.)).child(
+    div().h(px(ROW_HEIGHT)).w_full().px_2().child(
         div()
             .size_full()
             .flex()
             .items_center()
             .gap_3()
-            .px_3()
-            .rounded(px(8.))
+            .px_2()
+            .rounded(px(theme::RADIUS))
             .cursor_pointer()
             .when(is_selected, |row| row.bg(rgb(theme::SELECTED)))
             .hover(move |row| row.bg(rgb(hovered)))
@@ -93,7 +93,7 @@ fn row(entry: &PaletteEntry, is_selected: bool) -> Div {
                 entry
                     .plugin_id
                     .clone()
-                    .map(|plugin| pill(theme::ACCENT, plugin)),
+                    .map(|plugin| pill(theme::TEXT_MUTED, plugin)),
             ),
     )
 }

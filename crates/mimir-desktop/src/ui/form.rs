@@ -1,6 +1,6 @@
 use gpui::{
-    App, Context, Div, Entity, FocusHandle, Focusable, FontWeight, SharedString, Stateful, Window,
-    div, prelude::*, px, rgb,
+    App, Context, Div, ElementId, Entity, FocusHandle, Focusable, FontWeight, SharedString,
+    Stateful, Window, div, prelude::*, px, rgb,
 };
 
 use super::launcher::Launcher;
@@ -8,8 +8,7 @@ use super::text_input::TextInput;
 use super::theme;
 
 pub const CHOICE_KEY_CONTEXT: &str = "Choice";
-const PANEL_WIDTH: f32 = 560.;
-const WIDE_PANEL_WIDTH: f32 = 700.;
+const PAGE_WIDTH: f32 = 680.;
 
 pub fn field(label: &'static str, input: &Entity<TextInput>, window: &Window, cx: &App) -> Div {
     let is_focused = input.focus_handle(cx).is_focused(window);
@@ -33,7 +32,7 @@ pub fn field(label: &'static str, input: &Entity<TextInput>, window: &Window, cx
             div()
                 .px_3()
                 .py_1()
-                .rounded(px(8.))
+                .rounded(px(theme::RADIUS))
                 .border_1()
                 .border_color(rgb(border))
                 .bg(rgb(theme::SURFACE))
@@ -52,13 +51,17 @@ pub fn focus_neighbor(targets: &[FocusHandle], steps: usize, window: &mut Window
     }
 }
 
-pub fn button(id: &'static str, label: impl Into<SharedString>, color: u32) -> Stateful<Div> {
+pub fn button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    color: u32,
+) -> Stateful<Div> {
     div()
         .id(id)
         .flex_none()
         .px_3()
         .py(px(4.))
-        .rounded(px(6.))
+        .rounded(px(theme::RADIUS))
         .cursor_pointer()
         .text_size(px(12.))
         .text_color(rgb(color))
@@ -76,38 +79,34 @@ pub fn heading(title: impl Into<SharedString>) -> Div {
         .child(title.into())
 }
 
-pub fn overlay(panel: Div) -> Div {
-    sized_overlay(panel, PANEL_WIDTH)
+pub fn page(panel: Div) -> Div {
+    frame(
+        div()
+            .id("page")
+            .size_full()
+            .overflow_y_scroll()
+            .child(panel.flex().flex_col().gap_4()),
+    )
 }
 
-pub fn wide_overlay(panel: Div) -> Div {
-    sized_overlay(panel, WIDE_PANEL_WIDTH)
-}
-
-fn sized_overlay(panel: Div, width: f32) -> Div {
+pub fn frame(content: impl IntoElement) -> Div {
     div()
-        .absolute()
-        .inset_0()
         .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
         .items_center()
-        .justify_center()
         .p_5()
-        .occlude()
-        .bg(gpui::black().opacity(0.5))
         .child(
-            panel
-                .id("overlay-panel")
+            div()
                 .flex()
                 .flex_col()
-                .gap_3()
-                .w(px(width))
-                .max_h_full()
-                .overflow_y_scroll()
-                .p_5()
-                .rounded(px(12.))
-                .border_1()
-                .border_color(rgb(theme::BORDER))
-                .bg(rgb(theme::BACKGROUND)),
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .max_w(px(PAGE_WIDTH))
+                .child(content),
         )
 }
 
@@ -149,7 +148,7 @@ pub fn choices<C: Copy + PartialEq + 'static, const N: usize>(
                 theme::TEXT_MUTED
             },
         )
-        .when(is_selected, |pill| pill.bg(rgb(theme::BORDER)))
+        .when(is_selected, |pill| pill.bg(rgb(theme::RAISED)))
         .on_click(cx.listener(move |launcher, _, window, cx| {
             on_choose(launcher, choice, window, cx);
         }))
@@ -176,7 +175,7 @@ pub fn choices<C: Copy + PartialEq + 'static, const N: usize>(
                 .flex_wrap()
                 .gap_1()
                 .p(px(2.))
-                .rounded(px(8.))
+                .rounded(px(theme::RADIUS))
                 .border_1()
                 .border_color(rgb(border))
                 .children(pills),

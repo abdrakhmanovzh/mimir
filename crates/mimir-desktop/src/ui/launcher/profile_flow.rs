@@ -1,27 +1,13 @@
-use gpui::{Context, Focusable, Window};
+use gpui::{Context, Window};
 
-use super::super::gardener::GardenerModal;
 use super::super::profile_form::{Check, Choice, Original, ProfileForm};
 use super::super::profiles::ProfilePicker;
 use super::super::text_input::InputEvent;
-use super::{Launcher, Mode};
+use super::{Launcher, Page};
 use crate::recall::{RecallCommand, Toast, Tone};
 use crate::services::{SaveOutcome, SwitchOutcome};
 
 impl Launcher {
-    pub fn toggle_profiles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.mode {
-            Mode::Recall => self.pick_profile(cx),
-            Mode::Profiles(_) => self.set_mode(Mode::Recall, cx),
-            Mode::Capture(_)
-            | Mode::Edit(_)
-            | Mode::ProfileForm(_)
-            | Mode::AiForm(_)
-            | Mode::Gardener(_) => return,
-        }
-        window.focus(&self.focus_handle(cx), cx);
-    }
-
     pub(super) fn pick_profile(&mut self, cx: &mut Context<Self>) {
         let active = self.state.profile.clone();
         self.show_picker(&active, cx);
@@ -34,12 +20,12 @@ impl Launcher {
             .iter()
             .position(|profile| profile.name == selected);
         let picker = ProfilePicker::new(selected.unwrap_or_default(), cx);
-        self.set_mode(Mode::Profiles(picker), cx);
+        self.set_page(Page::Profiles(picker), cx);
     }
 
     pub(super) fn refresh_profiles(&mut self, cx: &mut Context<Self>) {
         let current = self.profiles.profiles();
-        if let Mode::Profiles(picker) = &mut self.mode {
+        if let Page::Profiles(picker) = &mut self.page {
             picker.keep_selection(&self.profile_list, &current);
         }
         self.profile_list = current;
@@ -47,7 +33,7 @@ impl Launcher {
     }
 
     pub(super) fn picked_profile(&self) -> Option<String> {
-        let Mode::Profiles(picker) = &self.mode else {
+        let Page::Profiles(picker) = &self.page else {
             return None;
         };
         self.profile_list
@@ -56,7 +42,7 @@ impl Launcher {
     }
 
     pub fn switch_profile(&mut self, name: String, cx: &mut Context<Self>) {
-        self.set_mode(Mode::Recall, cx);
+        self.set_page(Page::Browse, cx);
         if name == self.state.profile || self.switching_to.is_some() {
             return;
         }
@@ -91,7 +77,7 @@ impl Launcher {
             .profile_list
             .iter()
             .position(|profile| profile.name == name);
-        let Mode::Profiles(picker) = &mut self.mode else {
+        let Page::Profiles(picker) = &mut self.page else {
             return;
         };
         if is_last {
@@ -127,7 +113,7 @@ impl Launcher {
     }
 
     pub fn add_profile(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.mode, Mode::Profiles(_)) {
+        if matches!(self.page, Page::Profiles(_)) {
             self.open_profile_form(None, cx);
         }
     }
@@ -143,18 +129,18 @@ impl Launcher {
         let form = ProfileForm::new(original, cx);
         for input in form.inputs() {
             cx.subscribe(input, |this, _, event, cx| {
-                if let (InputEvent::Edited(_), Mode::ProfileForm(form)) = (event, &mut this.mode) {
+                if let (InputEvent::Edited(_), Page::ProfileForm(form)) = (event, &mut this.page) {
                     form.check = Check::Idle;
                     cx.notify();
                 }
             })
             .detach();
         }
-        self.set_mode(Mode::ProfileForm(Box::new(form)), cx);
+        self.set_page(Page::ProfileForm(Box::new(form)), cx);
     }
 
     pub fn leave_profile_form(&mut self, cx: &mut Context<Self>) {
-        let Mode::ProfileForm(form) = &self.mode else {
+        let Page::ProfileForm(form) = &self.page else {
             return;
         };
         let selected = form.original_name().unwrap_or(&self.state.profile);
@@ -168,7 +154,7 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Mode::ProfileForm(form) = &mut self.mode {
+        if let Page::ProfileForm(form) = &mut self.page {
             form.choose(choice, window, cx);
             cx.notify();
         }
@@ -180,30 +166,28 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match &self.mode {
-            Mode::ProfileForm(form) => {
+        match &self.page {
+            Page::ProfileForm(form) => {
                 if let Some(choice) = form.neighbor_choice(is_forward, window) {
                     self.choose_in_profile_form(choice, window, cx);
                 }
             }
-            Mode::AiForm(form) => {
+            Page::Classifier(form) => {
                 if let Some(choice) = form.neighbor_choice(is_forward, window, cx) {
                     self.choose_in_ai_form(choice, window, cx);
                 }
             }
-            Mode::Gardener(modal) => {
-                if let GardenerModal::Settings(form) = modal.as_ref()
-                    && let Some(choice) = form.neighbor_choice(is_forward, window, cx)
-                {
+            Page::Gardener(form) => {
+                if let Some(choice) = form.neighbor_choice(is_forward, window, cx) {
                     self.choose_in_gardener_form(choice, window, cx);
                 }
             }
-            Mode::Recall | Mode::Capture(_) | Mode::Edit(_) | Mode::Profiles(_) => {}
+            _ => {}
         }
     }
 
     pub fn test_profile(&mut self, cx: &mut Context<Self>) {
-        let Mode::ProfileForm(form) = &mut self.mode else {
+        let Page::ProfileForm(form) = &mut self.page else {
             return;
         };
         cx.notify();
@@ -224,7 +208,7 @@ impl Launcher {
                 Err(err) => Check::Failed(err.to_string()),
             };
             let shown = this.update(cx, |this, cx| {
-                if let Mode::ProfileForm(form) = &mut this.mode {
+                if let Page::ProfileForm(form) = &mut this.page {
                     form.check = check;
                     cx.notify();
                 }
@@ -237,7 +221,7 @@ impl Launcher {
     }
 
     pub fn save_profile(&mut self, cx: &mut Context<Self>) {
-        let Mode::ProfileForm(form) = &mut self.mode else {
+        let Page::ProfileForm(form) = &mut self.page else {
             return;
         };
         if form.is_saving {
@@ -258,18 +242,18 @@ impl Launcher {
         form.is_saving = true;
         form.check = Check::Idle;
 
-        let serial = self.mode_serial;
+        let serial = self.page_serial;
         let profiles = self.profiles.clone();
         cx.spawn(async move |this, cx| {
             let outcome = profiles
                 .upsert(original, name.clone(), profile, activates)
                 .await;
             let finished = this.update(cx, |this, cx| {
-                let is_current = this.mode_serial == serial;
+                let is_current = this.page_serial == serial;
                 let toast = match outcome {
                     Err(err) => {
                         let message = err.to_string();
-                        if let Mode::ProfileForm(form) = &mut this.mode
+                        if let Page::ProfileForm(form) = &mut this.page
                             && is_current
                         {
                             form.is_saving = false;
@@ -283,7 +267,7 @@ impl Launcher {
                     }
                     Ok(SaveOutcome::Activated) => {
                         if is_current {
-                            this.set_mode(Mode::Recall, cx);
+                            this.set_page(Page::Browse, cx);
                         }
                         let message = if is_running {
                             format!("Saved {name}")

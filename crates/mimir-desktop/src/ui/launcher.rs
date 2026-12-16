@@ -3,36 +3,41 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    App, Context, Div, Entity, ExternalPaths, FocusHandle, Focusable, KeyBinding, ScrollHandle,
-    ScrollStrategy, Task, UniformListScrollHandle, Window, actions, div, point, prelude::*, px,
-    rgb,
+    AnyElement, App, Context, Div, Entity, ExternalPaths, FocusHandle, Focusable, KeyBinding,
+    ScrollHandle, ScrollStrategy, Subscription, Task, UniformListScrollHandle, Window, actions,
+    div, prelude::*, px, rgb,
 };
+use tokio::sync::watch;
 
 use super::ai_form::AiForm;
-use super::capture_form::{CaptureForm, Phase};
-use super::edit_form::EditForm;
-use super::footer::Footer;
+use super::canvas::{Density, Layout, Panes, TopBar};
+use super::capture_form::CaptureForm;
 use super::form::{CHOICE_KEY_CONTEXT, focus_neighbor};
-use super::gardener::{GardenerModal, REVIEW_KEY_CONTEXT};
-use super::preview::{self, RecentImages};
+use super::gardener::{GardenReview, GardenerForm, REVIEW_KEY_CONTEXT};
+use super::inspector::Inspector;
+use super::preview::RecentImages;
 use super::profile_form::ProfileForm;
 use super::profiles::{PICKER_KEY_CONTEXT, ProfilePicker};
+use super::rail::Rail;
 use super::text_input::{InputEvent, TextInput};
 use super::theme::{self, Fonts};
-use super::{collections, commands, results};
-use crate::capture::{CaptureDraft, CaptureSeed};
-use crate::error::DesktopResult;
+use super::{commands, rail, results, toast, trash};
+use crate::filters::active_kind;
 use crate::palette::{CommandEffect, PaletteHandle, PaletteState, command_input};
 use crate::profile::ProfileSummary;
 use crate::recall::{ConnectionStatus, RecallCommand, RecallHandle, RecallState, Toast, Tone};
+use crate::route::{Route, SettingsSection};
 use crate::services::{ProfileSwitcher, WindowCommand, WindowRequests};
 
 mod ai_flow;
+mod browse_flow;
+mod capture_flow;
+mod edit_flow;
 mod gardener_flow;
 mod profile_flow;
 
 const KEY_CONTEXT: &str = "Launcher";
-const SEARCH_PLACEHOLDER: &str = "Search vault... (e.g. kind:screenshot tag:rust, > for commands)";
+const SEARCH_KEY_CONTEXT: &str = "Launcher && !TextInput";
 const TOAST_DURATION: Duration = Duration::from_secs(4);
 const ERROR_TOAST_DURATION: Duration = Duration::from_secs(8);
 const SAVED_FEEDBACK: Duration = Duration::from_millis(700);
@@ -52,6 +57,7 @@ actions!(
         Edit,
         FocusNext,
         FocusPrevious,
+        FocusSearch,
         NewProfile,
         NextChoice,
         OpenGardener,
@@ -67,7 +73,7 @@ actions!(
     ]
 );
 
-pub fn key_bindings() -> [KeyBinding; 28] {
+pub fn key_bindings() -> [KeyBinding; 30] {
     let context = Some(KEY_CONTEXT);
     let choice = Some(CHOICE_KEY_CONTEXT);
     [
@@ -85,6 +91,8 @@ pub fn key_bindings() -> [KeyBinding; 28] {
         KeyBinding::new("ctrl-e", Edit, context),
         KeyBinding::new("tab", FocusNext, context),
         KeyBinding::new("shift-tab", FocusPrevious, context),
+        KeyBinding::new("ctrl-k", FocusSearch, context),
+        KeyBinding::new("/", FocusSearch, Some(SEARCH_KEY_CONTEXT)),
         KeyBinding::new("ctrl-o", OpenUrl, context),
         KeyBinding::new("ctrl-q", Quit, context),
         KeyBinding::new("ctrl-r", Reprocess, context),
@@ -102,20 +110,57 @@ pub fn key_bindings() -> [KeyBinding; 28] {
     ]
 }
 
-enum Mode {
-    Recall,
+enum Page {
+    Browse,
+    Trash,
     Capture(CaptureForm),
-    Edit(EditForm),
+    Garden(GardenReview),
+    Classifier(Box<AiForm>),
     Profiles(ProfilePicker),
     ProfileForm(Box<ProfileForm>),
-    AiForm(Box<AiForm>),
-    Gardener(Box<GardenerModal>),
+    Gardener(Box<GardenerForm>),
+}
+
+impl Page {
+    const fn route(&self) -> Route {
+        match self {
+            Self::Browse | Self::Capture(_) => Route::Browse,
+            Self::Trash => Route::Trash,
+            Self::Garden(_) => Route::Garden,
+            Self::Classifier(_) => Route::Settings(SettingsSection::Classifier),
+            Self::Profiles(_) | Self::ProfileForm(_) => Route::Settings(SettingsSection::Profiles),
+            Self::Gardener(_) => Route::Settings(SettingsSection::Gardener),
+        }
+    }
+
+    const fn title(&self) -> &'static str {
+        match self {
+            Self::Browse => "",
+            Self::Capture(_) => "Capture",
+            Self::Trash => "Trash",
+            Self::Garden(_) => "Garden",
+            Self::Classifier(_) | Self::Profiles(_) | Self::ProfileForm(_) | Self::Gardener(_) => {
+                "Settings"
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refocus {
+    Page,
+    LeaveFields,
 }
 
 pub struct Launcher {
-    mode: Mode,
-    mode_serial: u64,
-    needs_focus: bool,
+    page: Page,
+    page_serial: u64,
+    panes: Panes,
+    inspector: Inspector,
+    unfinished_saves: watch::Sender<usize>,
+    blur_listeners: Vec<Subscription>,
+    focus: FocusHandle,
+    refocus: Option<Refocus>,
     resets_on_open: bool,
     recall: RecallHandle,
     state: RecallState,
@@ -130,8 +175,8 @@ pub struct Launcher {
     search: Entity<TextInput>,
     list_scroll: UniformListScrollHandle,
     commands_scroll: UniformListScrollHandle,
-    preview_scroll: ScrollHandle,
-    collections_scroll: ScrollHandle,
+    trash_scroll: UniformListScrollHandle,
+    rail_scroll: ScrollHandle,
     images: RecentImages,
     has_stale_images: bool,
     fonts: Fonts,
@@ -145,7 +190,7 @@ impl Launcher {
         window_requests: WindowRequests,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search = cx.new(|cx| TextInput::single_line(SEARCH_PLACEHOLDER, "", cx));
+        let search = cx.new(|cx| TextInput::single_line("Search", "", cx));
         cx.subscribe(&search, |this, _, event, _| match event {
             InputEvent::Edited(text) => this.search_edited(text),
             InputEvent::ImagePasted => this.window_requests.send(WindowCommand::Capture),
@@ -185,12 +230,20 @@ impl Launcher {
         })
         .detach();
 
+        let state = recall.state();
+        let mut inspector = Inspector::new(cx);
+        inspector.show(&state, cx);
         Self {
-            mode: Mode::Recall,
-            mode_serial: 0,
-            needs_focus: false,
+            page: Page::Browse,
+            page_serial: 0,
+            panes: Panes::new(Layout::Medium),
+            inspector,
+            unfinished_saves: watch::Sender::new(0),
+            blur_listeners: Vec::new(),
+            focus: cx.focus_handle(),
+            refocus: None,
             resets_on_open: false,
-            state: recall.state(),
+            state,
             recall,
             palette_state: palette.state(),
             palette,
@@ -203,8 +256,8 @@ impl Launcher {
             search,
             list_scroll: UniformListScrollHandle::new(),
             commands_scroll: UniformListScrollHandle::new(),
-            preview_scroll: ScrollHandle::new(),
-            collections_scroll: ScrollHandle::new(),
+            trash_scroll: UniformListScrollHandle::new(),
+            rail_scroll: ScrollHandle::new(),
             images: RecentImages::default(),
             has_stale_images: false,
             fonts: Fonts::detect(cx),
@@ -213,33 +266,24 @@ impl Launcher {
 
     pub fn prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if mem::take(&mut self.resets_on_open) {
-            self.set_mode(Mode::Recall, cx);
+            self.set_page(Page::Browse, cx);
         }
+        self.blur_listeners = self.watch_fields(window, cx);
+        let launcher = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            if launcher.update(cx, Self::commit_edits).is_err() {
+                tracing::debug!("launcher was gone before its window closed");
+            }
+            true
+        });
         self.search.update(cx, |search, cx| {
             search.select_all(window, cx);
         });
         window.focus(&self.focus_handle(cx), cx);
     }
 
-    pub fn begin_capture(&mut self, seed: CaptureSeed, hides_window: bool, cx: &mut Context<Self>) {
-        self.recall.send(RecallCommand::CancelDelete);
-        let form = CaptureForm::new(seed, hides_window || self.is_slip(), cx);
-        self.set_mode(Mode::Capture(form), cx);
-    }
-
-    pub fn leave_slip(&mut self, cx: &mut Context<Self>) {
-        let Mode::Capture(form) = &mut self.mode else {
-            return;
-        };
-        if form.phase == Phase::Saved {
-            self.set_mode(Mode::Recall, cx);
-        } else {
-            form.hides_window = false;
-        }
-    }
-
     const fn is_slip(&self) -> bool {
-        matches!(&self.mode, Mode::Capture(form) if form.hides_window)
+        matches!(&self.page, Page::Capture(form) if form.hides_window)
     }
 
     pub fn show_toast(&mut self, toast: Toast, cx: &mut Context<Self>) {
@@ -268,14 +312,14 @@ impl Launcher {
 
     fn run_command(&mut self, cx: &mut Context<Self>) {
         let outcome = self.palette.run();
-        let serial = self.mode_serial;
+        let serial = self.page_serial;
         let typed = self.search.read(cx).text().to_string();
         cx.spawn(async move |this, cx| {
             let Some(outcome) = outcome.await else {
                 return;
             };
             let finished = this.update(cx, |this, cx| {
-                let is_current = this.mode_serial == serial && this.search.read(cx).text() == typed;
+                let is_current = this.page_serial == serial && this.search.read(cx).text() == typed;
                 match outcome {
                     Ok(effect) => this.apply_effect(effect, is_current, cx),
                     Err(err) => this.show_toast(Toast::new(Tone::Error, err.to_string()), cx),
@@ -304,9 +348,7 @@ impl Launcher {
             _ if !is_current => {}
             CommandEffect::Window(command) => self.window_requests.send(command),
             CommandEffect::Recall(command) => self.recall.send(command),
-            CommandEffect::PickProfile => self.pick_profile(cx),
-            CommandEffect::ConfigureAi => self.open_ai_form(cx),
-            CommandEffect::OpenGardener => self.open_gardener(cx),
+            CommandEffect::Navigate(route) => self.navigate(route, cx),
             CommandEffect::Capture(seed) => self.begin_capture(seed, false, cx),
         }
     }
@@ -328,7 +370,7 @@ impl Launcher {
     }
 
     fn shows_commands(&self, cx: &App) -> bool {
-        command_input(self.search.read(cx).text()).is_some()
+        matches!(self.page, Page::Browse) && command_input(self.search.read(cx).text()).is_some()
     }
 
     fn apply_palette(&mut self, state: PaletteState, cx: &mut Context<Self>) {
@@ -342,32 +384,62 @@ impl Launcher {
         cx.notify();
     }
 
-    fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
-        self.mode = mode;
-        self.mode_serial += 1;
-        self.needs_focus = true;
+    fn set_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.commit_edits(cx);
+        self.page = page;
+        self.page_serial += 1;
+        self.refocus = Some(Refocus::Page);
         self.resets_on_open = false;
+        self.inspector.is_enlarged = false;
         cx.notify();
     }
 
-    fn enter_mode(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_mode(mode, cx);
-        window.focus(&self.focus_handle(cx), cx);
+    pub fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
+        self.recall.send(RecallCommand::CancelDelete);
+        self.panes.close_drawer();
+        match route {
+            Route::Browse => self.set_page(Page::Browse, cx),
+            Route::Trash => {
+                self.recall.send(RecallCommand::LoadTrash);
+                self.set_page(Page::Trash, cx);
+            }
+            Route::Garden => self.open_garden(cx),
+            Route::Settings(SettingsSection::Classifier) => self.open_ai_form(cx),
+            Route::Settings(SettingsSection::Profiles) => self.pick_profile(cx),
+            Route::Settings(SettingsSection::Gardener) => self.open_gardener_settings(cx),
+        }
+    }
+
+    fn toggle_route(&mut self, route: Route, cx: &mut Context<Self>) {
+        if matches!(self.page, Page::Capture(_)) {
+            return;
+        }
+        let is_shown = self.page.route() == route
+            || (route == Route::Garden && matches!(self.page, Page::Gardener(_)));
+        self.navigate(if is_shown { Route::Browse } else { route }, cx);
     }
 
     fn close_window(&mut self) {
-        self.mode_serial += 1;
+        self.page_serial += 1;
         self.resets_on_open = true;
         self.window_requests.send(WindowCommand::Hide);
     }
 
     fn apply(&mut self, state: RecallState, cx: &mut Context<Self>) {
-        if state.session != self.state.session {
+        let is_new_session = state.session != self.state.session;
+        let is_same_item = !is_new_session
+            && state.selected_item().map(|item| &*item.id) == self.inspector.item_id();
+        if is_new_session {
             self.has_stale_images = true;
             self.set_search("", cx);
-            if matches!(self.mode, Mode::Edit(_)) {
-                self.set_mode(Mode::Recall, cx);
+            if matches!(self.page, Page::Trash) {
+                self.recall.send(RecallCommand::LoadTrash);
             }
+        } else if !is_same_item {
+            self.commit_edits(cx);
+        }
+        if !is_same_item {
+            self.refocus.get_or_insert(Refocus::LeaveFields);
         }
         if state.connection != self.state.connection
             && let ConnectionStatus::Error(reason) = &state.connection
@@ -380,13 +452,7 @@ impl Launcher {
             self.show_toast(toast, cx);
         }
         if state.active_collection != self.state.active_collection {
-            self.collections_scroll
-                .scroll_to_item(collections::active_index(&state));
-        }
-        let is_same_item = state.selected_item().map(|item| &item.id)
-            == self.state.selected_item().map(|item| &item.id);
-        if !is_same_item {
-            self.preview_scroll.set_offset(point(px(0.), px(0.)));
+            self.rail_scroll.scroll_to_item(rail::active_index(&state));
         }
         if let Some(index) = state.selected
             && (!is_same_item || state.selected != self.state.selected)
@@ -396,119 +462,140 @@ impl Launcher {
         }
         let has_new_context = self.shows_commands(cx) && state.detail != self.state.detail;
         self.state = state;
+        if !is_same_item || !self.is_saving() {
+            self.inspector.show(&self.state, cx);
+        }
         if has_new_context {
             self.search_edited(self.search.read(cx).text());
         }
         cx.notify();
     }
 
-    fn recall_action(&self, command: RecallCommand, cx: &App) {
-        if matches!(self.mode, Mode::Recall) && !self.shows_commands(cx) {
+    fn item_action(&self, command: RecallCommand, window: &Window, cx: &App) {
+        let is_available = matches!(self.page, Page::Browse)
+            && !self.shows_commands(cx)
+            && !self.inspector.has_focus(window, cx);
+        if is_available {
             self.recall.send(command);
         }
     }
 
     fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
-        match &mut self.mode {
-            Mode::Capture(form) if form.hides_window => self.close_window(),
-            Mode::Profiles(picker) if picker.pending_delete.is_some() => {
+        if self.panes.is_drawer_open() {
+            self.toggle_rail(cx);
+            return;
+        }
+        match &mut self.page {
+            Page::Browse => self.peel_browse(window, cx),
+            Page::Trash if self.state.trash.pending_purge.is_some() => {
+                self.recall.send(RecallCommand::CancelDelete);
+            }
+            Page::Capture(_) => self.cancel_capture(cx),
+            Page::Profiles(picker) if picker.pending_delete.is_some() => {
                 picker.pending_delete = None;
                 cx.notify();
             }
-            Mode::ProfileForm(_) => self.leave_profile_form(cx),
-            Mode::Capture(_)
-            | Mode::Edit(_)
-            | Mode::Profiles(_)
-            | Mode::AiForm(_)
-            | Mode::Gardener(_) => {
-                self.enter_mode(Mode::Recall, window, cx);
-            }
-            Mode::Recall if self.state.pending_delete.is_some() => {
-                self.recall.send(RecallCommand::CancelDelete);
-            }
-            Mode::Recall if self.search.read(cx).is_empty() => {}
-            Mode::Recall => self
-                .search
-                .update(cx, |search, cx| search.clear(window, cx)),
+            Page::ProfileForm(_) => self.leave_profile_form(cx),
+            Page::Trash
+            | Page::Profiles(_)
+            | Page::Classifier(_)
+            | Page::Garden(_)
+            | Page::Gardener(_) => self.navigate(Route::Browse, cx),
         }
     }
 
-    fn confirm(&mut self, _: &Confirm, _: &mut Window, cx: &mut Context<Self>) {
-        match &self.mode {
-            Mode::Recall if self.shows_commands(cx) => self.run_command(cx),
-            Mode::Recall => self.recall.send(RecallCommand::Copy),
-            Mode::Capture(_) => self.save_capture(cx),
-            Mode::Edit(_) => self.save_edit(cx),
-            Mode::Profiles(_) => {
+    fn confirm(&mut self, _: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.page {
+            Page::Browse if self.inspector.has_focus(window, cx) => {
+                self.confirm_field(window, cx);
+            }
+            Page::Browse if self.shows_commands(cx) => self.run_command(cx),
+            Page::Browse => self.recall.send(RecallCommand::Copy),
+            Page::Trash => {}
+            Page::Capture(_) => self.save_capture(cx),
+            Page::Profiles(_) => {
                 if let Some(name) = self.picked_profile() {
                     self.switch_profile(name, cx);
                 }
             }
-            Mode::ProfileForm(_) => self.save_profile(cx),
-            Mode::AiForm(_) => self.save_ai_form(cx),
-            Mode::Gardener(_) => self.confirm_gardener(false, cx),
+            Page::ProfileForm(_) => self.save_profile(cx),
+            Page::Classifier(_) => self.save_ai_form(cx),
+            Page::Garden(_) => self.apply_garden(false, cx),
+            Page::Gardener(_) => self.save_gardener(false, cx),
+        }
+    }
+
+    fn confirm_and_run(&mut self, _: &ConfirmAndRun, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.page {
+            Page::Browse if self.inspector.has_focus(window, cx) => {
+                self.commit_edits(cx);
+                window.focus(&self.focus, cx);
+            }
+            Page::Garden(_) => self.apply_garden(true, cx),
+            Page::Gardener(_) => self.save_gardener(true, cx),
+            _ => {}
         }
     }
 
     fn edit(&mut self, _: &Edit, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(name) = self.picked_profile() {
             self.edit_profile(&name, cx);
-            return;
-        }
-        if !matches!(self.mode, Mode::Recall) || self.shows_commands(cx) {
-            return;
-        }
-        if let Some(item) = self.state.selected_item().cloned() {
-            self.recall.send(RecallCommand::CancelDelete);
-            let form = EditForm::new(item, cx);
-            self.enter_mode(Mode::Edit(form), window, cx);
+        } else if matches!(self.page, Page::Browse) && !self.shows_commands(cx) {
+            self.edit_item(window, cx);
         }
     }
 
-    fn delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
+    fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
         match self.picked_profile() {
             Some(name) => self.delete_profile(name, cx),
-            None => self.recall_action(RecallCommand::Delete, cx),
+            None => self.item_action(RecallCommand::Delete, window, cx),
         }
     }
 
-    fn reprocess(&mut self, _: &Reprocess, _: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.mode, Mode::Gardener(_)) {
+    fn reprocess(&mut self, _: &Reprocess, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.page, Page::Garden(_)) {
             self.rerun_gardener(cx);
         } else {
-            self.recall_action(RecallCommand::Reprocess, cx);
+            self.item_action(RecallCommand::Reprocess, window, cx);
         }
     }
 
-    fn move_selection(&mut self, step: isize, command: RecallCommand, cx: &mut Context<Self>) {
+    fn move_selection(
+        &mut self,
+        step: isize,
+        command: RecallCommand,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let shows_commands = self.shows_commands(cx);
-        match &mut self.mode {
-            Mode::Recall if shows_commands && step < 0 => self.palette.select_previous(),
-            Mode::Recall if shows_commands => self.palette.select_next(),
-            Mode::Recall => self.recall.send(command),
-            Mode::Profiles(picker) => {
+        match &mut self.page {
+            Page::Browse if shows_commands && step < 0 => self.palette.select_previous(),
+            Page::Browse if shows_commands => self.palette.select_next(),
+            Page::Browse => self.item_action(command, window, cx),
+            Page::Profiles(picker) => {
                 let last = self.profile_list.len().saturating_sub(1);
                 picker.select(picker.selected().saturating_add_signed(step).min(last));
                 cx.notify();
             }
-            Mode::Gardener(modal) => {
-                if let GardenerModal::Review(review) = modal.as_mut() {
-                    review.move_cursor(step);
-                    cx.notify();
-                }
+            Page::Garden(review) => {
+                review.move_cursor(step);
+                cx.notify();
             }
-            Mode::Capture(_) | Mode::Edit(_) | Mode::ProfileForm(_) | Mode::AiForm(_) => {}
+            Page::Trash
+            | Page::Capture(_)
+            | Page::ProfileForm(_)
+            | Page::Classifier(_)
+            | Page::Gardener(_) => {}
         }
     }
 
     fn cycle(&mut self, is_forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let handles = |inputs: Vec<&Entity<TextInput>>| -> Vec<_> {
-            let handles = inputs.into_iter().map(|input| input.focus_handle(cx));
-            handles.collect()
-        };
-        let targets = match &self.mode {
-            Mode::Recall if self.shows_commands(cx) => return,
-            Mode::Recall => {
+        let targets = match &self.page {
+            Page::Browse if self.shows_commands(cx) => return,
+            Page::Browse if self.inspector.has_focus(window, cx) => {
+                self.inspector.focus_targets(cx).to_vec()
+            }
+            Page::Browse => {
                 self.recall.send(if is_forward {
                     RecallCommand::NextCollection
                 } else {
@@ -516,262 +603,166 @@ impl Launcher {
                 });
                 return;
             }
-            Mode::Capture(form) => handles(form.inputs()),
-            Mode::Edit(form) => handles(form.inputs()),
-            Mode::ProfileForm(form) => form.focus_targets(cx),
-            Mode::AiForm(form) => form.focus_targets(cx),
-            Mode::Gardener(modal) => modal.focus_targets(cx),
-            Mode::Profiles(_) => return,
+            Page::Capture(form) => {
+                let inputs = form.inputs().into_iter();
+                inputs.map(|input| input.focus_handle(cx)).collect()
+            }
+            Page::ProfileForm(form) => form.focus_targets(cx),
+            Page::Classifier(form) => form.focus_targets(cx),
+            Page::Gardener(form) => form.focus_targets(cx),
+            Page::Trash | Page::Garden(_) | Page::Profiles(_) => return,
         };
         let steps = if is_forward { 1 } else { targets.len() - 1 };
         focus_neighbor(&targets, steps, window, cx);
         cx.notify();
     }
 
-    fn save_capture(&mut self, cx: &mut Context<Self>) {
-        let Mode::Capture(form) = &mut self.mode else {
-            return;
-        };
-        if form.phase != Phase::Editing {
-            return;
-        }
-        let Some(capture) = form.capture(cx) else {
-            self.show_toast(
-                Toast::new(Tone::Warning, "There is nothing to save yet"),
-                cx,
-            );
-            return;
-        };
-        form.phase = Phase::Saving;
-        cx.notify();
-
-        let serial = self.mode_serial;
-        let saved = self.recall.capture(capture);
-        cx.spawn(async move |this, cx| {
-            let outcome = saved.await;
-            let closes = this.update(cx, |this, cx| this.finish_capture(serial, &outcome, cx));
-            if !matches!(closes, Ok(true)) {
-                return;
-            }
-            cx.background_executor().timer(SAVED_FEEDBACK).await;
-            let hidden = this.update(cx, |this, _| {
-                if this.mode_serial == serial {
-                    this.close_window();
-                }
-            });
-            if hidden.is_err() {
-                tracing::debug!("launcher closed before the capture was confirmed");
-            }
-        })
-        .detach();
+    fn shows_inspector(&self, cx: &App) -> bool {
+        matches!(self.page, Page::Browse)
+            && !self.shows_commands(cx)
+            && self.inspector.item_id().is_some()
+            && self
+                .panes
+                .is_inspector_open
+                .unwrap_or(self.panes.layout == Layout::Wide)
     }
 
-    fn finish_capture(
-        &mut self,
-        serial: u64,
-        outcome: &DesktopResult<()>,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let is_current = self.mode_serial == serial;
-        if let Err(err) = outcome {
-            let message = format!("Capture was not saved: {err}");
-            self.show_toast(Toast::new(Tone::Error, message), cx);
-            if !is_current {
-                self.window_requests.send(WindowCommand::Show);
+    fn render_page(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let density = Density::of(window, self.panes, self.shows_inspector(cx));
+        match &self.page {
+            Page::Browse if self.shows_commands(cx) => {
+                commands::render(&self.palette_state, &self.commands_scroll, cx)
             }
-        }
-        let Mode::Capture(form) = &mut self.mode else {
-            return false;
-        };
-        if !is_current {
-            return false;
-        }
-        cx.notify();
-        match outcome {
-            Ok(()) if form.hides_window => {
-                form.phase = Phase::Saved;
-                true
-            }
-            Ok(()) => {
-                self.set_mode(Mode::Recall, cx);
-                false
-            }
-            Err(_) => {
-                form.phase = Phase::Editing;
-                false
-            }
+            Page::Browse => results::render(&self.state, density, &self.list_scroll, cx),
+            Page::Trash => trash::render(&self.state.trash, density, &self.trash_scroll, cx),
+            Page::Capture(form) => form.render(window, cx),
+            Page::Garden(review) => review.render(cx),
+            Page::Classifier(form) => form.render(window, cx),
+            Page::Profiles(picker) => picker.render(&self.profile_list, &self.state.profile, cx),
+            Page::ProfileForm(form) => form.render(window, cx),
+            Page::Gardener(form) => form.render(window, cx),
         }
     }
 
-    fn save_edit(&mut self, cx: &mut Context<Self>) {
-        let Mode::Edit(form) = &mut self.mode else {
-            return;
+    fn render_rail(&self, is_compact: bool, cx: &Context<Self>) -> Div {
+        let kind = active_kind(self.search.read(cx).text());
+        let rail = Rail {
+            state: &self.state,
+            route: self.page.route(),
+            kind: kind.as_deref(),
+            is_compact,
+            scroll: &self.rail_scroll,
         };
-        if form.is_saving {
-            return;
+        rail.render(cx)
+    }
+
+    fn render_workspace(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let shows_inspector = self.shows_inspector(cx);
+        let inspector = shows_inspector
+            .then(|| {
+                self.inspector
+                    .render(&self.state, &self.fonts.mono, self.panes.layout, window, cx)
+            })
+            .flatten();
+        let workspace = div().flex().flex_1().min_h_0();
+        if self.panes.is_narrow()
+            && let Some(inspector) = inspector
+        {
+            return workspace.child(inspector);
         }
-        let Some(request) = form.request(cx) else {
-            self.set_mode(Mode::Recall, cx);
-            return;
+
+        let can_toggle = matches!(self.page, Page::Browse)
+            && !self.shows_commands(cx)
+            && !self.panes.is_narrow()
+            && self.inspector.item_id().is_some();
+        let top_bar = TopBar {
+            state: &self.state,
+            route: self.page.route(),
+            title: self.page.title(),
+            search: matches!(self.page, Page::Browse).then_some(&self.search),
+            layout: self.panes.layout,
+            can_capture: !matches!(self.page, Page::Capture(_)),
+            is_inspector_open: can_toggle.then_some(shows_inspector),
         };
-        form.is_saving = true;
-
-        let serial = self.mode_serial;
-        let saved = self.recall.update_item(form.item_id().to_string(), request);
-        cx.spawn(async move |this, cx| {
-            let outcome = saved.await;
-            let finished = this.update(cx, |this, cx| {
-                let is_current = this.mode_serial == serial;
-                match (outcome, &mut this.mode) {
-                    (Ok(()), _) if is_current => this.set_mode(Mode::Recall, cx),
-                    (Ok(()), _) => {}
-                    (Err(err), mode) => {
-                        if let Mode::Edit(form) = mode
-                            && is_current
-                        {
-                            form.is_saving = false;
-                        }
-                        let message = format!("Changes were not saved: {err}");
-                        this.show_toast(Toast::new(Tone::Error, message), cx);
-                    }
-                }
-            });
-            if finished.is_err() {
-                tracing::debug!("launcher closed before the edit was confirmed");
-            }
-        })
-        .detach();
-    }
-
-    fn drop_files(paths: &ExternalPaths, cx: &Context<Self>) {
-        let paths = paths.paths().to_vec();
-        let staged = cx.background_spawn(async move { CaptureDraft::from_paths(&paths) });
-        cx.spawn(async move |this, cx| {
-            let staged = staged.await;
-            let shown = this.update(cx, |this, cx| match staged {
-                Ok(draft) => this.begin_capture(draft.into(), false, cx),
-                Err(err) => this.show_toast(Toast::new(Tone::Error, err.to_string()), cx),
-            });
-            if shown.is_err() {
-                tracing::debug!("launcher closed before the dropped files were read");
-            }
-        })
-        .detach();
-    }
-
-    fn hints(&self, cx: &App) -> &'static str {
-        match &self.mode {
-            Mode::Recall if self.shows_commands(cx) => "↑↓ Navigate · Enter Run · Esc Close",
-            Mode::Recall => {
-                "Enter Copy · Ctrl+O Open · Ctrl+E Edit · Ctrl+R Reprocess · Ctrl+D Delete"
-            }
-            Mode::Capture(form) if form.hides_window => "Enter Save · Esc Cancel",
-            Mode::Capture(_) => "Enter Save · Shift+Enter New line · Tab Next field · Esc Cancel",
-            Mode::Edit(_) => "Enter Save · Tab Next field · Esc Cancel",
-            Mode::Profiles(picker) if picker.pending_delete.is_some() => {
-                "Ctrl+D Delete · Esc Cancel"
-            }
-            Mode::Profiles(_) => {
-                "Enter Switch · Ctrl+N New · Ctrl+E Edit · Ctrl+D Delete · Esc Close"
-            }
-            Mode::ProfileForm(_) => {
-                "Enter Save · Ctrl+T Test · Tab Next field · ←→ Choose · Esc Back"
-            }
-            Mode::AiForm(_) => "Enter Save · Tab Next field · ←→ Choose · Esc Cancel",
-            Mode::Gardener(modal) => modal.hints(),
-        }
-    }
-
-    fn render_vault(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let vault = div().flex().flex_col().flex_1().min_h_0().child(
-            div()
-                .flex_none()
-                .px_5()
-                .py_3()
-                .border_b_1()
-                .border_color(rgb(theme::BORDER))
-                .text_size(px(18.))
-                .line_height(px(26.))
-                .child(self.search.clone()),
-        );
-        if self.shows_commands(cx) {
-            return vault.child(commands::render(
-                &self.palette_state,
-                &self.commands_scroll,
-                cx,
-            ));
-        }
-        vault
-            .children(collections::render(
-                &self.state,
-                &self.recall,
-                &self.collections_scroll,
-            ))
+        let is_compact = self.panes.has_compact_rail();
+        workspace
+            .children((!self.panes.is_narrow()).then(|| self.render_rail(is_compact, cx)))
             .child(
                 div()
                     .flex()
+                    .flex_col()
                     .flex_1()
-                    .min_h_0()
-                    .child(results::render(
-                        &self.state,
-                        &self.recall,
-                        &self.list_scroll,
-                    ))
-                    .children(preview::render(
-                        &self.state,
-                        &self.fonts.mono,
-                        &self.preview_scroll,
-                    )),
+                    .min_w_0()
+                    .child(top_bar.render(cx))
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_1()
+                            .min_h_0()
+                            .child(self.render_page(window, cx))
+                            .children(inspector.map(|inspector| {
+                                if self.panes.layout == Layout::Wide {
+                                    inspector
+                                } else {
+                                    inspector.absolute().top_0().right_0().occlude()
+                                }
+                            })),
+                    ),
             )
+            .children(self.panes.is_drawer_open().then(|| self.render_drawer(cx)))
     }
 
-    fn render_overlay(&self, window: &Window, cx: &Context<Self>) -> Option<Div> {
-        match &self.mode {
-            Mode::Recall | Mode::Capture(_) => None,
-            Mode::Edit(form) => Some(form.render(window, cx)),
-            Mode::Profiles(picker) => {
-                Some(picker.render(&self.profile_list, &self.state.profile, cx))
-            }
-            Mode::ProfileForm(form) => Some(form.render(window, cx)),
-            Mode::AiForm(form) => Some(form.render(window, cx)),
-            Mode::Gardener(modal) => Some(modal.render(window, cx)),
-        }
+    fn render_drawer(&self, cx: &Context<Self>) -> AnyElement {
+        div()
+            .id("drawer")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(gpui::black().opacity(0.5))
+            .on_click(cx.listener(|launcher, _, _, cx| launcher.toggle_rail(cx)))
+            .child(self.render_rail(false, cx).occlude())
+            .into_any_element()
     }
 
     fn sync_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.panes.resize(Layout::of(window));
         if mem::take(&mut self.has_stale_images) {
             self.images.clear(window, cx);
         }
-        let image = match &self.mode {
-            Mode::Capture(form) => form.preview(),
-            Mode::Recall
-            | Mode::Edit(_)
-            | Mode::Profiles(_)
-            | Mode::ProfileForm(_)
-            | Mode::AiForm(_)
-            | Mode::Gardener(_) => self.state.preview.ready(),
+        let image = match &self.page {
+            Page::Capture(form) => form.preview(),
+            _ => self.state.preview.ready(),
         };
         if let Some(image) = image {
             self.images.retain(image, window, cx);
         }
-        if mem::take(&mut self.needs_focus) {
-            cx.defer_in(window, |this, window, cx| {
-                window.focus(&this.focus_handle(cx), cx);
-            });
+        let hides_search = self.panes.is_narrow() && self.shows_inspector(cx);
+        let target = match self.refocus.take() {
+            Some(Refocus::Page) if !hides_search => self.focus_handle(cx),
+            _ if hides_search && !self.inspector.has_focus(window, cx) => self.focus.clone(),
+            Some(Refocus::LeaveFields) if self.inspector.has_focus(window, cx) => {
+                self.focus.clone()
+            }
+            _ => return,
+        };
+        if !target.is_focused(window) {
+            cx.defer_in(window, move |_, window, cx| window.focus(&target, cx));
         }
     }
 }
 
 impl Focusable for Launcher {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        match &self.mode {
-            Mode::Recall => self.search.focus_handle(cx),
-            Mode::Capture(form) => form.initial_input(cx).focus_handle(cx),
-            Mode::Edit(form) => form.initial_input().focus_handle(cx),
-            Mode::Profiles(picker) => picker.focus.clone(),
-            Mode::ProfileForm(form) => form.initial_input().focus_handle(cx),
-            Mode::AiForm(form) => form.initial_focus().clone(),
-            Mode::Gardener(modal) => modal.initial_focus(),
+        match &self.page {
+            Page::Browse => self.search.focus_handle(cx),
+            Page::Trash => self.focus.clone(),
+            Page::Capture(form) => form.initial_input(cx).focus_handle(cx),
+            Page::Garden(review) => review.focus.clone(),
+            Page::Classifier(form) => form.initial_focus().clone(),
+            Page::Profiles(picker) => picker.focus.clone(),
+            Page::ProfileForm(form) => form.initial_input().focus_handle(cx),
+            Page::Gardener(form) => form.initial_focus().clone(),
         }
     }
 }
@@ -780,25 +771,19 @@ impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_window(window, cx);
 
-        let footer = Footer {
-            state: &self.state,
-            toast: self.toast.as_ref(),
-            switching_to: self.switching_to.as_deref(),
-            command_count: self
-                .shows_commands(cx)
-                .then(|| self.palette_state.entries.len()),
-            hints: self.hints(cx),
+        let message = toast::message(
+            &self.state,
+            self.toast.as_ref(),
+            self.switching_to.as_deref(),
+        );
+        let message = message.map(toast::render);
+        let is_slip = self.is_slip();
+        let content = if is_slip {
+            self.render_page(window, cx)
+        } else {
+            self.render_workspace(window, cx)
         };
-        let content = match &self.mode {
-            Mode::Capture(form) => form.render(window, cx).into_any_element(),
-            Mode::Recall
-            | Mode::Edit(_)
-            | Mode::Profiles(_)
-            | Mode::ProfileForm(_)
-            | Mode::AiForm(_)
-            | Mode::Gardener(_) => self.render_vault(cx).into_any_element(),
-        };
-        let overlay = self.render_overlay(window, cx);
+        let keeps_focus = matches!(self.page, Page::Browse | Page::Trash);
 
         div()
             .key_context(KEY_CONTEXT)
@@ -809,11 +794,11 @@ impl Render for Launcher {
             .on_action(cx.listener(|this, _: &Quit, _, _| {
                 this.window_requests.send(WindowCommand::Quit);
             }))
-            .on_action(cx.listener(|this, _: &SelectNext, _, cx| {
-                this.move_selection(1, RecallCommand::SelectNext, cx);
+            .on_action(cx.listener(|this, _: &SelectNext, window, cx| {
+                this.move_selection(1, RecallCommand::SelectNext, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| {
-                this.move_selection(-1, RecallCommand::SelectPrevious, cx);
+            .on_action(cx.listener(|this, _: &SelectPrevious, window, cx| {
+                this.move_selection(-1, RecallCommand::SelectPrevious, window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusNext, window, cx| {
                 this.cycle(true, window, cx);
@@ -821,11 +806,14 @@ impl Render for Launcher {
             .on_action(cx.listener(|this, _: &FocusPrevious, window, cx| {
                 this.cycle(false, window, cx);
             }))
-            .on_action(
-                cx.listener(|this, _: &Copy, _, cx| this.recall_action(RecallCommand::Copy, cx)),
-            )
-            .on_action(cx.listener(|this, _: &OpenUrl, _, cx| {
-                this.recall_action(RecallCommand::OpenUrl, cx);
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                this.focus_search(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Copy, window, cx| {
+                this.item_action(RecallCommand::Copy, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenUrl, window, cx| {
+                this.item_action(RecallCommand::OpenUrl, window, cx);
             }))
             .on_action(cx.listener(Self::reprocess))
             .on_action(cx.listener(Self::delete))
@@ -837,20 +825,16 @@ impl Render for Launcher {
             .on_action(cx.listener(|this, _: &PreviousChoice, window, cx| {
                 this.step_choice(false, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &ToggleProfiles, window, cx| {
-                this.toggle_profiles(window, cx);
+            .on_action(cx.listener(|this, _: &ToggleProfiles, _, cx| {
+                this.toggle_route(Route::Settings(SettingsSection::Profiles), cx);
             }))
-            .on_action(cx.listener(|this, _: &ConfigureAi, window, cx| {
-                this.toggle_ai_form(window, cx);
+            .on_action(cx.listener(|this, _: &ConfigureAi, _, cx| {
+                this.toggle_route(Route::Settings(SettingsSection::Classifier), cx);
             }))
-            .on_action(cx.listener(|this, _: &OpenGardener, window, cx| {
-                this.toggle_gardener(window, cx);
+            .on_action(cx.listener(|this, _: &OpenGardener, _, cx| {
+                this.toggle_route(Route::Garden, cx);
             }))
-            .on_action(cx.listener(|this, _: &ConfirmAndRun, _, cx| {
-                if matches!(this.mode, Mode::Gardener(_)) {
-                    this.confirm_gardener(true, cx);
-                }
-            }))
+            .on_action(cx.listener(Self::confirm_and_run))
             .on_action(cx.listener(|this, _: &ToggleSuggestion, _, cx| {
                 this.toggle_suggestion(None, cx);
             }))
@@ -862,6 +846,7 @@ impl Render for Launcher {
             }))
             .on_drop(cx.listener(|_, paths, _, cx| Self::drop_files(paths, cx)))
             .drag_over::<ExternalPaths>(|style, _, _, _| style.border_color(rgb(theme::ACCENT)))
+            .when(keeps_focus, |root| root.track_focus(&self.focus))
             .relative()
             .size_full()
             .flex()
@@ -869,7 +854,7 @@ impl Render for Launcher {
             .overflow_hidden()
             .border_1()
             .border_color(rgb(theme::BACKGROUND))
-            .when(self.is_slip(), |slip| {
+            .when(is_slip, |slip| {
                 slip.rounded(px(12.)).border_color(rgb(theme::BORDER))
             })
             .bg(rgb(theme::BACKGROUND))
@@ -877,7 +862,13 @@ impl Render for Launcher {
             .text_size(px(13.))
             .text_color(rgb(theme::TEXT))
             .child(content)
-            .child(footer.render(cx))
-            .children(overlay)
+            .children(message.map(|message| {
+                if matches!(self.page, Page::Capture(_)) {
+                    message
+                } else {
+                    message.absolute().left_0().right_0().bottom_0()
+                }
+            }))
+            .children(self.inspector.render_lightbox(&self.state, cx))
     }
 }

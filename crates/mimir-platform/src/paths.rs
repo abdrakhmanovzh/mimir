@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 const APP_DIR: &str = "mimir";
 const DESKTOP_CONFIG_FILENAME: &str = "desktop.toml";
 const IPC_SOCKET_FILENAME: &str = "ipc.sock";
+const OPENED_FILES_DIR: &str = "opened";
+const TEMP_OPENED_FILES_DIR: &str = "mimir-open";
 
 #[must_use]
 pub fn default_config_dir() -> PathBuf {
@@ -22,6 +24,16 @@ pub fn default_data_dir() -> PathBuf {
 #[must_use]
 pub fn default_ipc_socket_path() -> PathBuf {
     resolve_ipc_socket_path(env_path("XDG_RUNTIME_DIR"), &default_data_dir())
+}
+
+#[must_use]
+pub fn default_opened_files_dir() -> PathBuf {
+    env_path("XDG_RUNTIME_DIR")
+        .filter(|dir| dir.is_absolute())
+        .map_or_else(
+            || std::env::temp_dir().join(TEMP_OPENED_FILES_DIR),
+            |dir| dir.join(APP_DIR).join(OPENED_FILES_DIR),
+        )
 }
 
 #[must_use]

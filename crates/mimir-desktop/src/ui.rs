@@ -1,19 +1,22 @@
 mod ai_form;
+mod canvas;
 mod capture_form;
-mod collections;
 mod commands;
-mod edit_form;
-mod footer;
 mod form;
 mod gardener;
+mod icons;
+mod inspector;
 mod launcher;
 mod preview;
 mod profile_form;
 mod profiles;
+mod rail;
 mod results;
 mod text_buffer;
 mod text_input;
 mod theme;
+mod toast;
+mod trash;
 mod window;
 
 pub use window::{LauncherSession, run};
