@@ -1,8 +1,14 @@
+mod capture_form;
+mod collections;
+mod edit_form;
+mod footer;
+mod form;
 mod launcher;
 mod preview;
+mod profiles;
 mod results;
-mod search_input;
 mod text_buffer;
+mod text_input;
 mod theme;
 mod window;
 

@@ -5,11 +5,25 @@ use unicode_segmentation::UnicodeSegmentation;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TextBuffer {
     text: String,
+    is_multiline: bool,
     selection: Range<usize>,
     marked: Option<Range<usize>>,
 }
 
 impl TextBuffer {
+    pub fn new(text: &str, is_multiline: bool) -> Self {
+        let mut buffer = Self {
+            is_multiline,
+            ..Self::default()
+        };
+        buffer.insert(None, text);
+        buffer
+    }
+
+    pub const fn is_multiline(&self) -> bool {
+        self.is_multiline
+    }
+
     pub fn text(&self) -> &str {
         &self.text
     }
@@ -54,12 +68,14 @@ impl TextBuffer {
         });
     }
 
-    pub const fn home(&mut self) {
-        self.move_to(0);
+    pub fn home(&mut self) {
+        self.move_to(self.line_start());
     }
 
-    pub const fn end(&mut self) {
-        self.move_to(self.text.len());
+    pub fn end(&mut self) {
+        let cursor = self.cursor();
+        let line_end = self.text[cursor..].find('\n');
+        self.move_to(line_end.map_or(self.text.len(), |length| cursor + length));
     }
 
     pub fn backspace(&mut self) {
@@ -88,15 +104,20 @@ impl TextBuffer {
     }
 
     pub fn delete_to_start(&mut self) {
-        self.selection.start = 0;
+        self.selection.start = self.line_start();
         self.insert(None, "");
     }
 
     pub fn insert(&mut self, range: Option<Range<usize>>, text: &str) {
         let range = self.replacement_range(range);
-        let line = single_line(text);
-        self.text.replace_range(range.clone(), &line);
-        self.move_to(range.start + line.len());
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        let text = if self.is_multiline {
+            text
+        } else {
+            text.replace('\n', " ")
+        };
+        self.text.replace_range(range.clone(), &text);
+        self.move_to(range.start + text.len());
         self.marked = None;
     }
 
@@ -157,6 +178,12 @@ impl TextBuffer {
             .unwrap_or_else(|| self.selection.clone())
     }
 
+    fn line_start(&self) -> usize {
+        self.text[..self.cursor()]
+            .rfind('\n')
+            .map_or(0, |index| index + 1)
+    }
+
     fn previous_boundary(&self) -> usize {
         self.text[..self.cursor()]
             .grapheme_indices(true)
@@ -173,10 +200,6 @@ impl TextBuffer {
     }
 }
 
-fn single_line(text: &str) -> String {
-    text.replace("\r\n", " ").replace(['\n', '\r'], " ")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,8 +208,7 @@ mod tests {
 
     fn buffer(marked_up: &str) -> TextBuffer {
         let cursor = marked_up.find('|').unwrap();
-        let mut buffer = TextBuffer::default();
-        buffer.insert(None, &marked_up.replace('|', ""));
+        let mut buffer = TextBuffer::new(&marked_up.replace('|', ""), false);
         buffer.move_to(cursor);
         buffer
     }
@@ -226,6 +248,27 @@ mod tests {
             let mut actual = buffer(before);
             edit(&mut actual);
             assert_eq!(actual, buffer(after), "{name}");
+        }
+    }
+
+    #[test]
+    fn multiline_text_keeps_line_breaks_and_edits_within_a_line() {
+        let cases: [(&str, usize, Edit, &str, usize); 5] = [
+            ("ab\ncd\nef", 4, TextBuffer::home, "ab\ncd\nef", 3),
+            ("ab\ncd\nef", 4, TextBuffer::end, "ab\ncd\nef", 5),
+            ("ab\ncd", 5, TextBuffer::delete_to_start, "ab\n", 3),
+            ("ab\ncd", 3, TextBuffer::backspace, "abcd", 2),
+            ("ad", 1, |b| b.insert(None, "b\r\nc\r"), "ab\nc\nd", 5),
+        ];
+        for (before, cursor, edit, after, expected_cursor) in cases {
+            let mut buffer = TextBuffer::new(before, true);
+            buffer.move_to(cursor);
+            edit(&mut buffer);
+            assert_eq!(
+                (buffer.text(), buffer.cursor()),
+                (after, expected_cursor),
+                "{before:?} at {cursor}"
+            );
         }
     }
 

@@ -1,11 +1,13 @@
 use std::path::PathBuf;
 
-pub const USAGE: &str = "Usage: sinus [toggle|show|hide|quit] [options]
+pub const USAGE: &str = "Usage: sinus [command] [options]
 
 Commands:
   toggle             Show the launcher, or hide it when it is visible
   show               Show the launcher (default)
   hide               Hide the launcher and keep it running
+  capture            Save the clipboard, a link, or a note
+  capture-screenshot Select a screen region and save it
   quit               Stop the launcher and the server it manages
 
 Options:
@@ -20,6 +22,8 @@ pub enum Action {
     #[default]
     Show,
     Hide,
+    Capture,
+    CaptureScreenshot,
     Quit,
 }
 
@@ -29,6 +33,8 @@ impl Action {
             "toggle" => Some(Self::Toggle),
             "show" => Some(Self::Show),
             "hide" => Some(Self::Hide),
+            "capture" => Some(Self::Capture),
+            "capture-screenshot" => Some(Self::CaptureScreenshot),
             "quit" => Some(Self::Quit),
             _ => None,
         }
@@ -112,6 +118,21 @@ mod tests {
                 },
             ),
             (
+                "capture",
+                LaunchOptions {
+                    action: Action::Capture,
+                    ..LaunchOptions::default()
+                },
+            ),
+            (
+                "--profile vps capture-screenshot",
+                LaunchOptions {
+                    action: Action::CaptureScreenshot,
+                    profile: Some("vps".into()),
+                    ..LaunchOptions::default()
+                },
+            ),
+            (
                 "toggle --config /etc/d.toml --profile vps --socket /run/s.sock",
                 full.clone(),
             ),
@@ -134,6 +155,8 @@ mod tests {
             "--nope",
             "show hide",
             "show show",
+            "capture capture-screenshot",
+            "capture screenshot",
             "--config",
             "--profile=",
             "hide=now",

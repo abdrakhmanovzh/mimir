@@ -1,54 +1,116 @@
+use std::mem;
+use std::time::Duration;
+
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, KeyBinding, ScrollHandle, ScrollStrategy,
-    SharedString, UniformListScrollHandle, Window, actions, div, point, prelude::*, px, rgb,
+    App, Context, Entity, ExternalPaths, FocusHandle, Focusable, KeyBinding, ScrollHandle,
+    ScrollStrategy, Task, UniformListScrollHandle, Window, actions, div, point, prelude::*, px,
+    rgb,
 };
 
+use super::capture_form::{CaptureForm, Phase};
+use super::edit_form::EditForm;
+use super::footer::Footer;
+use super::form::focus_neighbor;
 use super::preview::{self, RecentImages};
-use super::results;
-use super::search_input::{QueryEdited, SearchInput};
+use super::profiles::ProfilePicker;
+use super::text_input::{InputEvent, TextInput};
 use super::theme::{self, Fonts};
-use crate::recall::{ConnectionStatus, RecallCommand, RecallHandle, RecallState};
-use crate::services::{WindowCommand, WindowRequests};
+use super::{collections, results};
+use crate::capture::CaptureDraft;
+use crate::error::DesktopResult;
+use crate::recall::{RecallCommand, RecallHandle, RecallState, Toast, Tone};
+use crate::services::{ProfileSwitcher, SwitchOutcome, WindowCommand, WindowRequests};
 
 const KEY_CONTEXT: &str = "Launcher";
-const KEY_HINTS: &str = "↑↓ Navigate · Esc Hide · Ctrl+Q Quit";
+const SEARCH_PLACEHOLDER: &str = "Search vault... (e.g. kind:screenshot tag:rust)";
+const TOAST_DURATION: Duration = Duration::from_secs(4);
+const ERROR_TOAST_DURATION: Duration = Duration::from_secs(8);
+const SAVED_FEEDBACK: Duration = Duration::from_millis(700);
 
-actions!(launcher, [Dismiss, Quit, SelectNext, SelectPrevious]);
+actions!(
+    launcher,
+    [
+        CaptureClipboard,
+        CaptureScreenshot,
+        Confirm,
+        Copy,
+        Delete,
+        Dismiss,
+        Edit,
+        FocusNext,
+        FocusPrevious,
+        OpenUrl,
+        Quit,
+        Reprocess,
+        SelectNext,
+        SelectPrevious,
+        ToggleProfiles,
+    ]
+);
 
-pub fn key_bindings() -> [KeyBinding; 6] {
+pub fn key_bindings() -> [KeyBinding; 18] {
     let context = Some(KEY_CONTEXT);
     [
+        KeyBinding::new("ctrl-shift-n", CaptureClipboard, context),
+        KeyBinding::new("ctrl-shift-v", CaptureClipboard, context),
+        KeyBinding::new("ctrl-shift-s", CaptureScreenshot, context),
+        KeyBinding::new("enter", Confirm, context),
+        KeyBinding::new("ctrl-c", Copy, context),
+        KeyBinding::new("ctrl-d", Delete, context),
         KeyBinding::new("escape", Dismiss, context),
+        KeyBinding::new("ctrl-e", Edit, context),
+        KeyBinding::new("tab", FocusNext, context),
+        KeyBinding::new("shift-tab", FocusPrevious, context),
+        KeyBinding::new("ctrl-o", OpenUrl, context),
         KeyBinding::new("ctrl-q", Quit, context),
+        KeyBinding::new("ctrl-r", Reprocess, context),
         KeyBinding::new("down", SelectNext, context),
         KeyBinding::new("ctrl-n", SelectNext, context),
         KeyBinding::new("up", SelectPrevious, context),
         KeyBinding::new("ctrl-p", SelectPrevious, context),
+        KeyBinding::new("ctrl-shift-p", ToggleProfiles, context),
     ]
 }
 
+enum Mode {
+    Recall,
+    Capture(CaptureForm),
+    Edit(EditForm),
+    Profiles(ProfilePicker),
+}
+
 pub struct Launcher {
-    profile: SharedString,
+    mode: Mode,
+    mode_serial: u64,
+    needs_focus: bool,
+    resets_on_open: bool,
     recall: RecallHandle,
     state: RecallState,
+    profiles: ProfileSwitcher,
+    switching_to: Option<String>,
     window_requests: WindowRequests,
-    search: Entity<SearchInput>,
+    toast: Option<Toast>,
+    toast_expiry: Task<()>,
+    search: Entity<TextInput>,
     list_scroll: UniformListScrollHandle,
     preview_scroll: ScrollHandle,
+    collections_scroll: ScrollHandle,
     images: RecentImages,
+    has_stale_images: bool,
     fonts: Fonts,
 }
 
 impl Launcher {
     pub fn new(
-        profile: SharedString,
         recall: RecallHandle,
+        profiles: ProfileSwitcher,
         window_requests: WindowRequests,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search = cx.new(SearchInput::new);
-        cx.subscribe(&search, |this, _, QueryEdited(query), _| {
-            this.recall.send(RecallCommand::SetQuery(query.clone()));
+        let search = cx.new(|cx| TextInput::single_line(SEARCH_PLACEHOLDER, "", cx));
+        cx.subscribe(&search, |this, _, event, _| match event {
+            InputEvent::Edited(query) => this.recall.send(RecallCommand::SetQuery(query.clone())),
+            InputEvent::ImagePasted => this.window_requests.send(WindowCommand::Capture),
         })
         .detach();
 
@@ -64,26 +126,153 @@ impl Launcher {
         .detach();
 
         Self {
-            profile,
+            mode: Mode::Recall,
+            mode_serial: 0,
+            needs_focus: false,
+            resets_on_open: false,
             state: recall.state(),
             recall,
+            profiles,
+            switching_to: None,
             window_requests,
+            toast: None,
+            toast_expiry: Task::ready(()),
             search,
             list_scroll: UniformListScrollHandle::new(),
             preview_scroll: ScrollHandle::new(),
+            collections_scroll: ScrollHandle::new(),
             images: RecentImages::default(),
+            has_stale_images: false,
             fonts: Fonts::detect(cx),
         }
     }
 
-    pub fn prepare(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if mem::take(&mut self.resets_on_open) {
+            self.set_mode(Mode::Recall, cx);
+        }
         self.search.update(cx, |search, cx| {
             search.select_all(window, cx);
         });
-        window.focus(&self.search.focus_handle(cx), cx);
+        window.focus(&self.focus_handle(cx), cx);
+    }
+
+    pub fn begin_capture(
+        &mut self,
+        draft: CaptureDraft,
+        hides_window: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.recall.send(RecallCommand::CancelDelete);
+        let replaces_summoned = matches!(&self.mode, Mode::Capture(form) if form.hides_window);
+        let form = CaptureForm::new(draft, hides_window || replaces_summoned, cx);
+        self.set_mode(Mode::Capture(form), cx);
+    }
+
+    pub fn show_toast(&mut self, toast: Toast, cx: &mut Context<Self>) {
+        let duration = match toast.tone {
+            Tone::Success | Tone::Warning => TOAST_DURATION,
+            Tone::Error => ERROR_TOAST_DURATION,
+        };
+        self.toast = Some(toast);
+        self.toast_expiry = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(duration).await;
+            let cleared = this.update(cx, |this, cx| {
+                this.toast = None;
+                cx.notify();
+            });
+            if cleared.is_err() {
+                tracing::debug!("launcher closed before its toast expired");
+            }
+        });
+        cx.notify();
+    }
+
+    pub fn toggle_profiles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = match self.mode {
+            Mode::Recall => {
+                self.recall.send(RecallCommand::CancelDelete);
+                let active = self
+                    .profiles
+                    .profiles()
+                    .iter()
+                    .position(|profile| profile.name == self.state.profile);
+                Mode::Profiles(ProfilePicker {
+                    focus: cx.focus_handle(),
+                    selected: active.unwrap_or_default(),
+                })
+            }
+            Mode::Profiles(_) => Mode::Recall,
+            Mode::Capture(_) | Mode::Edit(_) => return,
+        };
+        self.enter_mode(next, window, cx);
+    }
+
+    pub fn switch_profile(&mut self, name: String, cx: &mut Context<Self>) {
+        self.set_mode(Mode::Recall, cx);
+        if name == self.state.profile || self.switching_to.is_some() {
+            return;
+        }
+        self.switching_to = Some(name.clone());
+        let profiles = self.profiles.clone();
+        cx.spawn(async move |this, cx| {
+            let toast = match profiles.switch(name.clone()).await {
+                Ok(SwitchOutcome::Switched) => {
+                    Toast::new(Tone::Success, format!("Switched to {name}"))
+                }
+                Ok(SwitchOutcome::NotPersisted(reason)) => Toast::new(
+                    Tone::Warning,
+                    format!("Switched to {name}, but it was not remembered: {reason}"),
+                ),
+                Err(err) => Toast::new(Tone::Error, err.to_string()),
+            };
+            let finished = this.update(cx, |this, cx| {
+                this.switching_to = None;
+                this.show_toast(toast, cx);
+            });
+            if finished.is_err() {
+                tracing::debug!("launcher closed during a profile switch");
+            }
+        })
+        .detach();
+    }
+
+    fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        self.mode = mode;
+        self.mode_serial += 1;
+        self.needs_focus = true;
+        self.resets_on_open = false;
+        cx.notify();
+    }
+
+    fn enter_mode(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_mode(mode, cx);
+        window.focus(&self.focus_handle(cx), cx);
+    }
+
+    fn close_window(&mut self) {
+        self.mode_serial += 1;
+        self.resets_on_open = true;
+        self.window_requests.send(WindowCommand::Hide);
     }
 
     fn apply(&mut self, state: RecallState, cx: &mut Context<Self>) {
+        if state.profile != self.state.profile {
+            self.has_stale_images = true;
+            self.search.update(cx, TextInput::reset);
+            if matches!(self.mode, Mode::Edit(_)) {
+                self.set_mode(Mode::Recall, cx);
+            }
+        }
+        if state.toast != self.state.toast
+            && let Some(toast) = state.toast.clone()
+        {
+            self.show_toast(toast, cx);
+        }
+        if state.active_collection != self.state.active_collection {
+            self.collections_scroll
+                .scroll_to_item(collections::active_index(&state));
+        }
         let is_same_item = state.selected_item().map(|item| &item.id)
             == self.state.selected_item().map(|item| &item.id);
         if !is_same_item {
@@ -99,99 +288,234 @@ impl Launcher {
         cx.notify();
     }
 
+    fn recall_action(&self, command: RecallCommand) {
+        if matches!(self.mode, Mode::Recall) {
+            self.recall.send(command);
+        }
+    }
+
     fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
-        if self.search.read(cx).is_empty() {
-            self.window_requests.send(WindowCommand::Hide);
-        } else {
-            self.search
-                .update(cx, |search, cx| search.clear(window, cx));
-        }
-    }
-
-    fn render_footer(&self) -> impl IntoElement {
-        let (color, status) = match &self.state.connection {
-            ConnectionStatus::Connecting => (theme::WARNING, "Connecting".into()),
-            ConnectionStatus::Connected => (theme::SUCCESS, "Live".into()),
-            ConnectionStatus::Reconnecting => (theme::WARNING, "Reconnecting".into()),
-            ConnectionStatus::Error(message) => {
-                (theme::DANGER, SharedString::from(single_line(message)))
+        match &self.mode {
+            Mode::Capture(form) if form.hides_window => self.close_window(),
+            Mode::Capture(_) | Mode::Edit(_) | Mode::Profiles(_) => {
+                self.enter_mode(Mode::Recall, window, cx);
             }
-        };
-        let more = if self.state.next_cursor.is_some() {
-            "+"
-        } else {
-            ""
-        };
-        let count = match self.state.items.len() {
-            1 => "1 item".to_string(),
-            count => format!("{count}{more} items"),
-        };
-
-        div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .h(px(34.))
-            .px_4()
-            .border_t_1()
-            .border_color(rgb(theme::BORDER))
-            .text_size(px(12.))
-            .text_color(rgb(theme::TEXT_MUTED))
-            .child(div().flex_none().size(px(7.)).rounded_full().bg(rgb(color)))
-            .child(div().flex_none().child(self.profile.clone()))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(rgb(theme::TEXT_FAINT))
-                    .child(status),
-            )
-            .child(div().flex_none().child(count))
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(rgb(theme::TEXT_FAINT))
-                    .child(KEY_HINTS),
-            )
-    }
-}
-
-impl Focusable for Launcher {
-    fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.search.focus_handle(cx)
-    }
-}
-
-impl Render for Launcher {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(image) = self.state.preview.ready() {
-            self.images.retain(image, window, cx);
+            Mode::Recall if self.state.pending_delete.is_some() => {
+                self.recall.send(RecallCommand::CancelDelete);
+            }
+            Mode::Recall if self.search.read(cx).is_empty() => {
+                self.window_requests.send(WindowCommand::Hide);
+            }
+            Mode::Recall => self
+                .search
+                .update(cx, |search, cx| search.clear(window, cx)),
         }
+    }
 
+    fn confirm(&mut self, _: &Confirm, _: &mut Window, cx: &mut Context<Self>) {
+        match &self.mode {
+            Mode::Recall => self.recall.send(RecallCommand::Copy),
+            Mode::Capture(_) => self.save_capture(cx),
+            Mode::Edit(_) => self.save_edit(cx),
+            Mode::Profiles(picker) => {
+                let selected = self.profiles.profiles().get(picker.selected);
+                if let Some(name) = selected.map(|profile| profile.name.clone()) {
+                    self.switch_profile(name, cx);
+                }
+            }
+        }
+    }
+
+    fn edit(&mut self, _: &Edit, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.mode, Mode::Recall) {
+            return;
+        }
+        if let Some(item) = self.state.selected_item().cloned() {
+            self.recall.send(RecallCommand::CancelDelete);
+            let form = EditForm::new(item, cx);
+            self.enter_mode(Mode::Edit(form), window, cx);
+        }
+    }
+
+    fn move_selection(&mut self, step: isize, command: RecallCommand, cx: &mut Context<Self>) {
+        match &mut self.mode {
+            Mode::Recall => self.recall.send(command),
+            Mode::Profiles(picker) => {
+                let last = self.profiles.profiles().len().saturating_sub(1);
+                picker.selected = picker.selected.saturating_add_signed(step).min(last);
+                cx.notify();
+            }
+            Mode::Capture(_) | Mode::Edit(_) => {}
+        }
+    }
+
+    fn cycle(&mut self, is_forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let inputs = match &self.mode {
+            Mode::Recall => {
+                self.recall.send(if is_forward {
+                    RecallCommand::NextCollection
+                } else {
+                    RecallCommand::PreviousCollection
+                });
+                return;
+            }
+            Mode::Capture(form) => form.inputs(),
+            Mode::Edit(form) => form.inputs(),
+            Mode::Profiles(_) => return,
+        };
+        let steps = if is_forward { 1 } else { inputs.len() - 1 };
+        focus_neighbor(&inputs, steps, window, cx);
+        cx.notify();
+    }
+
+    fn save_capture(&mut self, cx: &mut Context<Self>) {
+        let Mode::Capture(form) = &mut self.mode else {
+            return;
+        };
+        if form.phase != Phase::Editing {
+            return;
+        }
+        let Some(capture) = form.capture(cx) else {
+            self.show_toast(
+                Toast::new(Tone::Warning, "There is nothing to save yet"),
+                cx,
+            );
+            return;
+        };
+        form.phase = Phase::Saving;
+        cx.notify();
+
+        let serial = self.mode_serial;
+        let saved = self.recall.capture(capture);
+        cx.spawn(async move |this, cx| {
+            let outcome = saved.await;
+            let closes = this.update(cx, |this, cx| this.finish_capture(serial, &outcome, cx));
+            if !matches!(closes, Ok(true)) {
+                return;
+            }
+            cx.background_executor().timer(SAVED_FEEDBACK).await;
+            let hidden = this.update(cx, |this, _| {
+                if this.mode_serial == serial {
+                    this.close_window();
+                }
+            });
+            if hidden.is_err() {
+                tracing::debug!("launcher closed before the capture was confirmed");
+            }
+        })
+        .detach();
+    }
+
+    fn finish_capture(
+        &mut self,
+        serial: u64,
+        outcome: &DesktopResult<()>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let is_current = self.mode_serial == serial;
+        if let Err(err) = outcome {
+            let message = format!("Capture was not saved: {err}");
+            self.show_toast(Toast::new(Tone::Error, message), cx);
+            if !is_current {
+                self.window_requests.send(WindowCommand::Show);
+            }
+        }
+        let Mode::Capture(form) = &mut self.mode else {
+            return false;
+        };
+        if !is_current {
+            return false;
+        }
+        cx.notify();
+        match outcome {
+            Ok(()) if form.hides_window => {
+                form.phase = Phase::Saved;
+                true
+            }
+            Ok(()) => {
+                self.set_mode(Mode::Recall, cx);
+                false
+            }
+            Err(_) => {
+                form.phase = Phase::Editing;
+                false
+            }
+        }
+    }
+
+    fn save_edit(&mut self, cx: &mut Context<Self>) {
+        let Mode::Edit(form) = &mut self.mode else {
+            return;
+        };
+        if form.is_saving {
+            return;
+        }
+        let Some(request) = form.request(cx) else {
+            self.set_mode(Mode::Recall, cx);
+            return;
+        };
+        form.is_saving = true;
+
+        let serial = self.mode_serial;
+        let saved = self.recall.update_item(form.item_id().to_string(), request);
+        cx.spawn(async move |this, cx| {
+            let outcome = saved.await;
+            let finished = this.update(cx, |this, cx| {
+                let is_current = this.mode_serial == serial;
+                match (outcome, &mut this.mode) {
+                    (Ok(()), _) if is_current => this.set_mode(Mode::Recall, cx),
+                    (Ok(()), _) => {}
+                    (Err(err), mode) => {
+                        if let Mode::Edit(form) = mode
+                            && is_current
+                        {
+                            form.is_saving = false;
+                        }
+                        let message = format!("Changes were not saved: {err}");
+                        this.show_toast(Toast::new(Tone::Error, message), cx);
+                    }
+                }
+            });
+            if finished.is_err() {
+                tracing::debug!("launcher closed before the edit was confirmed");
+            }
+        })
+        .detach();
+    }
+
+    fn drop_files(paths: &ExternalPaths, cx: &Context<Self>) {
+        let paths = paths.paths().to_vec();
+        let staged = cx.background_spawn(async move { CaptureDraft::from_paths(&paths) });
+        cx.spawn(async move |this, cx| {
+            let staged = staged.await;
+            let shown = this.update(cx, |this, cx| match staged {
+                Ok(draft) => this.begin_capture(draft, false, cx),
+                Err(err) => this.show_toast(Toast::new(Tone::Error, err.to_string()), cx),
+            });
+            if shown.is_err() {
+                tracing::debug!("launcher closed before the dropped files were read");
+            }
+        })
+        .detach();
+    }
+
+    const fn hints(&self) -> &'static str {
+        match self.mode {
+            Mode::Recall => {
+                "Enter Copy · Ctrl+O Open · Ctrl+E Edit · Ctrl+R Reprocess · Ctrl+D Delete"
+            }
+            Mode::Capture(_) => "Enter Save · Shift+Enter New line · Tab Next field · Esc Cancel",
+            Mode::Edit(_) => "Enter Save · Tab Next field · Esc Cancel",
+            Mode::Profiles(_) => "↑↓ Navigate · Enter Switch · Esc Close",
+        }
+    }
+
+    fn render_vault(&self) -> impl IntoElement + use<> {
         div()
-            .key_context(KEY_CONTEXT)
-            .on_action(cx.listener(Self::dismiss))
-            .on_action(cx.listener(|this, _: &Quit, _, _| {
-                this.window_requests.send(WindowCommand::Quit);
-            }))
-            .on_action(cx.listener(|this, _: &SelectNext, _, _| {
-                this.recall.send(RecallCommand::SelectNext);
-            }))
-            .on_action(cx.listener(|this, _: &SelectPrevious, _, _| {
-                this.recall.send(RecallCommand::SelectPrevious);
-            }))
-            .size_full()
             .flex()
             .flex_col()
-            .overflow_hidden()
-            .rounded(px(12.))
-            .border_1()
-            .border_color(rgb(theme::BORDER))
-            .bg(rgb(theme::BACKGROUND))
-            .font_family(self.fonts.sans.clone())
-            .text_size(px(13.))
-            .text_color(rgb(theme::TEXT))
+            .flex_1()
+            .min_h_0()
             .child(
                 div()
                     .flex_none()
@@ -203,6 +527,11 @@ impl Render for Launcher {
                     .line_height(px(26.))
                     .child(self.search.clone()),
             )
+            .children(collections::render(
+                &self.state,
+                &self.recall,
+                &self.collections_scroll,
+            ))
             .child(
                 div()
                     .flex()
@@ -219,10 +548,117 @@ impl Render for Launcher {
                         &self.preview_scroll,
                     )),
             )
-            .child(self.render_footer())
+    }
+
+    fn sync_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if mem::take(&mut self.has_stale_images) {
+            self.images.clear(window, cx);
+        }
+        let image = match &self.mode {
+            Mode::Capture(form) => form.preview(),
+            Mode::Recall | Mode::Edit(_) | Mode::Profiles(_) => self.state.preview.ready(),
+        };
+        if let Some(image) = image {
+            self.images.retain(image, window, cx);
+        }
+        if mem::take(&mut self.needs_focus) {
+            cx.defer_in(window, |this, window, cx| {
+                window.focus(&this.focus_handle(cx), cx);
+            });
+        }
     }
 }
 
-fn single_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+impl Focusable for Launcher {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        match &self.mode {
+            Mode::Recall => self.search.focus_handle(cx),
+            Mode::Capture(form) => form.initial_input(cx).focus_handle(cx),
+            Mode::Edit(form) => form.initial_input().focus_handle(cx),
+            Mode::Profiles(picker) => picker.focus.clone(),
+        }
+    }
+}
+
+impl Render for Launcher {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_window(window, cx);
+
+        let footer = Footer {
+            state: &self.state,
+            toast: self.toast.as_ref(),
+            switching_to: self.switching_to.as_deref(),
+            hints: self.hints(),
+        };
+        let content = match &self.mode {
+            Mode::Capture(form) => form.render(window, cx).into_any_element(),
+            Mode::Recall | Mode::Edit(_) | Mode::Profiles(_) => {
+                self.render_vault().into_any_element()
+            }
+        };
+        let overlay = match &self.mode {
+            Mode::Recall | Mode::Capture(_) => None,
+            Mode::Edit(form) => Some(form.render(window, cx)),
+            Mode::Profiles(picker) => {
+                Some(picker.render(self.profiles.profiles(), &self.state.profile, cx))
+            }
+        };
+
+        div()
+            .key_context(KEY_CONTEXT)
+            .on_action(cx.listener(Self::dismiss))
+            .on_action(cx.listener(Self::confirm))
+            .on_action(cx.listener(Self::edit))
+            .on_action(cx.listener(|this, _: &Quit, _, _| {
+                this.window_requests.send(WindowCommand::Quit);
+            }))
+            .on_action(cx.listener(|this, _: &SelectNext, _, cx| {
+                this.move_selection(1, RecallCommand::SelectNext, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| {
+                this.move_selection(-1, RecallCommand::SelectPrevious, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusNext, window, cx| {
+                this.cycle(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusPrevious, window, cx| {
+                this.cycle(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Copy, _, _| this.recall_action(RecallCommand::Copy)))
+            .on_action(cx.listener(|this, _: &OpenUrl, _, _| {
+                this.recall_action(RecallCommand::OpenUrl);
+            }))
+            .on_action(cx.listener(|this, _: &Reprocess, _, _| {
+                this.recall_action(RecallCommand::Reprocess);
+            }))
+            .on_action(cx.listener(|this, _: &Delete, _, _| {
+                this.recall_action(RecallCommand::Delete);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleProfiles, window, cx| {
+                this.toggle_profiles(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CaptureClipboard, _, _| {
+                this.window_requests.send(WindowCommand::Capture);
+            }))
+            .on_action(cx.listener(|this, _: &CaptureScreenshot, _, _| {
+                this.window_requests.send(WindowCommand::CaptureScreenshot);
+            }))
+            .on_drop(cx.listener(|_, paths, _, cx| Self::drop_files(paths, cx)))
+            .drag_over::<ExternalPaths>(|style, _, _, _| style.border_color(rgb(theme::ACCENT)))
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .rounded(px(12.))
+            .border_1()
+            .border_color(rgb(theme::BORDER))
+            .bg(rgb(theme::BACKGROUND))
+            .font_family(self.fonts.sans.clone())
+            .text_size(px(13.))
+            .text_color(rgb(theme::TEXT))
+            .child(content)
+            .child(footer.render(cx))
+            .children(overlay)
+    }
 }
