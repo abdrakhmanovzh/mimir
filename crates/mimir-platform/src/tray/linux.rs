@@ -16,12 +16,20 @@ const SUBSAMPLES: u16 = 4;
 const SAMPLES_PER_PIXEL: u32 = 16;
 const CENTER: f32 = 16.;
 const PLATE_HALF_SIZE: f32 = 15.;
-const PLATE_RADIUS: f32 = 8.;
-const WAVE_HALF_LENGTH: f32 = 10.;
-const WAVE_AMPLITUDE: f32 = 5.5;
-const WAVE_HALF_THICKNESS: f32 = 1.75;
-const PLATE_RGB: [u8; 3] = [0x7a, 0xa2, 0xf7];
-const WAVE_RGB: [u8; 3] = [0x16, 0x17, 0x1b];
+const PLATE_RADIUS: f32 = 7.;
+const GRID_CENTER: f32 = 12.;
+const GRID_SCALE: f32 = 17. / 14.;
+const STROKE_HALF_THICKNESS: f32 = 1.5 / GRID_SCALE;
+const RUNE_TOP: f32 = 3.;
+const RUNE_BOTTOM: f32 = 21.;
+const MANNAZ_STROKES: [[(f32, f32); 2]; 4] = [
+    [(5., 3.), (5., 21.)],
+    [(19., 3.), (19., 21.)],
+    [(5., 3.), (19., 12.)],
+    [(19., 3.), (5., 12.)],
+];
+const PLATE_RGB: [u8; 3] = [0x15, 0x19, 0x1c];
+const RUNE_RGB: [u8; 3] = [0xd4, 0xa2, 0x54];
 
 pub struct TrayService(Handle<MimirTray>);
 
@@ -128,20 +136,20 @@ fn render_icon() -> Vec<u8> {
 }
 
 fn icon_pixel(column: u16, row: u16) -> [u8; 4] {
-    let (mut plate, mut wave) = (0, 0);
+    let (mut plate, mut rune) = (0, 0);
     for step_y in 0..SUBSAMPLES {
         for step_x in 0..SUBSAMPLES {
             let x = sample_offset(column, step_x);
             let y = sample_offset(row, step_y);
             if is_on_plate(x, y) {
                 plate += 1;
-                wave += u32::from(is_on_wave(x, y));
+                rune += u32::from(is_on_rune(x, y));
             }
         }
     }
     let [red, green, blue] = [0, 1, 2].map(|channel| {
         let mixed =
-            u32::from(WAVE_RGB[channel]) * wave + u32::from(PLATE_RGB[channel]) * (plate - wave);
+            u32::from(RUNE_RGB[channel]) * rune + u32::from(PLATE_RGB[channel]) * (plate - rune);
         to_byte(mixed / plate.max(1))
     });
     [to_byte(plate * 255 / SAMPLES_PER_PIXEL), red, green, blue]
@@ -159,12 +167,20 @@ fn is_on_plate(x: f32, y: f32) -> bool {
         .le(&PLATE_RADIUS)
 }
 
-fn is_on_wave(x: f32, y: f32) -> bool {
-    let along = x.clamp(-WAVE_HALF_LENGTH, WAVE_HALF_LENGTH);
-    let (sin, cos) = (along * std::f32::consts::PI / WAVE_HALF_LENGTH).sin_cos();
-    let slope = cos * WAVE_AMPLITUDE * std::f32::consts::PI / WAVE_HALF_LENGTH;
-    let across = (-WAVE_AMPLITUDE).mul_add(sin, y) / slope.hypot(1.);
-    across.hypot(x - along) <= WAVE_HALF_THICKNESS
+fn is_on_rune(x: f32, y: f32) -> bool {
+    let point = (x / GRID_SCALE + GRID_CENTER, y / GRID_SCALE + GRID_CENTER);
+    (RUNE_TOP..=RUNE_BOTTOM).contains(&point.1)
+        && MANNAZ_STROKES
+            .iter()
+            .any(|stroke| distance_to_stroke(point, stroke) <= STROKE_HALF_THICKNESS)
+}
+
+fn distance_to_stroke((x, y): (f32, f32), [start, end]: &[(f32, f32); 2]) -> f32 {
+    let (run, rise) = (end.0 - start.0, end.1 - start.1);
+    let (from_start_x, from_start_y) = (x - start.0, y - start.1);
+    let along = (from_start_x * run + from_start_y * rise) / (run * run + rise * rise);
+    let along = along.clamp(0., 1.);
+    (from_start_x - along * run).hypot(from_start_y - along * rise)
 }
 
 fn to_byte(value: u32) -> u8 {

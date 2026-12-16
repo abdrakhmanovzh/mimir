@@ -10,11 +10,11 @@
   "config_schema": {
     "thumbnail_max_width": {
       "type": "number",
-      "default": 512
+      "default": 768
     },
     "thumbnail_max_height": {
       "type": "number",
-      "default": 512
+      "default": 768
     },
     "thumbnail_format": {
       "type": "string",

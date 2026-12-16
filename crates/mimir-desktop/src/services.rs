@@ -2,7 +2,6 @@ use std::future::Future;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use mimir_platform::{IpcCommand, IpcResponse, IpcServer, TrayEvent, TrayHandle};
 use tokio::runtime::{Builder, Handle, Runtime};
@@ -22,8 +21,6 @@ mod switcher;
 use instant::InstantCapturer;
 pub use instant::{CaptureDevices, InstantCapture};
 pub use switcher::{ProfileSwitcher, SaveOutcome, SwitchOutcome};
-
-pub(crate) const UNMAP_DELAY: Duration = Duration::from_millis(150);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowCommand {
@@ -183,7 +180,7 @@ impl Services {
             ProfileSwitcher::channel(profiles, runtime.handle().clone());
         let (requested, stop) = watch::channel(false);
         let (finished_sender, finished) = watch::channel(false);
-        let instant = InstantCapturer::new(devices.clone(), recall_handle, window.clone());
+        let instant = InstantCapturer::new(devices.clone(), recall_handle);
         let router = CommandRouter {
             window: window.clone(),
             profiles: switcher.clone(),
@@ -227,6 +224,11 @@ impl Services {
     #[must_use]
     pub fn shutdown_handle(&self) -> ShutdownHandle {
         self.shutdown.clone()
+    }
+
+    #[must_use]
+    pub fn runtime_handle(&self) -> Handle {
+        self.runtime.handle().clone()
     }
 
     #[must_use]

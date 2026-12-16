@@ -173,6 +173,7 @@ fn launch(options: LaunchOptions) -> DesktopResult<()> {
     }
     let outcome = ui::run(LauncherSession {
         initial: initial_window(options.action),
+        runtime: services.runtime_handle(),
         recall,
         palette,
         startup_warning,

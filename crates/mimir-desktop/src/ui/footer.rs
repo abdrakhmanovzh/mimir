@@ -85,7 +85,8 @@ impl Footer<'_> {
             .child(div().flex_none().child(count))
             .children(hints.map(|hints| {
                 div()
-                    .flex_none()
+                    .min_w_0()
+                    .truncate()
                     .text_color(rgb(theme::TEXT_FAINT))
                     .child(hints)
             }))

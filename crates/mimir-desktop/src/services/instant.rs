@@ -5,9 +5,8 @@ use std::time::Duration;
 use mimir_platform::{Clipboard, Notifier, ScreenshotCapturer};
 use tokio::sync::Mutex;
 use tokio::task::AbortHandle;
-use tokio::time::{sleep, timeout};
+use tokio::time::timeout;
 
-use super::{UNMAP_DELAY, WindowCommand, WindowRequests};
 use crate::capture::{CaptureDraft, single_url};
 use crate::error::{DesktopError, DesktopResult};
 use crate::presentation::{single_line, truncate_chars};
@@ -79,20 +78,14 @@ impl Notice {
 pub(super) struct InstantCapturer {
     devices: CaptureDevices,
     recall: RecallHandle,
-    window: WindowRequests,
     selection: Arc<Mutex<Option<AbortHandle>>>,
 }
 
 impl InstantCapturer {
-    pub(super) fn new(
-        devices: CaptureDevices,
-        recall: RecallHandle,
-        window: WindowRequests,
-    ) -> Self {
+    pub(super) fn new(devices: CaptureDevices, recall: RecallHandle) -> Self {
         Self {
             devices,
             recall,
-            window,
             selection: Arc::default(),
         }
     }
@@ -135,12 +128,6 @@ impl InstantCapturer {
     }
 
     async fn select_region(&self) -> DesktopResult<Option<CaptureDraft>> {
-        self.window
-            .request(WindowCommand::Hide)
-            .await
-            .map_err(DesktopError::Rejected)?;
-        sleep(UNMAP_DELAY).await;
-
         let selecting = {
             let mut current = self.selection.lock().await;
             if let Some(replaced) = current.take() {

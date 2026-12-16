@@ -168,7 +168,7 @@ fn row(item: &ItemSummary, is_selected: bool, now: i64) -> Div {
 }
 
 pub fn kind_badge(kind: &str) -> Div {
-    pill(theme::kind_color(kind), kind.to_string())
+    pill(theme::TEXT_MUTED, kind.to_string())
 }
 
 pub fn status_pill(status: ItemStatus) -> Option<Div> {

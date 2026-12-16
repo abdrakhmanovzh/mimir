@@ -42,6 +42,7 @@ actions!(
     [
         CaptureClipboard,
         CaptureScreenshot,
+        CloseWindow,
         ConfigureAi,
         Confirm,
         ConfirmAndRun,
@@ -66,13 +67,14 @@ actions!(
     ]
 );
 
-pub fn key_bindings() -> [KeyBinding; 27] {
+pub fn key_bindings() -> [KeyBinding; 28] {
     let context = Some(KEY_CONTEXT);
     let choice = Some(CHOICE_KEY_CONTEXT);
     [
         KeyBinding::new("ctrl-shift-n", CaptureClipboard, context),
         KeyBinding::new("ctrl-shift-v", CaptureClipboard, context),
         KeyBinding::new("ctrl-shift-s", CaptureScreenshot, context),
+        KeyBinding::new("ctrl-w", CloseWindow, context),
         KeyBinding::new("ctrl-shift-a", ConfigureAi, context),
         KeyBinding::new("ctrl-shift-g", OpenGardener, context),
         KeyBinding::new("enter", Confirm, context),
@@ -221,9 +223,23 @@ impl Launcher {
 
     pub fn begin_capture(&mut self, seed: CaptureSeed, hides_window: bool, cx: &mut Context<Self>) {
         self.recall.send(RecallCommand::CancelDelete);
-        let replaces_summoned = matches!(&self.mode, Mode::Capture(form) if form.hides_window);
-        let form = CaptureForm::new(seed, hides_window || replaces_summoned, cx);
+        let form = CaptureForm::new(seed, hides_window || self.is_slip(), cx);
         self.set_mode(Mode::Capture(form), cx);
+    }
+
+    pub fn leave_slip(&mut self, cx: &mut Context<Self>) {
+        let Mode::Capture(form) = &mut self.mode else {
+            return;
+        };
+        if form.phase == Phase::Saved {
+            self.set_mode(Mode::Recall, cx);
+        } else {
+            form.hides_window = false;
+        }
+    }
+
+    const fn is_slip(&self) -> bool {
+        matches!(&self.mode, Mode::Capture(form) if form.hides_window)
     }
 
     pub fn show_toast(&mut self, toast: Toast, cx: &mut Context<Self>) {
@@ -410,9 +426,7 @@ impl Launcher {
             Mode::Recall if self.state.pending_delete.is_some() => {
                 self.recall.send(RecallCommand::CancelDelete);
             }
-            Mode::Recall if self.search.read(cx).is_empty() => {
-                self.window_requests.send(WindowCommand::Hide);
-            }
+            Mode::Recall if self.search.read(cx).is_empty() => {}
             Mode::Recall => self
                 .search
                 .update(cx, |search, cx| search.clear(window, cx)),
@@ -651,6 +665,7 @@ impl Launcher {
             Mode::Recall => {
                 "Enter Copy · Ctrl+O Open · Ctrl+E Edit · Ctrl+R Reprocess · Ctrl+D Delete"
             }
+            Mode::Capture(form) if form.hides_window => "Enter Save · Esc Cancel",
             Mode::Capture(_) => "Enter Save · Shift+Enter New line · Tab Next field · Esc Cancel",
             Mode::Edit(_) => "Enter Save · Tab Next field · Esc Cancel",
             Mode::Profiles(picker) if picker.pending_delete.is_some() => {
@@ -790,6 +805,7 @@ impl Render for Launcher {
             .on_action(cx.listener(Self::dismiss))
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::edit))
+            .on_action(cx.listener(|this, _: &CloseWindow, _, _| this.close_window()))
             .on_action(cx.listener(|this, _: &Quit, _, _| {
                 this.window_requests.send(WindowCommand::Quit);
             }))
@@ -851,9 +867,11 @@ impl Render for Launcher {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .rounded(px(12.))
             .border_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::BACKGROUND))
+            .when(self.is_slip(), |slip| {
+                slip.rounded(px(12.)).border_color(rgb(theme::BORDER))
+            })
             .bg(rgb(theme::BACKGROUND))
             .font_family(self.fonts.sans.clone())
             .text_size(px(13.))

@@ -11,7 +11,7 @@ use super::theme;
 use crate::capture::{Capture, CaptureDraft, CaptureSeed, single_url};
 use crate::presentation;
 
-const CONTENT_ROWS: u8 = 14;
+const CONTENT_ROWS: u8 = 10;
 const THUMBNAIL_HEIGHT: f32 = 220.;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
