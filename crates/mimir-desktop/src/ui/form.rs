@@ -9,6 +9,7 @@ use super::theme;
 
 pub const CHOICE_KEY_CONTEXT: &str = "Choice";
 const PANEL_WIDTH: f32 = 560.;
+const WIDE_PANEL_WIDTH: f32 = 700.;
 
 pub fn field(label: &'static str, input: &Entity<TextInput>, window: &Window, cx: &App) -> Div {
     let is_focused = input.focus_handle(cx).is_focused(window);
@@ -76,20 +77,32 @@ pub fn heading(title: impl Into<SharedString>) -> Div {
 }
 
 pub fn overlay(panel: Div) -> Div {
+    sized_overlay(panel, PANEL_WIDTH)
+}
+
+pub fn wide_overlay(panel: Div) -> Div {
+    sized_overlay(panel, WIDE_PANEL_WIDTH)
+}
+
+fn sized_overlay(panel: Div, width: f32) -> Div {
     div()
         .absolute()
         .inset_0()
         .flex()
         .items_center()
         .justify_center()
+        .p_5()
         .occlude()
         .bg(gpui::black().opacity(0.5))
         .child(
             panel
+                .id("overlay-panel")
                 .flex()
                 .flex_col()
                 .gap_3()
-                .w(px(PANEL_WIDTH))
+                .w(px(width))
+                .max_h_full()
+                .overflow_y_scroll()
                 .p_5()
                 .rounded(px(12.))
                 .border_1()

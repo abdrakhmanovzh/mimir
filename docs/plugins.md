@@ -658,6 +658,8 @@ There is no AI function in the host. A plugin that calls a model builds the prov
 - `api_key` is used when it is set. Otherwise the key is read from the environment variable named by `api_key_env`, and an unset or blank variable is an error. With neither, no key is sent.
 - `timeout_ms` is capped at 15000, like every `mimir.http` request.
 - If the server answers an image with HTTP 400, 415, or 422, the plugin asks again with text only.
+- Each default tag has its own true and false descriptions, which separate the subject of an item from the app or website it was captured in. Tags you add get a general description.
+- A tag is kept when its probability reaches `tag_threshold`, which is 0.8 by default. Set `categories`, `tags`, and `tag_threshold` with `mimir ai configure` or in the launcher's settings.
 
 To add a protocol, copy the plugin directory to `~/.config/mimir/plugins`, keep its `id`, and add an entry to the `PROTOCOLS` table in `init.luau`. Then select it with `mimir ai configure --protocol <name>` or the **Protocol** field in the launcher's settings.
 

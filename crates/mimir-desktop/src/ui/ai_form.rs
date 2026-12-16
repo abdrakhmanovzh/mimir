@@ -1,7 +1,7 @@
-use gpui::{App, Context, Div, Entity, FocusHandle, Focusable, Window, div, prelude::*};
+use gpui::{App, Context, Div, Entity, FocusHandle, Focusable, Window, div, prelude::*, px};
 use mimir_platform::{AiClassifierSettings, DEFAULT_AI_BASE_URL};
 
-use super::form::{button, choices, field, heading, neighbor, overlay};
+use super::form::{button, choices, field, heading, neighbor, wide_overlay};
 use super::launcher::Launcher;
 use super::results::{banner, pill};
 use super::text_input::TextInput;
@@ -16,6 +16,9 @@ const KEY_KINDS: [(KeyKind, &str); 3] = [
     (KeyKind::Saved, "API Key"),
     (KeyKind::Env, "Environment"),
 ];
+const PROTOCOL_WIDTH: f32 = 110.;
+const MODEL_WIDTH: f32 = 150.;
+const THRESHOLD_WIDTH: f32 = 110.;
 const REMOTE_NOTICE: &str =
     "The active profile is remote. These settings apply to the server on this computer.";
 
@@ -39,6 +42,9 @@ pub struct AiForm {
     model: Entity<TextInput>,
     api_key: Entity<TextInput>,
     api_key_env: Entity<TextInput>,
+    categories: Entity<TextInput>,
+    tags: Entity<TextInput>,
+    tag_threshold: Entity<TextInput>,
     pub problem: Option<String>,
     pub is_saving: bool,
 }
@@ -53,6 +59,12 @@ impl AiForm {
             base_url: input(DEFAULT_AI_BASE_URL, &draft.base_url),
             model: input("jev-latest or gemini-decision-2", &draft.model),
             api_key_env: input("TYPESAFE_API_KEY", &draft.api_key_env),
+            categories: input(
+                "Separate with commas. Blank uses the default categories.",
+                &draft.categories,
+            ),
+            tags: input("Separate with commas. Blank adds no tags.", &draft.tags),
+            tag_threshold: input("0 to 1, e.g. 0.8", &draft.tag_threshold),
             api_key: cx.new(|cx| TextInput::masked("Paste the API key", cx)),
             enabled_focus: cx.focus_handle(),
             provider_focus: cx.focus_handle(),
@@ -66,13 +78,16 @@ impl AiForm {
         }
     }
 
-    pub const fn inputs(&self) -> [&Entity<TextInput>; 5] {
+    pub const fn inputs(&self) -> [&Entity<TextInput>; 8] {
         [
             &self.protocol,
             &self.base_url,
             &self.model,
             &self.api_key,
             &self.api_key_env,
+            &self.categories,
+            &self.tags,
+            &self.tag_threshold,
         ]
     }
 
@@ -90,6 +105,9 @@ impl AiForm {
             key: self.key,
             api_key: text(&self.api_key),
             api_key_env: text(&self.api_key_env),
+            categories: text(&self.categories),
+            tags: text(&self.tags),
+            tag_threshold: text(&self.tag_threshold),
         }
     }
 
@@ -111,6 +129,9 @@ impl AiForm {
             KeyKind::Saved => targets.push(self.api_key.focus_handle(cx)),
             KeyKind::Env => targets.push(self.api_key_env.focus_handle(cx)),
         }
+        targets.extend(
+            [&self.categories, &self.tags, &self.tag_threshold].map(|input| input.focus_handle(cx)),
+        );
         targets
     }
 
@@ -165,7 +186,7 @@ impl AiForm {
     }
 
     pub fn render(&self, window: &Window, cx: &Context<Launcher>) -> Div {
-        overlay(
+        wide_overlay(
             div()
                 .child(
                     div()
@@ -173,21 +194,19 @@ impl AiForm {
                         .items_center()
                         .gap_2()
                         .child(heading("System 1 classifier"))
-                        .children(self.is_saving.then(|| pill(theme::WARNING, "saving"))),
+                        .children(self.is_saving.then(|| pill(theme::WARNING, "saving")))
+                        .child(div().flex_1())
+                        .child(choices(
+                            "Status",
+                            STATES.map(|(enabled, label)| (AiChoice::Enabled(enabled), label)),
+                            AiChoice::Enabled(self.enabled),
+                            &self.enabled_focus,
+                            Launcher::choose_in_ai_form,
+                            window,
+                            cx,
+                        )),
                 )
-                .children(
-                    self.is_remote
-                        .then(|| banner(theme::WARNING, REMOTE_NOTICE.into())),
-                )
-                .child(choices(
-                    "Status",
-                    STATES.map(|(enabled, label)| (AiChoice::Enabled(enabled), label)),
-                    AiChoice::Enabled(self.enabled),
-                    &self.enabled_focus,
-                    Launcher::choose_in_ai_form,
-                    window,
-                    cx,
-                ))
+                .children(self.render_banner())
                 .child(choices(
                     "Provider",
                     providers().map(|(provider, label)| (AiChoice::Provider(provider), label)),
@@ -197,36 +216,62 @@ impl AiForm {
                     window,
                     cx,
                 ))
-                .child(field("Base URL", &self.base_url, window, cx))
                 .child(
                     div()
                         .flex()
                         .flex_none()
                         .gap_3()
                         .child(
-                            field("Protocol", &self.protocol, window, cx)
+                            field("Base URL", &self.base_url, window, cx)
                                 .flex_1()
                                 .min_w_0(),
                         )
-                        .child(field("Model", &self.model, window, cx).flex_1().min_w_0()),
+                        .child(field("Protocol", &self.protocol, window, cx).w(px(PROTOCOL_WIDTH)))
+                        .child(field("Model", &self.model, window, cx).w(px(MODEL_WIDTH))),
                 )
-                .child(choices(
-                    "Sign in with",
-                    KEY_KINDS.map(|(key, label)| (AiChoice::Key(key), label)),
-                    AiChoice::Key(self.key),
-                    &self.key_focus,
-                    Launcher::choose_in_ai_form,
-                    window,
-                    cx,
-                ))
-                .children(self.render_key(window, cx))
-                .children(
-                    self.problem
-                        .as_ref()
-                        .map(|problem| banner(theme::DANGER, single_line(problem).into())),
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_end()
+                        .gap_3()
+                        .child(choices(
+                            "Sign in with",
+                            KEY_KINDS.map(|(key, label)| (AiChoice::Key(key), label)),
+                            AiChoice::Key(self.key),
+                            &self.key_focus,
+                            Launcher::choose_in_ai_form,
+                            window,
+                            cx,
+                        ))
+                        .children(
+                            self.render_key(window, cx)
+                                .map(|field| field.flex_1().min_w_0()),
+                        ),
+                )
+                .child(field("Categories", &self.categories, window, cx))
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .gap_3()
+                        .child(field("Tags", &self.tags, window, cx).flex_1().min_w_0())
+                        .child(
+                            field("Tag threshold", &self.tag_threshold, window, cx)
+                                .w(px(THRESHOLD_WIDTH)),
+                        ),
                 )
                 .child(Self::render_buttons(cx)),
         )
+    }
+
+    fn render_banner(&self) -> Option<Div> {
+        match &self.problem {
+            Some(problem) => Some(banner(theme::DANGER, single_line(problem).into())),
+            None => self
+                .is_remote
+                .then(|| banner(theme::WARNING, REMOTE_NOTICE.into())),
+        }
     }
 
     fn render_key(&self, window: &Window, cx: &App) -> Option<Div> {

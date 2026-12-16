@@ -30,14 +30,97 @@ local KIND_DESCRIPTIONS = {
 }
 
 local CATEGORY_DESCRIPTIONS = {
-	engineering = "Software, programming, infrastructure, hardware and technical tools",
+	engineering = "Software, programming, infrastructure, hardware and technical tools as the topic, not just as the app or website shown",
 	research = "Scientific or scholarly findings, studies, experiments and analysis",
-	design = "Visual, interface, product or graphic design, typography and art",
+	design = "Visual, interface, product or graphic design, typography and art as the topic, not just a styled page or app",
 	finance = "Money, purchases, receipts, invoices, banking, taxes and investing",
 	personal = "Private life, such as health, family, home, travel, food and hobbies",
 	reference = "General facts, definitions and how-to material on subjects outside the other categories",
 	work = "Job tasks, meetings, projects, clients, hiring and career",
 	other = "Anything that fits none of the other categories",
+}
+
+local TAG_DESCRIPTIONS = {
+	rust = {
+		true_description = "The subject matter is the Rust programming language, its crates, tooling, or code written in Rust",
+		false_description = "The item is about another language or topic and merely mentions Rust, or means rust in another sense",
+	},
+	ai = {
+		true_description = "The subject matter is artificial intelligence, machine learning, language models, or building and using them",
+		false_description = "The item merely mentions AI in passing, or was made or captured with an AI product but is about something else",
+	},
+	web = {
+		true_description = "The subject matter is web development, HTML, CSS, JavaScript, browsers, or HTTP/web standards",
+		false_description = "The item merely came from a website, social media post, or browser screenshot about an unrelated topic",
+	},
+	linux = {
+		true_description = "The subject matter is Linux, its distributions, kernel, desktop environments, packaging, or administration",
+		false_description = "The item merely shows or was captured on a Linux desktop or terminal while its subject is something else",
+	},
+	docs = {
+		true_description = "Official documentation, API reference, specification, or technical manual",
+		false_description = "A blog post, news announcement, social media post, or opinion piece",
+	},
+	tutorial = {
+		true_description = "Step-by-step teaching material that shows the reader how to do or build something",
+		false_description = "News, opinion, reference material, or a showcase that does not walk through the steps",
+	},
+	tool = {
+		true_description = "A software tool, app, utility, library, or service worth remembering or using",
+		false_description = "News, commentary, or a general post that merely mentions a product",
+	},
+	idea = {
+		true_description = "An original idea, concept, or proposal for something to make, try, or explore later",
+		false_description = "A finished product, factual report, reference, or task that does not propose anything new",
+	},
+	quote = {
+		true_description = "A memorable saying or passage saved for its exact words, usually attributed to a person or work",
+		false_description = "An ordinary post, article, or message, or text that merely contains a quotation",
+	},
+	bug = {
+		true_description = "The content describes a software defect, error message, crash, or its investigation or fix",
+		false_description = "The item is about software in general, or about insects, and reports no specific defect",
+	},
+	receipt = {
+		true_description = "Proof of a purchase or payment, such as a receipt, invoice, or order confirmation",
+		false_description = "A product page, price list, advertisement, or general discussion of money",
+	},
+	todo = {
+		true_description = "A task, reminder, or checklist that the person who saved it still has to act on",
+		false_description = "Informational content, or a post that merely describes work done or planned by others",
+	},
+	design = {
+		true_description = "The content is about visual, product, graphic, or interface design, typography, color, or aesthetics",
+		false_description = "The item merely happens to show a styled webpage or app whose topic is not design",
+	},
+	reading = {
+		true_description = "A long-form article, essay, paper, or book chapter saved to read later",
+		false_description = "A short post, screenshot, snippet, receipt, or quick reference",
+	},
+	security = {
+		true_description = "The subject matter is computer security, vulnerabilities, attacks, cryptography, authentication, or privacy protection",
+		false_description = "The item merely shows a login page, a permission prompt, or a passing mention of security",
+	},
+	database = {
+		true_description = "The subject matter is databases, SQL, data modeling, queries, or storage engines",
+		false_description = "The item merely shows a table or list of data, or mentions a product that uses a database",
+	},
+	cli = {
+		true_description = "The subject matter is a command-line program, shell commands, scripting, or terminal workflows",
+		false_description = "The item merely shows a terminal window, or mentions a command, while its subject is something else",
+	},
+	api = {
+		true_description = "The subject matter is designing, documenting, or calling a programming interface, such as its endpoints or methods",
+		false_description = "The item is about a product or service in general and merely mentions that it has an API",
+	},
+	ui = {
+		true_description = "The content is specifically about user interfaces, UI components, layout, styling, or UX design",
+		false_description = "The item is merely a screenshot of an app, browser, or social media post whose subject is something else",
+	},
+	video = {
+		true_description = "The item itself is a video, film, or recording to watch, or its subject matter is making or editing video",
+		false_description = "The item merely shows a video player, thumbnail, or embedded clip next to content about something else",
+	},
 }
 
 local function non_empty(value)
@@ -184,10 +267,10 @@ end
 local function tag_question(tag)
 	return {
 		type = "noul",
-		instructions = `Should this saved item be tagged "{tag}"?`,
-		criteria = {
-			true_description = `"{tag}" describes a main subject or purpose of the item`,
-			false_description = `"{tag}" is unrelated to the item or only mentioned in passing`,
+		instructions = `Is "{tag}" a main subject of this saved item's content (ignoring the app, browser, or website UI it was captured from)?`,
+		criteria = TAG_DESCRIPTIONS[tag] or {
+			true_description = `The core topic or purpose of the saved content itself is about "{tag}"`,
+			false_description = `"{tag}" is unrelated, only mentioned in passing, or only describes the container/platform (such as a browser or screenshot frame)`,
 		},
 	}
 end
@@ -225,7 +308,7 @@ local function build_questions(tags, collections)
 			"kind"
 		),
 		category = choice_question(
-			"Which category is this item mainly about?",
+			"Which category fits the subject matter of this item's content best, ignoring the app, browser, or website it was captured from?",
 			unique_labels(mimir.config.categories),
 			CATEGORY_DESCRIPTIONS,
 			"category"

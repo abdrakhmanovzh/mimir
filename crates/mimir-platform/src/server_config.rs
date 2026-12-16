@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -13,13 +14,29 @@ use crate::profile::write_atomically;
 pub const DEFAULT_AI_PROTOCOL: &str = "systemone";
 pub const DEFAULT_AI_BASE_URL: &str = "https://api.typesafe.ai/v1";
 pub const DEFAULT_AI_MODEL: &str = "jev-latest";
+pub const DEFAULT_AI_CATEGORIES: &[&str] = &[
+    "engineering",
+    "research",
+    "design",
+    "finance",
+    "personal",
+    "reference",
+    "work",
+    "other",
+];
+pub const DEFAULT_AI_TAGS: &[&str] = &[
+    "rust", "ai", "web", "linux", "docs", "tutorial", "tool", "idea", "quote", "bug", "receipt",
+    "todo", "design", "reading", "security", "database", "cli", "api", "ui", "video",
+];
+pub const DEFAULT_AI_TAG_THRESHOLD: f64 = 0.80;
 
 const SERVER_CONFIG_FILENAME: &str = "mimir.toml";
 const CLASSIFIER_PLUGIN: &str = "classifier-system1";
 const EXTRACTOR_PLUGIN: &str = "extractor-web";
 const DEFAULT_AUTH_PLUGIN: &str = "auth-none";
+const MAX_AI_CATEGORIES: usize = 255;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 pub struct AiClassifierSettings {
     pub enabled: bool,
     pub protocol: String,
@@ -27,6 +44,9 @@ pub struct AiClassifierSettings {
     pub model: String,
     pub api_key: Option<String>,
     pub api_key_env: Option<String>,
+    pub categories: Vec<String>,
+    pub tags: Vec<String>,
+    pub tag_threshold: f64,
 }
 
 impl Default for AiClassifierSettings {
@@ -38,6 +58,9 @@ impl Default for AiClassifierSettings {
             model: DEFAULT_AI_MODEL.to_string(),
             api_key: None,
             api_key_env: None,
+            categories: normalize_labels(DEFAULT_AI_CATEGORIES),
+            tags: normalize_labels(DEFAULT_AI_TAGS),
+            tag_threshold: DEFAULT_AI_TAG_THRESHOLD,
         }
     }
 }
@@ -51,6 +74,9 @@ impl fmt::Debug for AiClassifierSettings {
             .field("model", &self.model)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .field("api_key_env", &self.api_key_env)
+            .field("categories", &self.categories)
+            .field("tags", &self.tags)
+            .field("tag_threshold", &self.tag_threshold)
             .finish()
     }
 }
@@ -64,8 +90,32 @@ impl AiClassifierSettings {
                 return Err(format!("ai {name} must not be empty"));
             }
         }
+        if self.categories.is_empty() {
+            return Err("ai categories must not be empty".to_string());
+        }
+        if self.categories.len() > MAX_AI_CATEGORIES {
+            return Err(format!(
+                "ai categories must not list more than {MAX_AI_CATEGORIES} names"
+            ));
+        }
+        if !is_probability(self.tag_threshold) {
+            return Err(format!(
+                "ai tag_threshold must be a number from 0 to 1, got {}",
+                self.tag_threshold
+            ));
+        }
         Ok(())
     }
+}
+
+#[must_use]
+pub fn normalize_labels(labels: impl IntoIterator<Item = impl AsRef<str>>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    labels
+        .into_iter()
+        .map(|label| label.as_ref().trim().to_lowercase())
+        .filter(|label| !label.is_empty() && seen.insert(label.clone()))
+        .collect()
 }
 
 #[must_use]
@@ -92,6 +142,14 @@ pub fn load_ai_settings(path: &Path) -> PlatformResult<AiClassifierSettings> {
         .and_then(Value::as_array)
         .is_some_and(|enabled| lists(enabled, CLASSIFIER_PLUGIN));
 
+    let invalid = |message: String| invalid_config(path, message);
+    let labels = |name: &str, default: Vec<String>| {
+        config
+            .and_then(|config| config.get(name))
+            .map_or(Ok(default), |value| read_labels(name, value))
+            .map_err(invalid)
+    };
+
     let defaults = AiClassifierSettings::default();
     Ok(AiClassifierSettings {
         enabled,
@@ -100,18 +158,26 @@ pub fn load_ai_settings(path: &Path) -> PlatformResult<AiClassifierSettings> {
         model: setting("model").unwrap_or(defaults.model),
         api_key: setting("api_key"),
         api_key_env: setting("api_key_env"),
+        categories: labels("categories", defaults.categories)?,
+        tags: labels("tags", defaults.tags)?,
+        tag_threshold: config
+            .and_then(|config| config.get("tag_threshold"))
+            .map_or(Ok(defaults.tag_threshold), read_tag_threshold)
+            .map_err(invalid)?,
     })
 }
 
 pub fn save_ai_settings(path: &Path, settings: &AiClassifierSettings) -> PlatformResult<()> {
-    let invalid = |message: String| PlatformError::ServerConfig {
-        path: path.to_path_buf(),
-        message,
+    let invalid = |message: String| invalid_config(path, message);
+    let settings = AiClassifierSettings {
+        categories: normalize_labels(&settings.categories),
+        tags: normalize_labels(&settings.tags),
+        ..settings.clone()
     };
     settings.validate().map_err(invalid)?;
 
     let mut table = read_table(path)?;
-    apply(&mut table, settings).map_err(invalid)?;
+    apply(&mut table, &settings).map_err(invalid)?;
     let raw = toml::to_string_pretty(&table).map_err(|err| invalid(err.to_string()))?;
     write_atomically(path, raw.as_bytes()).map_err(PlatformError::io(format!(
         "failed to save {}",
@@ -119,14 +185,41 @@ pub fn save_ai_settings(path: &Path, settings: &AiClassifierSettings) -> Platfor
     )))
 }
 
+fn invalid_config(path: &Path, message: String) -> PlatformError {
+    PlatformError::ServerConfig {
+        path: path.to_path_buf(),
+        message,
+    }
+}
+
+fn read_labels(name: &str, value: &Value) -> Result<Vec<String>, String> {
+    value
+        .as_array()
+        .and_then(|labels| labels.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+        .map(normalize_labels)
+        .ok_or_else(|| format!("{CLASSIFIER_PLUGIN} {name} must be an array of strings"))
+}
+
+fn read_tag_threshold(value: &Value) -> Result<f64, String> {
+    let threshold = match value {
+        Value::Float(threshold) => Some(*threshold),
+        Value::Integer(threshold) => i32::try_from(*threshold).ok().map(f64::from),
+        _ => None,
+    };
+    threshold
+        .filter(|threshold| is_probability(*threshold))
+        .ok_or_else(|| format!("{CLASSIFIER_PLUGIN} tag_threshold must be a number from 0 to 1"))
+}
+
+fn is_probability(value: f64) -> bool {
+    (0.0..=1.0).contains(&value)
+}
+
 fn read_table(path: &Path) -> PlatformResult<Table> {
     match fs::read_to_string(path) {
         Ok(raw) => raw
             .parse()
-            .map_err(|err: toml::de::Error| PlatformError::ServerConfig {
-                path: path.to_path_buf(),
-                message: err.message().to_string(),
-            }),
+            .map_err(|err: toml::de::Error| invalid_config(path, err.message().to_string())),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Table::new()),
         Err(source) => Err(PlatformError::Io {
             context: format!("failed to read {}", path.display()),
@@ -172,6 +265,9 @@ fn apply(table: &mut Table, settings: &AiClassifierSettings) -> Result<(), Strin
             None => config.remove(name),
         };
     }
+    config.insert("categories".into(), settings.categories.clone().into());
+    config.insert("tags".into(), settings.tags.clone().into());
+    config.insert("tag_threshold".into(), settings.tag_threshold.into());
     Ok(())
 }
 

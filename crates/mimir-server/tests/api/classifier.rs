@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
@@ -21,6 +21,8 @@ use crate::common::{Part, TestApp, TestAppBuilder, detail, id_of, sample_png};
 const CLASSIFIER: &str = "classifier-system1";
 const EXTRACTOR: &str = "extractor-web";
 const IMPROBABLE: f64 = 0.01;
+const GENERIC_TAG_DESCRIPTION: &str =
+    "The core topic or purpose of the saved content itself is about";
 
 enum Reply {
     Decide(Value),
@@ -238,10 +240,10 @@ async fn extracted_article_is_decided_in_one_call_and_filed_into_matching_collec
     )
     .await;
     let probabilities = [
-        ("tag:docs".to_string(), 0.65),
-        ("tag:ai".to_string(), 0.7),
+        ("tag:docs".to_string(), 0.8),
+        ("tag:ai".to_string(), 0.85),
         ("tag:reading".to_string(), 0.95),
-        ("tag:cli".to_string(), 0.64),
+        ("tag:cli".to_string(), 0.79),
         (format!("collection:{ice}"), 0.75),
         (format!("collection:{recipes}"), 0.74),
     ];
@@ -296,7 +298,7 @@ async fn extracted_article_is_decided_in_one_call_and_filed_into_matching_collec
             &json!("jev-latest"),
             &json!("systemone"),
             &json!(0.875),
-            &json!(0.64),
+            &json!(0.79),
             24,
         )
     );
@@ -327,6 +329,34 @@ async fn extracted_article_is_decided_in_one_call_and_filed_into_matching_collec
         .await
         .json();
     assert_eq!(found.items, [item.summary]);
+}
+
+#[tokio::test]
+async fn default_tags_are_described_by_subject_rather_than_by_container() {
+    let upstream = Upstream::start().await;
+    let app = upstream.app(&json!({})).build().await;
+    upstream.reply_with([Reply::Decide(decision("note", "work"))]);
+    capture(&app, json!({ "raw_text": "a note" })).await;
+    let call = only_call(&upstream);
+
+    for (tag, subject, container) in [
+        ("ui", "user interfaces", "merely a screenshot of an app"),
+        ("web", "web development", "merely came from a website"),
+    ] {
+        let criteria = &call.body["questions"][format!("tag:{tag}")]["criteria"];
+        let described =
+            |key: &str, text: &str| criteria[key].as_str().is_some_and(|it| it.contains(text));
+        assert!(described("true_description", subject), "{criteria}");
+        assert!(described("false_description", container), "{criteria}");
+    }
+    let described_tags: HashSet<&str> = call
+        .question_ids()
+        .into_iter()
+        .filter(|id| id.starts_with("tag:"))
+        .filter_map(|id| call.body["questions"][id]["criteria"]["true_description"].as_str())
+        .filter(|description| !description.starts_with(GENERIC_TAG_DESCRIPTION))
+        .collect();
+    assert_eq!(described_tags.len(), 20);
 }
 
 #[tokio::test]
@@ -434,6 +464,8 @@ async fn config_overrides_shape_the_questions_and_the_accepted_tags() {
     assert!(input.ends_with('é'));
     assert_eq!(call.question_ids().len(), 12);
     assert_eq!(call.options("detected_kind"), ["poem", "recipe"]);
+    let custom = &call.body["questions"]["tag:tea"]["criteria"]["true_description"];
+    assert_eq!(custom, &format!("{GENERIC_TAG_DESCRIPTION} \"tea\""));
 
     let record = enrichment(&item, CLASSIFIER);
     assert_eq!(
