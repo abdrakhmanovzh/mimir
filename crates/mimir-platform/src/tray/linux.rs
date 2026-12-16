@@ -70,7 +70,7 @@ impl Tray for MimirTray {
     }
 
     fn icon_name(&self) -> String {
-        APP_ID.into()
+        String::new()
     }
 
     fn icon_pixmap(&self) -> Vec<Icon> {
