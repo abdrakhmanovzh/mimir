@@ -173,10 +173,10 @@ impl TextInput {
         self.buffer.text()
     }
 
-    pub fn reset(&mut self, cx: &mut Context<Self>) {
-        self.buffer = TextBuffer::new("", self.buffer.is_multiline());
+    pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.buffer = TextBuffer::new(text, self.buffer.is_multiline());
         self.layout = None;
-        cx.emit(InputEvent::Edited(String::new()));
+        cx.emit(InputEvent::Edited(self.buffer.text().to_string()));
         cx.notify();
     }
 

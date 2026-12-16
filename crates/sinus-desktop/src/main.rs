@@ -4,6 +4,8 @@ use std::sync::Arc;
 use sinus_desktop::cli::{Action, Invocation, LaunchOptions, USAGE, parse_args};
 use sinus_desktop::error::{DesktopError, DesktopResult};
 use sinus_desktop::instance::{Wake, wake};
+use sinus_desktop::palette::palette;
+use sinus_desktop::plugins::ClientPlugins;
 use sinus_desktop::profile::ProfileStore;
 use sinus_desktop::recall::recall;
 use sinus_desktop::services::{Services, WindowCommand, WindowRequests};
@@ -58,9 +60,18 @@ fn run(options: LaunchOptions) -> DesktopResult<()> {
 
     let profiles = ProfileStore::load(options.config, options.profile)?;
     let clipboard: Arc<dyn Clipboard> = Arc::new(SystemClipboard);
-    let (handle, driver) = recall(Arc::clone(&clipboard));
+    let plugins = ClientPlugins::load(profiles.plugins());
+    let startup_warning = plugins.startup_warning();
+    let (recall, recall_driver) = recall(Arc::clone(&clipboard), plugins.clone());
+    let (palette, palette_driver) = palette(Arc::clone(&clipboard), plugins);
     let (requests, inbox) = WindowRequests::channel();
-    let services = match Services::start(&socket, profiles, driver, requests.clone()) {
+    let services = match Services::start(
+        &socket,
+        profiles,
+        recall_driver,
+        palette_driver,
+        requests.clone(),
+    ) {
         Ok(services) => services,
         Err(err) => {
             let woken = wake_runtime.block_on(wake(&socket, options.action));
@@ -77,7 +88,9 @@ fn run(options: LaunchOptions) -> DesktopResult<()> {
             Action::CaptureScreenshot => WindowCommand::CaptureScreenshot,
             Action::Toggle | Action::Show | Action::Hide | Action::Quit => WindowCommand::Show,
         },
-        recall: handle,
+        recall,
+        palette,
+        startup_warning,
         profiles: services.profiles(),
         sources: services.capture_sources(clipboard, Arc::new(SystemScreenshot)),
         requests,

@@ -3,6 +3,8 @@ use std::sync::Arc;
 use sinus_desktop::cli::Action;
 use sinus_desktop::error::DesktopError;
 use sinus_desktop::instance::{Wake, wake};
+use sinus_desktop::palette::palette;
+use sinus_desktop::plugins::ClientPlugins;
 use sinus_desktop::profile::ProfileStore;
 use sinus_desktop::recall::recall;
 use sinus_desktop::services::{Services, WindowCommand, WindowRequests};
@@ -37,9 +39,12 @@ fn running_instance_receives_commands_until_its_services_stop() {
     )
     .unwrap();
     let profiles = ProfileStore::load(Some(config), None).unwrap();
-    let (_recall, driver) = recall(Arc::new(FakeClipboard::default()));
+    let clipboard = Arc::new(FakeClipboard::default());
+    let (_recall, recall) = recall(Arc::clone(&clipboard) as _, ClientPlugins::default());
+    let (_palette, palette) = palette(clipboard, ClientPlugins::default());
     let (requests, mut inbox) = WindowRequests::channel();
-    let services = Services::start(&socket, profiles, driver, requests).unwrap();
+    let services =
+        Services::start_without_tray(&socket, profiles, recall, palette, requests).unwrap();
     let runtime = tokio::runtime::Runtime::new().unwrap();
 
     runtime.block_on(async {

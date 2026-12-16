@@ -5,6 +5,7 @@ use gpui::{
     AnyElement, App, Div, FontWeight, Image, ObjectFit, ScrollHandle, SharedString, StyledImage,
     Window, div, img, prelude::*, px, rgb,
 };
+use sinus_plugin_rt::{PluginPreview, PreviewBlock, PreviewKeyValue, PreviewTone};
 use sinus_protocol::{ItemDetail, ItemSummary};
 
 use super::results::{banner, centered, kind_badge, pill, status_pill, tag_pill};
@@ -14,6 +15,7 @@ use crate::recall::{Loadable, RecallState};
 
 const MAX_DECODED_IMAGES: usize = 8;
 const IMAGE_HEIGHT: f32 = 260.;
+const KEY_COLUMN_WIDTH: f32 = 140.;
 
 #[derive(Default)]
 pub struct RecentImages(VecDeque<Arc<Image>>);
@@ -55,13 +57,17 @@ pub fn render(
         Loadable::Empty | Loadable::Loading | Loadable::Failed(_) => None,
     };
     let item = detail.map_or(item, |detail| &detail.summary);
+    let custom = state.custom_preview.as_deref();
+    let title = custom
+        .and_then(|custom| presentation::present(custom.preview.title.as_deref()))
+        .map_or_else(|| presentation::title(item), presentation::headline);
 
     let content = div()
         .flex()
         .flex_col()
         .gap_4()
         .p_5()
-        .child(header(item))
+        .child(header(item, title))
         .children(match &state.detail {
             Loadable::Failed(error) => Some(banner(theme::DANGER, error.clone().into())),
             _ => None,
@@ -71,11 +77,15 @@ pub fn render(
                 .into_iter()
                 .flat_map(presentation::enrichment_errors)
                 .map(|error| banner(theme::DANGER, error.into())),
-        )
-        .children(image(&state.preview))
-        .children(text_section("Summary", item.resolved_summary.as_deref()))
-        .children(text_section("Note", item.user_note.as_deref()))
-        .children(detail.and_then(|detail| body(detail, mono)));
+        );
+    let content = match custom {
+        Some(custom) => content.child(plugin_blocks(custom, mono)),
+        None => content
+            .children(image(&state.preview))
+            .children(text_section("Summary", item.resolved_summary.as_deref()))
+            .children(text_section("Note", item.user_note.as_deref()))
+            .children(detail.and_then(|detail| body(detail, mono))),
+    };
 
     Some(
         div()
@@ -89,7 +99,97 @@ pub fn render(
     )
 }
 
-fn header(item: &ItemSummary) -> Div {
+fn plugin_blocks(custom: &PluginPreview, mono: &SharedString) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .child(pill(theme::TEXT_FAINT, custom.plugin_id.clone())),
+        )
+        .children(
+            custom
+                .preview
+                .blocks
+                .iter()
+                .map(|block| plugin_block(block, mono)),
+        )
+}
+
+fn plugin_block(block: &PreviewBlock, mono: &SharedString) -> Div {
+    match block {
+        PreviewBlock::Heading { text } => div()
+            .text_size(px(15.))
+            .line_height(px(22.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(text.clone()),
+        PreviewBlock::Text { text } => div()
+            .line_height(px(20.))
+            .text_color(rgb(theme::TEXT_MUTED))
+            .child(text.clone()),
+        PreviewBlock::Code { language, text } => code_card(mono)
+            .children(presentation::present(language.as_deref()).map(|language| {
+                div()
+                    .pb_1()
+                    .text_size(px(11.))
+                    .text_color(rgb(theme::TEXT_FAINT))
+                    .child(presentation::headline(language))
+            }))
+            .child(text.clone()),
+        PreviewBlock::KeyValue { pairs } => div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .children(pairs.iter().map(key_value_row)),
+        PreviewBlock::Badge { label, tone } => div().flex().child(
+            pill(tone_color(*tone), label.clone())
+                .max_w_full()
+                .truncate(),
+        ),
+        PreviewBlock::Divider => div().h(px(1.)).w_full().bg(rgb(theme::BORDER)),
+    }
+}
+
+fn key_value_row(pair: &PreviewKeyValue) -> Div {
+    div()
+        .flex()
+        .gap_3()
+        .line_height(px(20.))
+        .child(
+            div()
+                .flex_none()
+                .w(px(KEY_COLUMN_WIDTH))
+                .truncate()
+                .text_color(rgb(theme::TEXT_FAINT))
+                .child(pair.key.clone()),
+        )
+        .child(div().flex_1().min_w_0().child(pair.value.clone()))
+}
+
+fn tone_color(tone: Option<PreviewTone>) -> u32 {
+    match tone.unwrap_or(PreviewTone::Neutral) {
+        PreviewTone::Neutral => theme::TEXT_MUTED,
+        PreviewTone::Accent => theme::ACCENT,
+        PreviewTone::Success => theme::SUCCESS,
+        PreviewTone::Warning => theme::WARNING,
+        PreviewTone::Danger => theme::DANGER,
+    }
+}
+
+fn code_card(mono: &SharedString) -> Div {
+    div()
+        .line_height(px(20.))
+        .p_3()
+        .rounded(px(8.))
+        .bg(rgb(theme::SURFACE))
+        .font_family(mono.clone())
+        .text_size(px(12.))
+        .text_color(rgb(theme::TEXT))
+}
+
+fn header(item: &ItemSummary, title: String) -> Div {
     let tags = presentation::tags(item);
     div()
         .flex()
@@ -101,7 +201,7 @@ fn header(item: &ItemSummary) -> Div {
                 .line_height(px(24.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .line_clamp(3)
-                .child(presentation::title(item)),
+                .child(title),
         )
         .children(item.source_url.clone().map(|url| {
             div()
@@ -182,18 +282,12 @@ fn text_section(label: &'static str, text: Option<&str>) -> Option<Div> {
 fn body(detail: &ItemDetail, mono: &SharedString) -> Option<Div> {
     let text = presentation::body(detail)?;
     let is_code = matches!(detail.summary.resolved_kind.as_str(), "snippet" | "code");
-    Some(
+    let frame = if is_code {
+        code_card(mono)
+    } else {
         div()
             .line_height(px(20.))
             .text_color(rgb(theme::TEXT_MUTED))
-            .when(is_code, |body| {
-                body.p_3()
-                    .rounded(px(8.))
-                    .bg(rgb(theme::SURFACE))
-                    .font_family(mono.clone())
-                    .text_size(px(12.))
-                    .text_color(rgb(theme::TEXT))
-            })
-            .child(text),
-    )
+    };
+    Some(frame.child(text))
 }

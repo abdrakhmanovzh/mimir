@@ -1,5 +1,6 @@
 pub mod ai;
 mod bindings;
+pub mod client_ui;
 pub mod error;
 pub mod host;
 pub mod html;
@@ -10,6 +11,10 @@ pub mod runtime;
 pub mod sdk;
 
 pub use ai::{AiPolicy, AiStructuredRequest, SchemaField, SchemaSpec};
+pub use client_ui::{
+    ClientCommand, ClientCommandAction, ClientCommandsContext, ClientPreviewOutput, PluginCommand,
+    PluginPreview, PreviewBlock, PreviewKeyValue, PreviewTone,
+};
 pub use error::{PluginError, PluginResult};
 pub use host::{
     AuthRequest, BlobData, BlobWriteRequest, DefaultHostBridge, EnrichmentOutput, HookContext,

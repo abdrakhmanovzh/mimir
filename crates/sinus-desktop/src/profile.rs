@@ -2,7 +2,8 @@ use std::path::PathBuf;
 
 use sinus_client_sdk::{ClientAuth, ClientConfig, SinusClient};
 use sinus_platform::{
-    DesktopConfig, LocalServerConfig, ProfileConfig, RemoteAuth, paths::default_desktop_config_path,
+    DesktopConfig, DesktopPluginsConfig, LocalServerConfig, ProfileConfig, RemoteAuth,
+    paths::default_desktop_config_path,
 };
 
 use crate::error::{DesktopError, DesktopResult};
@@ -43,6 +44,11 @@ impl ProfileStore {
     #[must_use]
     pub fn active(&self) -> &str {
         &self.active
+    }
+
+    #[must_use]
+    pub const fn plugins(&self) -> &DesktopPluginsConfig {
+        &self.config.plugins
     }
 
     #[must_use]

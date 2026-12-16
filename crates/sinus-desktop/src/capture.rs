@@ -26,6 +26,33 @@ pub enum CaptureDraft {
     },
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct CaptureSeed {
+    pub draft: CaptureDraft,
+    pub note: String,
+    pub tags: String,
+}
+
+impl CaptureSeed {
+    pub fn new(text: String, note: String, tags: &[String]) -> DesktopResult<Self> {
+        Ok(Self {
+            draft: CaptureDraft::from_text(text)?,
+            note,
+            tags: format_tags(tags),
+        })
+    }
+}
+
+impl From<CaptureDraft> for CaptureSeed {
+    fn from(draft: CaptureDraft) -> Self {
+        Self {
+            draft,
+            note: String::new(),
+            tags: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Capture {
     pub request: CreateItemRequest,
@@ -38,16 +65,20 @@ impl CaptureDraft {
             Some(ClipboardContent::ImagePng(png)) => Ok(Self::from_files(vec![
                 UploadFile::new(PNG_MIME, png).with_filename(CLIPBOARD_IMAGE_FILENAME),
             ])),
-            Some(ClipboardContent::Text(text)) if text.len() > MAX_TEXT_BYTES => {
-                Err(DesktopError::Capture(
-                    "the clipboard text is larger than 1 MiB, save it as a file instead".into(),
-                ))
-            }
-            Some(ClipboardContent::Text(text)) => Ok(Self::Text(
-                single_url(&text).map(str::to_string).unwrap_or(text),
-            )),
+            Some(ClipboardContent::Text(text)) => Self::from_text(text),
             None => Ok(Self::Text(String::new())),
         }
+    }
+
+    fn from_text(text: String) -> DesktopResult<Self> {
+        if text.len() > MAX_TEXT_BYTES {
+            return Err(DesktopError::Capture(
+                "the text is larger than 1 MiB, save it as a file instead".into(),
+            ));
+        }
+        Ok(Self::Text(
+            single_url(&text).map(str::to_string).unwrap_or(text),
+        ))
     }
 
     pub async fn from_screenshot(

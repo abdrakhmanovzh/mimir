@@ -2,6 +2,8 @@ pub mod capture;
 pub mod cli;
 pub mod error;
 pub mod instance;
+pub mod palette;
+pub mod plugins;
 mod presentation;
 pub mod profile;
 pub mod recall;

@@ -1,6 +1,9 @@
 use std::fs;
 
-use sinus_platform::{DesktopConfig, LocalServerConfig, PlatformError, ProfileConfig, open_url};
+use serde_json::json;
+use sinus_platform::{
+    DesktopConfig, DesktopPluginsConfig, LocalServerConfig, PlatformError, ProfileConfig, open_url,
+};
 
 #[cfg(unix)]
 mod ipc {
@@ -323,6 +326,57 @@ fn desktop_config_persists_profile_switches_and_expands_home() {
     assert_eq!(DesktopConfig::load(Some(&path)).unwrap(), config);
 }
 
+#[test]
+fn desktop_config_round_trips_plugins_and_omits_them_when_unused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("desktop.toml");
+
+    DesktopConfig::default().save(&path).unwrap();
+    let untouched = fs::read_to_string(&path).unwrap();
+    assert!(!untouched.contains("plugins"), "{untouched}");
+    assert_eq!(
+        DesktopConfig::load(Some(&path)).unwrap().plugins,
+        DesktopPluginsConfig::default()
+    );
+
+    let config = DesktopConfig::from_toml_str(
+        r#"
+        [plugins]
+        dirs = ["~/sinus-plugins", "/opt/plugins"]
+        enabled = ["quick-note"]
+
+        [plugins.config.quick-note]
+        prefix = "todo"
+        limit = 3
+        ratio = 0.5
+        tags = ["inbox", "todo"]
+        "#,
+    )
+    .unwrap();
+    let home = std::env::home_dir().unwrap();
+    assert_eq!(
+        config.plugins.dirs,
+        [home.join("sinus-plugins"), "/opt/plugins".into()]
+    );
+    assert_eq!(config.plugins.enabled, Some(vec!["quick-note".into()]));
+    assert_eq!(
+        json!(config.plugins.config["quick-note"]),
+        json!({ "prefix": "todo", "limit": 3, "ratio": 0.5, "tags": ["inbox", "todo"] })
+    );
+    config.save(&path).unwrap();
+    assert_eq!(DesktopConfig::load(Some(&path)).unwrap(), config);
+
+    let none_enabled = DesktopConfig {
+        plugins: DesktopPluginsConfig {
+            enabled: Some(vec![]),
+            ..DesktopPluginsConfig::default()
+        },
+        ..DesktopConfig::default()
+    };
+    none_enabled.save(&path).unwrap();
+    assert_eq!(DesktopConfig::load(Some(&path)).unwrap(), none_enabled);
+}
+
 #[cfg(unix)]
 #[test]
 fn desktop_config_with_secrets_is_private_and_keeps_symlinks() {
@@ -365,6 +419,7 @@ fn desktop_config_rejects_invalid_profiles() {
         "[profiles.local]\nmode = \"local_managed\"\nprot = 1",
         "[profiles.local]\nmode = \"remote\"\nbase_url = \"ftp://example.com\"",
         "[profiles.local]\nmode = \"remote\"\nbase_url = \"example.com\"",
+        "[plugins]\ndir = [\"/opt/plugins\"]",
     ];
 
     for raw in cases {

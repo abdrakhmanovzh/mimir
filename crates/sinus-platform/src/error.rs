@@ -21,6 +21,8 @@ pub enum PlatformError {
     Clipboard(String),
     #[error("screenshot error: {0}")]
     Screenshot(String),
+    #[error("system tray error: {0}")]
+    Tray(String),
     #[error("cancelled by user")]
     Cancelled,
     #[error("failed to start sinus-server: {0}")]

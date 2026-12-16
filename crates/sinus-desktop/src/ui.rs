@@ -1,5 +1,6 @@
 mod capture_form;
 mod collections;
+mod commands;
 mod edit_form;
 mod footer;
 mod form;

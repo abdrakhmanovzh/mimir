@@ -2,6 +2,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use sinus_desktop::error::DesktopError;
+use sinus_desktop::palette::palette;
+use sinus_desktop::plugins::ClientPlugins;
 use sinus_desktop::profile::ProfileStore;
 use sinus_desktop::recall::{ConnectionStatus, Loadable, RecallCommand, RecallHandle, recall};
 use sinus_desktop::services::{Services, SwitchOutcome, WindowRequests};
@@ -63,10 +65,13 @@ impl Desktop {
     fn launch(&self, requested: Option<&str>) -> (Services, RecallHandle) {
         let profiles =
             ProfileStore::load(Some(self.config_path()), requested.map(str::to_string)).unwrap();
-        let (recall, driver) = recall(Arc::new(FakeClipboard::default()));
+        let clipboard = Arc::new(FakeClipboard::default());
+        let (recall, driver) = recall(Arc::clone(&clipboard) as _, ClientPlugins::default());
+        let (_, palette) = palette(clipboard, ClientPlugins::default());
         let (requests, _) = WindowRequests::channel();
         let socket = self.dir.path().join("ipc.sock");
-        let services = Services::start(&socket, profiles, driver, requests).unwrap();
+        let services =
+            Services::start_without_tray(&socket, profiles, driver, palette, requests).unwrap();
         (services, recall)
     }
 }

@@ -25,6 +25,7 @@ rustix = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { workspace = true }
+ksni = { workspace = true }
 wl-clipboard-rs = { workspace = true }
 
 [dev-dependencies]

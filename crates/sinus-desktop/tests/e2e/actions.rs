@@ -3,26 +3,14 @@ use std::sync::Arc;
 use image::{GenericImageView, ImageFormat};
 use sinus_client_sdk::UploadFile;
 use sinus_desktop::capture::edit_request;
-use sinus_desktop::recall::{Loadable, RecallCommand, RecallHandle, Tone};
+use sinus_desktop::recall::{Loadable, RecallCommand, Tone};
 use sinus_platform::ClipboardContent;
 use sinus_protocol::{ItemStatus, PatchField};
 
 use crate::common::{
-    FakeClipboard, LiveServer, encoded_image, start_recall, start_recall_with, wait_for,
+    FakeClipboard, LiveServer, encoded_image, select, start_recall, start_recall_with, wait_for,
     wait_for_toast,
 };
-
-async fn select(recall: &RecallHandle, id: &str) {
-    wait_for(recall, |state| state.items.iter().any(|item| item.id == id)).await;
-    recall.send(RecallCommand::Select(id.to_string()));
-    wait_for(recall, |state| {
-        state
-            .detail
-            .ready()
-            .is_some_and(|detail| detail.summary.id == id)
-    })
-    .await;
-}
 
 #[tokio::test]
 async fn copy_writes_text_or_a_png_image_to_the_clipboard() {
