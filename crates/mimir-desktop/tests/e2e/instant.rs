@@ -10,7 +10,7 @@ use mimir_client_sdk::Bytes;
 use mimir_desktop::cli::Action;
 use mimir_desktop::instance::{Wake, wake};
 use mimir_desktop::profile::ProfileStore;
-use mimir_desktop::services::{CaptureDevices, InstantCapture, WindowCommand, WindowRequest};
+use mimir_desktop::services::{CaptureDevices, InstantCapture};
 use mimir_platform::{
     Clipboard, ClipboardContent, PlatformError, PlatformResult, ScreenshotCapturer,
 };
@@ -64,14 +64,11 @@ async fn next_notice(notices: &mut UnboundedReceiver<(String, String)>) -> (Stri
     timeout(LIMIT, notices.recv()).await.unwrap().unwrap()
 }
 
-async fn select_region(socket: &Path, windows: &mut UnboundedReceiver<WindowRequest>) {
+async fn select_region(socket: &Path) {
     assert_eq!(
         wake(socket, Action::CaptureScreenshot).await.unwrap(),
         Wake::Delivered
     );
-    let request = timeout(LIMIT, windows.recv()).await.unwrap().unwrap();
-    assert_eq!(request.command, WindowCommand::Hide);
-    request.complete(Ok(()));
 }
 
 async fn newest(server: &LiveServer) -> ItemDetail {
@@ -140,9 +137,9 @@ fn instant_captures_are_saved_and_announced_without_opening_a_window() {
             TryRecvError::Empty
         );
 
-        select_region(&socket, &mut launched.windows).await;
+        select_region(&socket).await;
         screens.wait_for_remaining(3).await;
-        select_region(&socket, &mut launched.windows).await;
+        select_region(&socket).await;
         assert_eq!(
             next_notice(&mut notices).await,
             notice("Saved screenshot", "")
@@ -153,7 +150,7 @@ fn instant_captures_are_saved_and_announced_without_opening_a_window() {
             Some("screenshot.png")
         );
 
-        select_region(&socket, &mut launched.windows).await;
+        select_region(&socket).await;
         screens.wait_for_remaining(1).await;
         clipboard.write_text(" \n").await.unwrap();
         capture().await;
@@ -162,7 +159,7 @@ fn instant_captures_are_saved_and_announced_without_opening_a_window() {
             notice("Nothing to save", "The clipboard is empty")
         );
 
-        select_region(&socket, &mut launched.windows).await;
+        select_region(&socket).await;
         assert_eq!(
             next_notice(&mut notices).await,
             notice(

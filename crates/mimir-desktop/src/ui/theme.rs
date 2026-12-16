@@ -1,17 +1,20 @@
 use gpui::{App, SharedString};
 
-pub const BACKGROUND: u32 = 0x0016_171b;
-pub const SURFACE: u32 = 0x001e_2025;
-pub const SELECTED: u32 = 0x002a_2d35;
-pub const HOVERED: u32 = 0x0021_2329;
-pub const BORDER: u32 = 0x002e_3138;
-pub const TEXT: u32 = 0x00ec_edf0;
-pub const TEXT_MUTED: u32 = 0x009b_a0aa;
-pub const TEXT_FAINT: u32 = 0x006c_717c;
-pub const ACCENT: u32 = 0x007a_a2f7;
-pub const SUCCESS: u32 = 0x0073_c991;
-pub const WARNING: u32 = 0x00e0_af68;
-pub const DANGER: u32 = 0x00f0_7178;
+pub const BACKGROUND: u32 = 0x000e_1113;
+pub const SURFACE: u32 = 0x0015_191c;
+pub const RAISED: u32 = 0x001c_2125;
+pub const SELECTED: u32 = RAISED;
+pub const HOVERED: u32 = SURFACE;
+pub const BORDER: u32 = 0x0027_2d31;
+pub const TEXT: u32 = 0x00e8_e3d8;
+pub const TEXT_MUTED: u32 = 0x00a2_9e94;
+pub const TEXT_FAINT: u32 = 0x008c_897f;
+pub const BRONZE: u32 = 0x00d4_a254;
+pub const TEAL: u32 = 0x006f_b3ae;
+pub const ACCENT: u32 = BRONZE;
+pub const SUCCESS: u32 = TEAL;
+pub const WARNING: u32 = BRONZE;
+pub const DANGER: u32 = 0x00d9_776a;
 
 const SANS_FAMILIES: [&str; 7] = [
     "Inter",
@@ -53,17 +56,5 @@ impl Fonts {
             sans: pick(SANS_FAMILIES),
             mono: pick(MONO_FAMILIES),
         }
-    }
-}
-
-pub fn kind_color(kind: &str) -> u32 {
-    match kind {
-        "article" | "webpage" => ACCENT,
-        "image" => 0x00bb_9af7,
-        "screenshot" => 0x007d_cfff,
-        "snippet" | "code" => SUCCESS,
-        "note" => WARNING,
-        "link" => 0x0073_daca,
-        _ => TEXT_MUTED,
     }
 }

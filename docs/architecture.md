@@ -4,7 +4,7 @@ Mimir is a self-hostable, extendable personal capture vault for saving anything 
 
 ## 1. Design Principles
 
-1. **OS-level capture first**: The primary client is a native GPU-rendered desktop launcher (Raycast-style overlay) built in Rust with GPUI—no Electron, no WebView wrappers.
+1. **OS-level capture first**: The primary client is a native GPU-rendered desktop app in a normal resizable, tileable window, built in Rust with GPUI—no Electron, no WebView wrappers.
 2. **Strict server/client decoupling**: The desktop client and server never share internal state or database access. Everything communicates through a versioned HTTP/SSE protocol (`mimir-protocol` + `mimir-client-sdk`), so anyone can fork the client or build new ones (TUI, mobile, web, CLI).
 3. **Small fixed primitives, infinite semantic types**: Core stores only three raw input primitives—URL, text, and binary blobs. Semantic kinds (`article`, `image`, `screenshot`, `arxiv-paper`, etc.) are open strings owned by plugins.
 4. **Everything policy-driven is a plugin**: Authentication, content extraction, System 1 AI classification, archival, and custom UI previews are Luau plugins. Cloning and running Mimir defaults to zero-auth local mode (`auth-none`).
@@ -516,12 +516,12 @@ All endpoints are mounted under `/v1` and speak JSON (with multipart/binary stre
 ### Launcher UX Flows (GPUI)
 
 - **Start (`mimir start`)**: Starts the launcher in the tray without opening its window, e.g. from the desktop's autostart. It does nothing when the launcher is already running.
-- **Summon (`mimir toggle`)**: Opens centered Raycast-style command/search bar immediately (<30ms wake).
+- **Summon (`mimir toggle`)**: Opens the window, focuses it when it is open but unfocused, and closes it to the tray when it is focused. Ctrl+W also closes it to the tray; Esc only steps back inside the window.
 - **Capture Mode**:
   - Paste URL/text/image directly into the bar → Enter saves immediately and dismisses.
   - `mimir capture`, `mimir capture-screenshot`, and the tray menu save instantly in the background and confirm with a desktop notification; the launcher never opens.
-  - `--note`, or the shortcuts inside the bar, open the form instead → optional 1-line note/tag → Enter saves.
-  - Drag & drop any file onto the overlay → saves as blob item.
+  - `--note`, or the shortcuts inside the bar, open the form instead → optional 1-line note/tag → Enter saves. The form opens inside the window when it is already open, and as a small overlay otherwise.
+  - Drag & drop any file onto the window → saves as blob item.
 - **Recall Mode**:
   - Type to live-search (`kind:screenshot rust`, free text, tags).
   - Split preview pane renders native GPUI views: GPU-decoded images/screenshots, formatted readable articles, syntax-aware snippets, metadata badges, and live enrichment status via SSE.
@@ -605,7 +605,7 @@ Each phase delivers complete, tested modules rather than shallow prototypes:
   - Complete `extractor-web` and `classifier-system1` Luau plugins, structured search query parser, and `docs/plugins.md` agent authoring guide.
   - Verified against real URLs (direct images, articles, non-HTML files) and mock System 1 decision endpoints.
 - **Phase 3 — Native GPUI Desktop Launcher**
-  - `mimir-platform` (global shortcuts, IPC wake CLI, region screenshots, clipboard, tray) and `mimir-desktop` (GPUI overlay, capture flows, live search, rich native previews, local managed server + remote profile switching, client-side Luau plugin hooks).
+  - `mimir-platform` (global shortcuts, IPC wake CLI, region screenshots, clipboard, tray) and `mimir-desktop` (GPUI window, capture flows, live search, rich native previews, local managed server + remote profile switching, client-side Luau plugin hooks).
 - **Phase 4 — Personal Self-Hosting Polish, Web App & Power Plugins**
   - **No-TOML desktop UX**: manage profiles (add/edit/remove/test connection) and settings directly in the GPUI app and via `mimir profile ...` CLI commands (`desktop.toml` remains internal storage).
   - **No-TOML AI setup**: `mimir ai ...` and the launcher's `AI Classifier Settings` edit the endpoint, key, categories, tags, and tag threshold in the local managed server's `~/.config/mimir/mimir.toml` and restart it. Local profiles without a `config_path` use that file automatically.

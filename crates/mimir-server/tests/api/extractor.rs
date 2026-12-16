@@ -302,7 +302,7 @@ async fn article_url_is_extracted_previewed_and_searchable() {
         item.summary.resolved_summary.as_deref(),
         Some("Measuring ice from orbit")
     );
-    assert_webp_preview(&app, &item, 512, 256).await;
+    assert_webp_preview(&app, &item, 768, 384).await;
     let data = &enrichment(&item).data;
     assert_eq!(
         (
@@ -343,12 +343,12 @@ async fn image_urls_and_uploaded_screenshots_get_previews() {
 
     let linked = capture_url(&app, &web.url("/media/My%20Diagram.png")).await;
     assert_ready(&linked, "image", "My Diagram.png");
-    assert_webp_preview(&app, &linked, 256, 512).await;
+    assert_webp_preview(&app, &linked, 384, 768).await;
 
     let png = sample_png(1024, 512);
     let uploaded = upload(&app, "Screenshot-2026.png", "image/png", &png).await;
     assert_ready(&uploaded, "screenshot", "Screenshot-2026.png");
-    assert_webp_preview(&app, &uploaded, 512, 256).await;
+    assert_webp_preview(&app, &uploaded, 768, 384).await;
 
     let untyped = upload(&app, "photo", "application/octet-stream", &png).await;
     assert_ready(&untyped, "image", "photo");
@@ -516,7 +516,7 @@ async fn social_links_are_extracted_through_oembed() {
     ] {
         let video = capture_url(&app, url).await;
         assert_ready(&video, "video", "Quokka documentary");
-        assert_webp_preview(&app, &video, 512, 256).await;
+        assert_webp_preview(&app, &video, 768, 384).await;
         assert_eq!(
             video.summary.resolved_summary.as_deref(),
             Some("Video by Island Films on YouTube")

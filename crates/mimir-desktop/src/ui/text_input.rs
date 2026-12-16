@@ -15,7 +15,7 @@ use super::theme;
 const KEY_CONTEXT: &str = "TextInput";
 const MULTILINE_KEY_CONTEXT: &str = "TextInput multiline";
 const CURSOR_WIDTH: Pixels = px(2.);
-const SELECTION_COLOR: u32 = 0x7aa2_f74d;
+const SELECTION_COLOR: u32 = 0xd4a2_544d;
 const MASK: &str = "•";
 
 actions!(
@@ -44,7 +44,7 @@ pub fn key_bindings() -> [KeyBinding; 13] {
         KeyBinding::new("backspace", Backspace, context),
         KeyBinding::new("delete", Delete, context),
         KeyBinding::new("ctrl-u", DeleteToStart, context),
-        KeyBinding::new("ctrl-w", DeleteWord, context),
+        KeyBinding::new("ctrl-backspace", DeleteWord, context),
         KeyBinding::new("end", End, context),
         KeyBinding::new("home", Home, context),
         KeyBinding::new("left", Left, context),

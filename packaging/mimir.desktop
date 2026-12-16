@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Mimir
+Comment=Personal capture and recall vault
+Exec=mimir toggle
+Icon=mimir
+Terminal=false
+Categories=Utility;Office;
+StartupWMClass=mimir

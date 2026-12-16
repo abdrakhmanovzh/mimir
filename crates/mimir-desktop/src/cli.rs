@@ -8,7 +8,7 @@ pub const USAGE: &str = "Usage: mimir [command] [options]
 
 Commands:
   start              Start the launcher in the background without showing it
-  toggle             Show the launcher, or hide it when it is visible
+  toggle             Show or focus the launcher, or hide it when it is focused
   show               Show the launcher (default)
   hide               Hide the launcher and keep it running
   capture            Save the clipboard in the background
