@@ -5667,6 +5667,7 @@ name = "sinus-plugin-rt"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "bytes",
  "html5ever",
  "image",
@@ -5698,6 +5699,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
+ "base64 0.22.1",
  "bytes",
  "image",
  "serde",

@@ -6,7 +6,8 @@ use std::time::Duration;
 use sinus_client_sdk::{ClientAuth, ClientConfig, ClientError, SinusClient};
 use sinus_platform::{
     DesktopConfig, DesktopPluginsConfig, LocalServerConfig, ProfileConfig, RemoteAuth,
-    RemoteProfileConfig, paths::default_desktop_config_path,
+    RemoteProfileConfig, default_server_config_path, paths::default_desktop_config_path,
+    profile::DEFAULT_PROFILE,
 };
 use url::Url;
 
@@ -206,6 +207,14 @@ impl ProfileStore {
         (self.active.clone(), self.get(&self.active).cloned())
     }
 
+    #[must_use]
+    pub fn active_server_config(&self) -> Option<PathBuf> {
+        match self.get(&self.active) {
+            Some(ProfileConfig::LocalManaged(local)) => Some(local.server_config_path()),
+            Some(ProfileConfig::Remote(_)) | None => None,
+        }
+    }
+
     fn latest(&self) -> DesktopResult<DesktopConfig> {
         if self.path.exists() {
             Ok(DesktopConfig::load(Some(&self.path))?)
@@ -253,6 +262,19 @@ impl ProfileStore {
 }
 
 #[must_use]
+pub fn local_server_config(profiles: &Profiles, active: &str) -> PathBuf {
+    [active, DEFAULT_PROFILE]
+        .into_iter()
+        .filter_map(|name| profiles.get(name))
+        .chain(profiles.values())
+        .find_map(|profile| match profile {
+            ProfileConfig::LocalManaged(local) => Some(local.server_config_path()),
+            ProfileConfig::Remote(_) => None,
+        })
+        .unwrap_or_else(default_server_config_path)
+}
+
+#[must_use]
 pub fn env_var(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
@@ -286,15 +308,19 @@ fn auth_summary(auth: &RemoteAuth) -> String {
 }
 
 fn display_url(profile: &ProfileConfig) -> String {
-    let base_url = profile.base_url();
-    match Url::parse(&base_url) {
+    hide_password(&profile.base_url())
+}
+
+#[must_use]
+pub fn hide_password(base_url: &str) -> String {
+    match Url::parse(base_url) {
         Ok(mut url) if url.password().is_some() => {
             if url.set_password(Some(HIDDEN_PASSWORD)).is_err() {
                 return String::new();
             }
             url.to_string()
         }
-        _ => base_url,
+        _ => base_url.to_string(),
     }
 }
 

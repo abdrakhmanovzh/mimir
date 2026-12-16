@@ -1,4 +1,5 @@
 use std::io::Cursor;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -6,9 +7,14 @@ use async_trait::async_trait;
 use image::{ImageFormat, RgbaImage};
 use sinus_client_sdk::{Bytes, ClientAuth, ClientConfig, SinusClient, UploadFile};
 use sinus_core::BlobStore;
+use sinus_desktop::palette::palette;
 use sinus_desktop::plugins::ClientPlugins;
+use sinus_desktop::profile::ProfileStore;
 use sinus_desktop::recall::{RecallCommand, RecallHandle, RecallState, recall};
-use sinus_platform::{Clipboard, ClipboardContent, PlatformResult};
+use sinus_desktop::services::{CaptureDevices, Services, WindowRequest, WindowRequests};
+use sinus_platform::{
+    Clipboard, ClipboardContent, Notifier, PlatformError, PlatformResult, ScreenshotCapturer,
+};
 use sinus_plugin_rt::{PluginRegistry, PluginTarget, RuntimeConfig};
 use sinus_protocol::{CreateItemRequest, ItemDetail};
 use sinus_server::{
@@ -17,6 +23,7 @@ use sinus_server::{
 use sinus_storage::{LocalFsBlobStore, SqliteStorage};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -54,6 +61,59 @@ impl Clipboard for FakeClipboard {
     }
 }
 
+pub struct FakeScreenshot(pub fn() -> PlatformResult<Bytes>);
+
+#[async_trait]
+impl ScreenshotCapturer for FakeScreenshot {
+    async fn capture_region(&self) -> PlatformResult<Bytes> {
+        (self.0)()
+    }
+}
+
+pub struct FakeNotifier(UnboundedSender<(String, String)>);
+
+impl FakeNotifier {
+    pub fn channel() -> (Self, UnboundedReceiver<(String, String)>) {
+        let (sender, notices) = unbounded_channel();
+        (Self(sender), notices)
+    }
+}
+
+#[async_trait]
+impl Notifier for FakeNotifier {
+    async fn notify(&self, title: &str, body: &str) {
+        let _ = self.0.send((title.to_string(), body.to_string()));
+    }
+}
+
+pub fn idle_devices() -> CaptureDevices {
+    CaptureDevices {
+        clipboard: Arc::new(FakeClipboard::default()),
+        screenshots: Arc::new(FakeScreenshot(|| Err(PlatformError::Cancelled))),
+        notifier: Arc::new(FakeNotifier::channel().0),
+    }
+}
+
+pub struct Launched {
+    pub services: Services,
+    pub recall: RecallHandle,
+    pub windows: UnboundedReceiver<WindowRequest>,
+}
+
+pub fn launch(socket: &Path, profiles: ProfileStore, devices: CaptureDevices) -> Launched {
+    let (handle, driver) = recall(Arc::clone(&devices.clipboard), ClientPlugins::default());
+    let (_, palette) = palette(Arc::clone(&devices.clipboard), ClientPlugins::default());
+    let (requests, windows) = WindowRequests::channel();
+    let recall = (handle.clone(), driver);
+    let services =
+        Services::start_without_tray(socket, profiles, recall, palette, requests, devices).unwrap();
+    Launched {
+        services,
+        recall: handle,
+        windows,
+    }
+}
+
 pub struct LiveServer {
     pub client: SinusClient,
     pub url: String,
@@ -72,6 +132,16 @@ impl LiveServer {
 
     async fn launch(token: Option<&str>) -> Self {
         let auth_plugin = token.map_or("auth-none", |_| "auth-token");
+        let enabled = vec![auth_plugin.to_string()];
+        Self::serve("127.0.0.1:0", auth_plugin, enabled, token).await
+    }
+
+    pub async fn serve(
+        bind: &str,
+        auth_plugin: &str,
+        enabled: Vec<String>,
+        token: Option<&str>,
+    ) -> Self {
         let secrets = token.map(|token| ("SINUS_API_TOKEN".to_string(), token.to_string()));
         let dir = tempfile::tempdir().unwrap();
         let database = format!("sqlite://{}", dir.path().join("sinus.db").display());
@@ -82,7 +152,7 @@ impl LiveServer {
         let registry = PluginRegistry::load(
             RuntimeConfig {
                 embedded_plugins: bundled_plugins(),
-                enabled: Some(vec![auth_plugin.to_string()]),
+                enabled: Some(enabled),
                 target: PluginTarget::Server,
                 ..RuntimeConfig::default()
             },
@@ -102,7 +172,7 @@ impl LiveServer {
         )
         .unwrap();
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = TcpListener::bind(bind).await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let router = build_router(state.clone());
         let mut shutdown = state.shutdown_receiver();

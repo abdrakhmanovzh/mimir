@@ -161,7 +161,8 @@ fn server_command(program: &Path, config: &LocalServerConfig) -> Command {
     if let Some(data_dir) = &config.data_dir {
         command.arg("--data-dir").arg(data_dir);
     }
-    if let Some(config_path) = &config.config_path {
+    let config_path = config.server_config_path();
+    if config.config_path.is_some() || config_path.is_file() {
         command.arg("--config").arg(config_path);
     }
     command

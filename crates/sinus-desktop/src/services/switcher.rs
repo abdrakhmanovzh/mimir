@@ -1,4 +1,7 @@
+use std::fs;
 use std::future::pending;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::Arc;
 
@@ -6,12 +9,12 @@ use sinus_platform::ProfileConfig;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::session::run_session;
+use super::session::{ServerOwnership, run_session};
 use super::stopped;
 use crate::error::{DesktopError, DesktopResult};
 use crate::profile::{
-    ConnectionCheck, ProfileStore, ProfileSummary, Profiles, ServerTarget, env_var, summarize,
-    test_connection,
+    ConnectionCheck, ProfileStore, ProfileSummary, Profiles, ServerTarget, env_var,
+    local_server_config, summarize, test_connection,
 };
 use crate::recall::RecallDriver;
 
@@ -39,12 +42,14 @@ enum ProfileChange {
     },
     Remove(String),
     Reload,
+    RestartServer,
 }
 
 #[derive(Debug)]
 struct Applied {
     active: String,
     has_restarted: bool,
+    is_server_outdated: bool,
     warning: Option<String>,
 }
 
@@ -76,6 +81,7 @@ impl ProfileSwitcher {
             store,
             publisher,
             requests: inbox,
+            server_settings: None,
         };
         (switcher, driver)
     }
@@ -88,6 +94,11 @@ impl ProfileSwitcher {
     #[must_use]
     pub fn get(&self, name: &str) -> Option<ProfileConfig> {
         self.profiles.borrow().get(name).cloned()
+    }
+
+    #[must_use]
+    pub fn local_server_config(&self, active: &str) -> PathBuf {
+        local_server_config(&self.profiles.borrow(), active)
     }
 
     #[must_use]
@@ -133,6 +144,11 @@ impl ProfileSwitcher {
         Ok(applied.has_restarted)
     }
 
+    pub async fn restart_managed_server(&self) -> DesktopResult<bool> {
+        let applied = self.request(ProfileChange::RestartServer).await?;
+        Ok(applied.has_restarted)
+    }
+
     pub async fn test_connection(&self, profile: ProfileConfig) -> DesktopResult<ConnectionCheck> {
         let check = self
             .runtime
@@ -157,6 +173,7 @@ pub(super) struct ProfileDriver {
     store: ProfileStore,
     publisher: watch::Sender<Arc<Profiles>>,
     requests: mpsc::UnboundedReceiver<ProfileRequest>,
+    server_settings: Option<u64>,
 }
 
 impl ProfileDriver {
@@ -168,8 +185,9 @@ impl ProfileDriver {
     ) {
         let mut stop = pin!(stopped(stop));
         loop {
+            self.server_settings = self.current_server_settings();
             let (end_session, session_stop) = watch::channel(false);
-            let ((), restart) =
+            let (ownership, restart) =
                 tokio::join!(run_session(target, &mut recall, session_stop), async {
                     let restart = tokio::select! {
                         () = stop.as_mut() => None,
@@ -184,19 +202,32 @@ impl ProfileDriver {
 
             recall.reset(self.store.active());
             target = self.store.resolve(self.store.active());
-            respond(reply, Ok(applied));
+            let outcome = if applied.is_server_outdated && ownership == ServerOwnership::Foreign {
+                Err(DesktopError::UnmanagedServer)
+            } else {
+                Ok(applied)
+            };
+            respond(reply, outcome);
         }
     }
 
     async fn next_restart(&mut self) -> (Applied, Reply) {
         while let Some(ProfileRequest { change, reply }) = self.requests.recv().await {
             let previous = self.store.running_profile();
+            let must_restart = matches!(change, ProfileChange::RestartServer);
+            let is_reload = matches!(change, ProfileChange::Reload);
             let outcome = self.apply(change);
             self.publish();
-            let has_restarted = self.store.running_profile() != previous;
+            let has_moved = self.store.running_profile() != previous;
+            let is_server_outdated = !has_moved
+                && self.store.active_server_config().is_some()
+                && (must_restart
+                    || is_reload && self.current_server_settings() != self.server_settings);
+            let has_restarted = has_moved || is_server_outdated;
             let applied = outcome.map(|warning| Applied {
                 active: self.store.active().to_string(),
                 has_restarted,
+                is_server_outdated,
                 warning,
             });
             match applied {
@@ -238,7 +269,15 @@ impl ProfileDriver {
             }
             ProfileChange::Remove(name) => self.store.remove(&name).map(|_| None),
             ProfileChange::Reload => self.store.reload().map(|_| None),
+            ProfileChange::RestartServer => Ok(None),
         }
+    }
+
+    fn current_server_settings(&self) -> Option<u64> {
+        let contents = fs::read(self.store.active_server_config()?).ok()?;
+        let mut hasher = DefaultHasher::new();
+        contents.hash(&mut hasher);
+        Some(hasher.finish())
     }
 
     fn publish(&self) {

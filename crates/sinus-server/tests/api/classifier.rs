@@ -7,11 +7,13 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Html;
 use axum::routing::{get, post};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use serde_json::{Map, Value, json};
 use sinus_protocol::{EnrichmentRecord, ItemDetail, ItemStatus, ItemSummary, Page};
 use tokio::net::TcpListener;
 
-use crate::common::{TestApp, TestAppBuilder, detail, id_of, sample_png};
+use crate::common::{Part, TestApp, TestAppBuilder, detail, id_of, sample_png};
 
 const CLASSIFIER: &str = "classifier-llm";
 const EXTRACTOR: &str = "extractor-web";
@@ -28,14 +30,18 @@ impl Call {
         self.body["response_format"]["type"].as_str().unwrap()
     }
 
-    fn message(&self, role: &str) -> &str {
+    fn content(&self, role: &str) -> &Value {
         self.body["messages"]
             .as_array()
             .unwrap()
             .iter()
             .find(|message| message["role"] == role)
-            .and_then(|message| message["content"].as_str())
+            .map(|message| &message["content"])
             .unwrap()
+    }
+
+    fn message(&self, role: &str) -> &str {
+        self.content(role).as_str().unwrap()
     }
 }
 
@@ -121,6 +127,19 @@ fn article_page() -> String {
         </head><body><article><p>The thylacine survey begins here.</p><p>{}</p></article></body></html>"#,
         "Ice cores record centuries of weather. ".repeat(20)
     )
+}
+
+async fn upload(app: &TestApp, filename: &str) -> ItemDetail {
+    let file = Part::File {
+        name: "file",
+        filename,
+        content_type: "image/png",
+        bytes: &sample_png(1200, 600),
+    };
+    let response = app.multipart("/v1/items", &[file]).await;
+    assert_eq!(response.status, StatusCode::CREATED);
+    app.run_jobs().await;
+    detail(app, &id_of(&response.value())).await
 }
 
 async fn capture(app: &TestApp, body: Value) -> ItemDetail {
@@ -318,5 +337,69 @@ async fn config_overrides_shape_the_request_and_model_output_is_sanitized() {
     assert_eq!(
         item.summary.resolved_title,
         enrichment(&item, EXTRACTOR).title
+    );
+}
+
+#[tokio::test]
+async fn screenshot_is_read_by_the_model_and_its_text_becomes_searchable() {
+    let upstream = Upstream::start().await;
+    let app = upstream
+        .app(&json!({ "api_key": "sk-vision" }))
+        .build()
+        .await;
+    let mut reading = classification();
+    reading["detected_kind"] = json!("screenshot");
+    reading["extracted_text"] = json!(" Deploy failed: quokka pipeline \n");
+    upstream.reply_with([completion(&reading.to_string())]);
+
+    let item = upload(&app, "Screenshot 1.png").await;
+
+    let calls = upstream.take_calls();
+    let content = calls[0].content("user");
+    assert_eq!(calls[0].authorization.as_deref(), Some("Bearer sk-vision"));
+    assert!(
+        content[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Screenshot 1.png")
+    );
+    assert_eq!(content[1]["type"], "image_url");
+    let url = content[1]["image_url"]["url"].as_str().unwrap();
+    let encoded = url.strip_prefix("data:image/jpeg;base64,").unwrap();
+    let decoded = STANDARD.decode(encoded).unwrap();
+    assert!(decoded.starts_with(&[0xFF, 0xD8, 0xFF]));
+    assert_eq!(
+        (
+            item.summary.resolved_kind.as_str(),
+            item.summary.resolved_title.as_deref(),
+            enrichment(&item, CLASSIFIER).extracted_text.as_deref(),
+        ),
+        (
+            "screenshot",
+            Some("Orbital Ice Survey"),
+            Some("Deploy failed: quokka pipeline"),
+        )
+    );
+    let found: Page<ItemSummary> = app.get("/v1/items?q=quokka%20pipeline").await.json();
+    assert_eq!(found.items, [item.summary]);
+
+    let unsupported = || {
+        let body = r#"{"error":{"message":"model does not support images"}}"#;
+        (StatusCode::BAD_REQUEST, body.to_string())
+    };
+    upstream.reply_with([
+        unsupported(),
+        unsupported(),
+        completion(&classification().to_string()),
+    ]);
+    let text_only = upload(&app, "Screenshot 2.png").await;
+    let calls = upstream.take_calls();
+    assert!(calls[2].message("user").contains("Screenshot 2.png"));
+    assert_eq!(
+        (
+            text_only.summary.status,
+            text_only.summary.resolved_kind.as_str()
+        ),
+        (ItemStatus::Ready, "paper")
     );
 }

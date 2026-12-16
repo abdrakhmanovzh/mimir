@@ -1,21 +1,18 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use sinus_desktop::cli::{Invocation, parse_args};
 use sinus_desktop::error::{DesktopError, DesktopResult};
 use sinus_desktop::instance::reload_profiles;
-use sinus_desktop::palette::palette;
-use sinus_desktop::plugins::ClientPlugins;
 use sinus_desktop::profile::ProfileStore;
 use sinus_desktop::profile::commands::run_profile_command;
-use sinus_desktop::recall::{ConnectionStatus, Loadable, RecallCommand, RecallHandle, recall};
-use sinus_desktop::services::{SaveOutcome, Services, SwitchOutcome, WindowRequests};
+use sinus_desktop::recall::{ConnectionStatus, Loadable, RecallCommand, RecallHandle};
+use sinus_desktop::services::{SaveOutcome, Services, SwitchOutcome};
 use sinus_platform::{DesktopConfig, ProfileConfig, RemoteAuth, RemoteProfileConfig};
 use sinus_protocol::{CollectionKind, CreateCollectionRequest, Visibility};
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 
-use crate::common::{FakeClipboard, LiveServer, wait_for};
+use crate::common::{LiveServer, idle_devices, launch, wait_for};
 
 const TOKEN: &str = "s3cret-token";
 
@@ -91,14 +88,8 @@ impl Desktop {
     fn launch(&self, requested: Option<&str>) -> (Services, RecallHandle) {
         let profiles =
             ProfileStore::load(Some(self.config_path()), requested.map(str::to_string)).unwrap();
-        let clipboard = Arc::new(FakeClipboard::default());
-        let (recall, driver) = recall(Arc::clone(&clipboard) as _, ClientPlugins::default());
-        let (_, palette) = palette(clipboard, ClientPlugins::default());
-        let (requests, _) = WindowRequests::channel();
-        let services =
-            Services::start_without_tray(&self.socket(), profiles, driver, palette, requests)
-                .unwrap();
-        (services, recall)
+        let launched = launch(&self.socket(), profiles, idle_devices());
+        (launched.services, launched.recall)
     }
 
     fn socket(&self) -> PathBuf {
@@ -238,7 +229,7 @@ async fn cli_manages_profiles_without_hand_editing_the_config() {
     let add = format!("add vault --url {url} --token-stdin --use");
     assert!(matches!(
         run(&add, "\n").await,
-        Err(DesktopError::TokenInput(_))
+        Err(DesktopError::SecretInput(_))
     ));
     run(&add, &format!(" {TOKEN} \n")).await.unwrap();
     let duplicate = run(&add, TOKEN).await.unwrap_err().to_string();

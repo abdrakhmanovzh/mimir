@@ -2,7 +2,6 @@ use std::cell::RefCell;
 use std::future::pending;
 use std::ops::ControlFlow;
 use std::rc::Rc;
-use std::time::Duration;
 
 use gpui::{
     App, AsyncApp, Entity, Focusable, QuitMode, WindowBackgroundAppearance, WindowBounds,
@@ -18,17 +17,17 @@ use crate::error::{DesktopError, DesktopResult};
 use crate::palette::PaletteHandle;
 use crate::recall::{RecallCommand, RecallHandle, Toast, Tone};
 use crate::services::{
-    CaptureSources, ProfileSwitcher, ShutdownHandle, WindowCommand, WindowRequest, WindowRequests,
+    CaptureSources, ProfileSwitcher, ShutdownHandle, UNMAP_DELAY, WindowCommand, WindowRequest,
+    WindowRequests,
 };
 
 const APP_ID: &str = "sinus";
 const WIDTH: f32 = 880.;
 const HEIGHT: f32 = 580.;
-const UNMAP_DELAY: Duration = Duration::from_millis(150);
 
 #[derive(Debug)]
 pub struct LauncherSession {
-    pub initial: WindowCommand,
+    pub initial: Option<WindowCommand>,
     pub recall: RecallHandle,
     pub palette: PaletteHandle,
     pub startup_warning: Option<String>,
@@ -95,10 +94,10 @@ async fn serve_window(session: LauncherSession, cx: &mut AsyncApp) -> DesktopRes
         staging: None,
     };
 
-    if initial == WindowCommand::Show {
-        window.show(cx).await?;
-    } else {
-        requests.send(initial);
+    match initial {
+        Some(WindowCommand::Show) => window.show(cx).await?,
+        Some(command) => requests.send(command),
+        None => {}
     }
     loop {
         tokio::select! {

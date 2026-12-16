@@ -1,0 +1,263 @@
+use gpui::{App, Context, Div, Entity, FocusHandle, Focusable, Window, div, prelude::*};
+use sinus_platform::AiClassifierSettings;
+
+use super::form::{button, choices, field, heading, neighbor, overlay};
+use super::launcher::Launcher;
+use super::results::{banner, pill};
+use super::text_input::TextInput;
+use super::theme;
+use crate::ai::draft::{AiDraft, KeyKind, reusable_key};
+use crate::ai::{AiPreset, PRESETS, matching_preset};
+use crate::presentation::single_line;
+
+const STATES: [(bool, &str); 2] = [(true, "Enabled"), (false, "Disabled")];
+const KEY_KINDS: [(KeyKind, &str); 3] = [
+    (KeyKind::None, "None"),
+    (KeyKind::Saved, "API Key"),
+    (KeyKind::Env, "Environment"),
+];
+const REMOTE_NOTICE: &str =
+    "The active profile is remote. These settings apply to the server on this computer.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiChoice {
+    Enabled(bool),
+    Provider(Option<AiPreset>),
+    Key(KeyKind),
+}
+
+pub struct AiForm {
+    saved: AiClassifierSettings,
+    is_remote: bool,
+    enabled: bool,
+    key: KeyKind,
+    enabled_focus: FocusHandle,
+    provider_focus: FocusHandle,
+    key_focus: FocusHandle,
+    base_url: Entity<TextInput>,
+    model: Entity<TextInput>,
+    api_key: Entity<TextInput>,
+    api_key_env: Entity<TextInput>,
+    pub problem: Option<String>,
+    pub is_saving: bool,
+}
+
+impl AiForm {
+    pub fn new(saved: AiClassifierSettings, is_remote: bool, cx: &mut App) -> Self {
+        let draft = AiDraft::from(&saved);
+        let mut input =
+            |placeholder, text: &str| cx.new(|cx| TextInput::single_line(placeholder, text, cx));
+        Self {
+            base_url: input("https://llm.example.com/v1", &draft.base_url),
+            model: input("A model that reads images", &draft.model),
+            api_key_env: input("LLM_API_KEY", &draft.api_key_env),
+            api_key: cx.new(|cx| TextInput::masked("Paste the API key", cx)),
+            enabled_focus: cx.focus_handle(),
+            provider_focus: cx.focus_handle(),
+            key_focus: cx.focus_handle(),
+            enabled: draft.enabled,
+            key: draft.key,
+            saved,
+            is_remote,
+            problem: None,
+            is_saving: false,
+        }
+    }
+
+    pub const fn inputs(&self) -> [&Entity<TextInput>; 4] {
+        [
+            &self.base_url,
+            &self.model,
+            &self.api_key,
+            &self.api_key_env,
+        ]
+    }
+
+    pub const fn initial_focus(&self) -> &FocusHandle {
+        &self.enabled_focus
+    }
+
+    pub fn settings(&self, cx: &App) -> Result<AiClassifierSettings, String> {
+        let text = |input: &Entity<TextInput>| input.read(cx).text().to_string();
+        let draft = AiDraft {
+            enabled: self.enabled,
+            base_url: text(&self.base_url),
+            model: text(&self.model),
+            key: self.key,
+            api_key: text(&self.api_key),
+            api_key_env: text(&self.api_key_env),
+        };
+        draft.into_settings(&self.saved)
+    }
+
+    pub fn focus_targets(&self, cx: &App) -> Vec<FocusHandle> {
+        let mut targets = vec![
+            self.enabled_focus.clone(),
+            self.provider_focus.clone(),
+            self.base_url.focus_handle(cx),
+            self.model.focus_handle(cx),
+            self.key_focus.clone(),
+        ];
+        match self.key {
+            KeyKind::None => {}
+            KeyKind::Saved => targets.push(self.api_key.focus_handle(cx)),
+            KeyKind::Env => targets.push(self.api_key_env.focus_handle(cx)),
+        }
+        targets
+    }
+
+    pub fn choose(&mut self, choice: AiChoice, window: &mut Window, cx: &mut App) {
+        self.problem = None;
+        match choice {
+            AiChoice::Enabled(enabled) => {
+                self.enabled = enabled;
+                window.focus(&self.enabled_focus, cx);
+            }
+            AiChoice::Provider(provider) => {
+                self.choose_provider(provider, cx);
+                window.focus(&self.provider_focus, cx);
+            }
+            AiChoice::Key(key) => {
+                self.key = key;
+                window.focus(&self.key_focus, cx);
+            }
+        }
+    }
+
+    fn choose_provider(&mut self, provider: Option<AiPreset>, cx: &mut App) {
+        let was_saved = matching_preset(&self.saved.base_url) == provider;
+        let (base_url, model) = match provider {
+            _ if was_saved => {
+                self.key = AiDraft::from(&self.saved).key;
+                (self.saved.base_url.as_str(), self.saved.model.as_str())
+            }
+            Some(preset) => {
+                self.key = match (preset.needs_key, self.key) {
+                    (false, _) => KeyKind::None,
+                    (true, KeyKind::None) => KeyKind::Saved,
+                    (true, key) => key,
+                };
+                (preset.base_url, preset.model)
+            }
+            None => ("", ""),
+        };
+        self.api_key.update(cx, |input, cx| input.set_text("", cx));
+        self.base_url
+            .update(cx, |input, cx| input.set_text(base_url, cx));
+        self.model.update(cx, |input, cx| input.set_text(model, cx));
+    }
+
+    fn provider(&self, cx: &App) -> Option<AiPreset> {
+        matching_preset(self.base_url.read(cx).text())
+    }
+
+    pub fn neighbor_choice(&self, is_forward: bool, window: &Window, cx: &App) -> Option<AiChoice> {
+        if self.enabled_focus.is_focused(window) {
+            let enabled = neighbor(&STATES, self.enabled, is_forward);
+            Some(AiChoice::Enabled(enabled))
+        } else if self.provider_focus.is_focused(window) {
+            let provider = neighbor(&providers(), self.provider(cx), is_forward);
+            Some(AiChoice::Provider(provider))
+        } else if self.key_focus.is_focused(window) {
+            Some(AiChoice::Key(neighbor(&KEY_KINDS, self.key, is_forward)))
+        } else {
+            None
+        }
+    }
+
+    pub fn render(&self, window: &Window, cx: &Context<Launcher>) -> Div {
+        overlay(
+            div()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(heading("AI classifier"))
+                        .children(self.is_saving.then(|| pill(theme::WARNING, "saving"))),
+                )
+                .children(
+                    self.is_remote
+                        .then(|| banner(theme::WARNING, REMOTE_NOTICE.into())),
+                )
+                .child(choices(
+                    "Status",
+                    STATES.map(|(enabled, label)| (AiChoice::Enabled(enabled), label)),
+                    AiChoice::Enabled(self.enabled),
+                    &self.enabled_focus,
+                    Launcher::choose_in_ai_form,
+                    window,
+                    cx,
+                ))
+                .child(choices(
+                    "Provider",
+                    providers().map(|(provider, label)| (AiChoice::Provider(provider), label)),
+                    AiChoice::Provider(self.provider(cx)),
+                    &self.provider_focus,
+                    Launcher::choose_in_ai_form,
+                    window,
+                    cx,
+                ))
+                .child(field("Base URL", &self.base_url, window, cx))
+                .child(field("Model", &self.model, window, cx))
+                .child(choices(
+                    "Sign in with",
+                    KEY_KINDS.map(|(key, label)| (AiChoice::Key(key), label)),
+                    AiChoice::Key(self.key),
+                    &self.key_focus,
+                    Launcher::choose_in_ai_form,
+                    window,
+                    cx,
+                ))
+                .children(self.render_key(window, cx))
+                .children(
+                    self.problem
+                        .as_ref()
+                        .map(|problem| banner(theme::DANGER, single_line(problem).into())),
+                )
+                .child(Self::render_buttons(cx)),
+        )
+    }
+
+    fn render_key(&self, window: &Window, cx: &App) -> Option<Div> {
+        match self.key {
+            KeyKind::None => None,
+            KeyKind::Saved => {
+                let base_url = self.base_url.read(cx).text();
+                let label = if reusable_key(&self.saved, base_url).is_some() {
+                    "API key (leave blank to keep the saved one)"
+                } else {
+                    "API key"
+                };
+                Some(field(label, &self.api_key, window, cx))
+            }
+            KeyKind::Env => Some(field(
+                "Environment variable with the API key",
+                &self.api_key_env,
+                window,
+                cx,
+            )),
+        }
+    }
+
+    fn render_buttons(cx: &Context<Launcher>) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap_2()
+            .child(
+                button("cancel-ai", "Cancel", theme::TEXT_MUTED)
+                    .on_click(cx.listener(|launcher, _, _, cx| launcher.leave_ai_form(cx))),
+            )
+            .child(
+                button("save-ai", "Save", theme::ACCENT)
+                    .on_click(cx.listener(|launcher, _, _, cx| launcher.save_ai_form(cx))),
+            )
+    }
+}
+
+fn providers() -> [(Option<AiPreset>, &'static str); 5] {
+    let [ollama, gemini, openai, openrouter] = PRESETS.map(|preset| (Some(preset), preset.name));
+    [ollama, gemini, openai, openrouter, (None, "Custom")]
+}

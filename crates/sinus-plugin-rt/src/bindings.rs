@@ -7,7 +7,7 @@ use mlua::{Lua, LuaSerdeExt, LuaString, Table, Value as LuaValue};
 use serde_json::Value;
 use sinus_protocol::BlobRole;
 
-use crate::ai::{AiPolicy, AiStructuredRequest, SchemaSpec};
+use crate::ai::{AiImage, AiPolicy, AiStructuredRequest, SchemaSpec};
 use crate::error::PluginError;
 use crate::host::{BlobWriteRequest, HostBridge, HttpPolicy, HttpRequest};
 use crate::html;
@@ -48,6 +48,9 @@ impl Access {
         }
     }
 }
+
+const MAX_AI_IMAGES: usize = 4;
+const MAX_AI_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 
 struct HttpBinding {
     access: Access,
@@ -160,9 +163,10 @@ impl AiBinding {
         let request = AiStructuredRequest {
             base_url: options.get("base_url")?,
             model: options.get("model")?,
-            api_key: self.resolve_api_key(options.get("api_key_env")?)?,
+            api_key: self.resolve_api_key(options)?,
             system: options.get("system")?,
             prompt: options.get("prompt")?,
+            images: ai_images(options.get("images")?)?,
             schema: schema_spec(lua, options.get("schema")?)?,
             temperature: options.get("temperature")?,
             max_tokens: options.get("max_tokens")?,
@@ -176,11 +180,14 @@ impl AiBinding {
         lua.to_value_with(&output, lua_serialize_options())
     }
 
-    fn resolve_api_key(&self, env_name: Option<String>) -> mlua::Result<Option<String>> {
-        let env_name = env_name.unwrap_or_default();
-        let env_name = env_name.trim();
+    fn resolve_api_key(&self, options: &Table) -> mlua::Result<Option<String>> {
+        let env_name = options.get::<Option<String>>("api_key_env")?;
+        let env_name = env_name.as_deref().map_or_default(str::trim);
         if env_name.is_empty() {
-            return Ok(None);
+            let api_key = options.get::<Option<String>>("api_key")?;
+            return Ok(api_key
+                .map(|key| key.trim().to_string())
+                .filter(|key| !key.is_empty()));
         }
         let secret = self.host.env_var(env_name).unwrap_or_default();
         let secret = secret.trim();
@@ -191,6 +198,57 @@ impl AiBinding {
         }
         Ok(Some(secret.to_string()))
     }
+}
+
+fn ai_images(images: Option<Table>) -> mlua::Result<Vec<AiImage>> {
+    let Some(images) = images else {
+        return Ok(Vec::new());
+    };
+    if images.raw_len() > MAX_AI_IMAGES {
+        return Err(invalid_images(format!(
+            "at most {MAX_AI_IMAGES} images are allowed"
+        )));
+    }
+    images
+        .sequence_values::<Table>()
+        .map(|image| ai_image(&image?))
+        .collect()
+}
+
+fn ai_image(image: &Table) -> mlua::Result<AiImage> {
+    let mime_type: String = image.get("mime_type")?;
+    if !is_image_mime(&mime_type) {
+        return Err(invalid_images(format!(
+            "mime_type must be an image type, got `{mime_type}`"
+        )));
+    }
+    let data: LuaString = image.get("data")?;
+    let data = data.as_bytes();
+    if data.is_empty() {
+        return Err(invalid_images("data must not be empty"));
+    }
+    if data.len() > MAX_AI_IMAGE_BYTES {
+        return Err(invalid_images(format!(
+            "data exceeds {MAX_AI_IMAGE_BYTES} bytes"
+        )));
+    }
+    Ok(AiImage {
+        mime_type,
+        data: data.to_vec(),
+    })
+}
+
+fn is_image_mime(mime_type: &str) -> bool {
+    mime_type.strip_prefix("image/").is_some_and(|subtype| {
+        !subtype.is_empty()
+            && subtype
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte))
+    })
+}
+
+fn invalid_images(message: impl std::fmt::Display) -> mlua::Error {
+    mlua::Error::RuntimeError(format!("invalid images: {message}"))
 }
 
 fn schema_spec(lua: &Lua, schema: LuaValue) -> mlua::Result<SchemaSpec> {

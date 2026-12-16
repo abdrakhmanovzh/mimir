@@ -1,11 +1,13 @@
 pub mod clipboard;
 pub mod error;
 pub mod ipc;
+pub mod notify;
 pub mod opener;
 pub mod paths;
 pub mod profile;
 pub mod screenshot;
 pub mod server;
+pub mod server_config;
 pub mod tray;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -14,6 +16,7 @@ mod command;
 pub use clipboard::{Clipboard, ClipboardContent, SystemClipboard};
 pub use error::{PlatformError, PlatformResult};
 pub use ipc::{IpcCommand, IpcResponse, IpcServer, Responder, send_command};
+pub use notify::{Notifier, SystemNotifier};
 pub use opener::open_url;
 pub use profile::{
     DesktopConfig, DesktopPluginsConfig, LocalServerConfig, ProfileConfig, RemoteAuth,
@@ -21,4 +24,7 @@ pub use profile::{
 };
 pub use screenshot::{ScreenshotCapturer, SystemScreenshot};
 pub use server::ManagedServer;
+pub use server_config::{
+    AiClassifierSettings, default_server_config_path, load_ai_settings, save_ai_settings,
+};
 pub use tray::{TrayEvent, TrayHandle};

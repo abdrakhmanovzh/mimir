@@ -410,6 +410,112 @@ fn desktop_config_with_secrets_is_private_and_keeps_symlinks() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn ai_settings_edit_only_the_classifier_and_stay_private() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use sinus_platform::{AiClassifierSettings, load_ai_settings, save_ai_settings};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sinus/sinus.toml");
+    let read = || -> toml::Table { fs::read_to_string(&path).unwrap().parse().unwrap() };
+    let direct = AiClassifierSettings {
+        enabled: true,
+        base_url: "https://api.example.com/v1".into(),
+        model: "vision-1".into(),
+        api_key: Some("sk-secret".into()),
+        api_key_env: None,
+    };
+    assert!(!format!("{direct:?}").contains("sk-secret"));
+    assert_eq!(
+        load_ai_settings(&path).unwrap(),
+        AiClassifierSettings::default()
+    );
+
+    save_ai_settings(&path, &direct).unwrap();
+    assert_eq!(load_ai_settings(&path).unwrap(), direct);
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        read()["plugins"]["enabled"],
+        toml::Value::from(vec!["auth-none", "extractor-web", "classifier-llm"])
+    );
+
+    fs::write(
+        &path,
+        r#"
+        [server]
+        max_upload_bytes = 1024
+
+        [auth]
+        plugin = "auth-token"
+
+        [plugins]
+        dirs = ["/opt/plugins"]
+        enabled = ["auth-token", "my-plugin"]
+
+        [plugins.config.auth-token]
+        token_env = "VAULT_TOKEN"
+
+        [plugins.config.classifier-llm]
+        api_key = "old"
+        max_prompt_chars = 100
+        "#,
+    )
+    .unwrap();
+    let mut expected = read();
+    let disabled = AiClassifierSettings {
+        enabled: false,
+        api_key: None,
+        api_key_env: Some("LLM_KEY".into()),
+        ..direct
+    };
+    let enabled = AiClassifierSettings {
+        enabled: true,
+        ..disabled.clone()
+    };
+    expected["plugins"]["config"]["classifier-llm"] = toml::toml! {
+        base_url = "https://api.example.com/v1"
+        model = "vision-1"
+        api_key_env = "LLM_KEY"
+        max_prompt_chars = 100
+    }
+    .into();
+    for (settings, plugins) in [
+        (
+            &enabled,
+            vec!["auth-token", "my-plugin", "extractor-web", "classifier-llm"],
+        ),
+        (&disabled, vec!["auth-token", "my-plugin", "extractor-web"]),
+    ] {
+        save_ai_settings(&path, settings).unwrap();
+        expected["plugins"]["enabled"] = plugins.into();
+        assert_eq!(read(), expected);
+        assert_eq!(&load_ai_settings(&path).unwrap(), settings);
+    }
+
+    for invalid in [
+        AiClassifierSettings {
+            base_url: "localhost:11434".into(),
+            ..enabled.clone()
+        },
+        AiClassifierSettings {
+            model: " ".into(),
+            ..enabled
+        },
+    ] {
+        assert!(save_ai_settings(&path, &invalid).is_err(), "{invalid:?}");
+    }
+    assert_eq!(read(), expected);
+
+    fs::write(&path, "api_key = \"sk-secret").unwrap();
+    let error = load_ai_settings(&path).unwrap_err().to_string();
+    assert!(!error.contains("sk-secret"), "{error}");
+}
+
 #[test]
 fn desktop_config_rejects_invalid_profiles() {
     let cases = [

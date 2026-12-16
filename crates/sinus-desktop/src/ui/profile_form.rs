@@ -1,10 +1,7 @@
-use gpui::{
-    App, Context, Div, Entity, FocusHandle, Focusable, Stateful, Task, Window, div, prelude::*, px,
-    rgb,
-};
+use gpui::{App, Context, Div, Entity, FocusHandle, Focusable, Task, Window, div, prelude::*};
 use sinus_platform::ProfileConfig;
 
-use super::form::{button, field, heading, overlay};
+use super::form::{button, choices, field, heading, neighbor, overlay};
 use super::launcher::Launcher;
 use super::results::{banner, pill};
 use super::text_input::TextInput;
@@ -12,7 +9,6 @@ use super::theme;
 use crate::presentation::single_line;
 use crate::profile::draft::{AuthKind, ProfileDraft, ProfileKind};
 
-pub const CHOICE_KEY_CONTEXT: &str = "Choice";
 const KINDS: [(ProfileKind, &str); 2] = [
     (ProfileKind::Remote, "Remote"),
     (ProfileKind::Local, "Local"),
@@ -193,6 +189,7 @@ impl ProfileForm {
                 KINDS.map(|(kind, label)| (Choice::Kind(kind), label)),
                 Choice::Kind(self.kind),
                 &self.kind_focus,
+                Launcher::choose_in_profile_form,
                 window,
                 cx,
             ))
@@ -205,6 +202,7 @@ impl ProfileForm {
                     AUTH_KINDS.map(|(auth, label)| (Choice::Auth(auth), label)),
                     Choice::Auth(self.auth),
                     &self.auth_focus,
+                    Launcher::choose_in_profile_form,
                     window,
                     cx,
                 ))
@@ -278,72 +276,4 @@ impl ProfileForm {
                     .on_click(cx.listener(|launcher, _, _, cx| launcher.save_profile(cx))),
             )
     }
-}
-
-fn neighbor<T: Copy + PartialEq>(options: &[(T, &str)], current: T, is_forward: bool) -> T {
-    let position = options
-        .iter()
-        .position(|(option, _)| *option == current)
-        .unwrap_or_default();
-    let steps = if is_forward { 1 } else { options.len() - 1 };
-    options
-        .get((position + steps) % options.len())
-        .map_or(current, |(option, _)| *option)
-}
-
-fn choices<const N: usize>(
-    label: &'static str,
-    options: [(Choice, &'static str); N],
-    selected: Choice,
-    focus: &FocusHandle,
-    window: &Window,
-    cx: &Context<Launcher>,
-) -> Stateful<Div> {
-    let border = if focus.is_focused(window) {
-        theme::ACCENT
-    } else {
-        theme::BORDER
-    };
-    let pills = options.into_iter().map(|(choice, label)| {
-        let is_selected = choice == selected;
-        button(
-            label,
-            label,
-            if is_selected {
-                theme::TEXT
-            } else {
-                theme::TEXT_MUTED
-            },
-        )
-        .when(is_selected, |pill| pill.bg(rgb(theme::BORDER)))
-        .on_click(cx.listener(move |launcher, _, window, cx| {
-            launcher.choose_in_profile_form(choice, window, cx);
-        }))
-    });
-    div()
-        .id(label)
-        .key_context(CHOICE_KEY_CONTEXT)
-        .track_focus(focus)
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap_3()
-        .child(
-            div()
-                .w(px(76.))
-                .flex_none()
-                .text_size(px(11.))
-                .text_color(rgb(theme::TEXT_FAINT))
-                .child(label),
-        )
-        .child(
-            div()
-                .flex()
-                .gap_1()
-                .p(px(2.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(rgb(border))
-                .children(pills),
-        )
 }

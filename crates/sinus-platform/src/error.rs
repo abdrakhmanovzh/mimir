@@ -13,6 +13,8 @@ pub enum PlatformError {
     },
     #[error("invalid desktop config: {0}")]
     Config(String),
+    #[error("invalid server config {}: {message}", path.display())]
+    ServerConfig { path: PathBuf, message: String },
     #[error("ipc error: {0}")]
     Ipc(String),
     #[error("no running sinus instance at {}", path.display())]
@@ -23,6 +25,8 @@ pub enum PlatformError {
     Screenshot(String),
     #[error("system tray error: {0}")]
     Tray(String),
+    #[error("notification error: {0}")]
+    Notification(String),
     #[error("cancelled by user")]
     Cancelled,
     #[error("failed to start sinus-server: {0}")]

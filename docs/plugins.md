@@ -138,7 +138,7 @@ Matching ignores case and port. Patterns are bare hosts, so an entry with a sche
 
 Resolved values are available as `sinus.config.<key>`. An optional key with neither a value nor a default is `nil`. For an enabled plugin, an unknown key, a wrong type, or a missing required key stops the server from starting. Disabled plugins are not config-checked.
 
-Do not put secrets in config. Store the *name* of an environment variable, as `auth-token` does with `token_env`, and read it with `sinus.env.get`.
+Prefer not to put secrets in config. Store the *name* of an environment variable, as `auth-token` does with `token_env`, and read it with `sinus.env.get`. `classifier-llm` also accepts a literal `api_key`, because `sinus ai configure` and the desktop settings form write it to a `sinus.toml` that only its owner can read.
 
 ## 3. Hook Lifecycle & Contracts
 
@@ -598,10 +598,17 @@ type AiStructuredOptions = {
 	prompt: string,
 	schema: AiSchema,
 	system: string?,
+	images: { AiImage }?,
+	api_key: string?,
 	api_key_env: string?,
 	temperature: number?,
 	max_tokens: number?,
 	timeout_ms: number?,
+}
+
+type AiImage = {
+	mime_type: string,
+	data: string,
 }
 
 type AiSchema = { [string]: any }
@@ -611,6 +618,8 @@ Requires `ai.call`. Sends a request to `<base_url>/chat/completions` on any Open
 
 - `base_url` includes the version prefix, such as `http://localhost:11434/v1`.
 - `api_key_env` is the **name** of an environment variable, not the key. `nil` or `""` sends no key. If the named variable is unset or blank, the call raises an error.
+- `api_key` is the key itself, for plugins whose users enter it as config. It is used only when `api_key_env` is empty. The resolved key is redacted from upstream error messages.
+- `images` attaches up to 4 images of at most 8 MiB each to the user message. `mime_type` must be an `image/` type and `data` holds the raw bytes, such as `sinus.blobs.read(id).bytes`; the host encodes them as base64. The images count towards the VM memory limit, and the model must accept image input.
 - `timeout_ms` is capped at 30000 and never exceeds the hook's remaining time.
 - The host requests strict JSON Schema output first. If the server answers 400 or 422, it retries once in JSON object mode with the schema added to the system prompt.
 - A non-2xx status, invalid JSON, or output that does not match the schema raises an error.
@@ -644,6 +653,19 @@ local result = sinus.ai.structured({
 - Missing or null optional fields are `nil` in the result. Missing required fields and unexpected fields are errors.
 - The DSL has no enums, ranges, or descriptions. State those rules in `system` and check the values yourself, for example with `math.clamp(result.confidence, 0, 1)`.
 - Captured content is untrusted. Put it in `prompt`, keep instructions in `system`, and tell the model to treat the content as data.
+
+To read an image, pass its bytes next to the prompt:
+
+```lua
+local blob = sinus.blobs.read(preview_id)
+local result = blob and sinus.ai.structured({
+	base_url = "http://localhost:11434/v1",
+	model = "qwen2.5vl:7b",
+	prompt = "Transcribe the visible text.",
+	images = { { mime_type = blob.mime_type, data = blob.bytes } },
+	schema = { text = "string" },
+})
+```
 
 ## 6. Minimal End-to-End Example
 

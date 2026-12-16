@@ -1,3 +1,4 @@
+mod ai_form;
 mod capture_form;
 mod collections;
 mod commands;

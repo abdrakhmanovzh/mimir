@@ -296,11 +296,13 @@ plugins/classifier-llm/
     "items.read",
     "items.enrich",
     "ai.call",
+    "blobs.read",
     "kv"
   ],
   "config_schema": {
     "base_url": { "type": "string", "default": "http://localhost:11434/v1" },
-    "model": { "type": "string", "default": "qwen2.5:7b" },
+    "model": { "type": "string", "default": "qwen2.5vl:7b" },
+    "api_key": { "type": "string", "default": "" },
     "api_key_env": { "type": "string", "default": "" },
     "taxonomy": {
       "type": "string_array",
@@ -349,7 +351,7 @@ flowchart LR
 - **`auth.resolve(req)`**: Synchronous, runs on every API request. Exactly one auth plugin is active (configured in `sinus.toml`, defaults to `auth-none`). Returns `{ id = "...", role = "owner" | "member" }` or `nil` (HTTP 401).
 - **`item.ingest.before(draft)`**: Synchronous, strict 200ms timeout. Allows lightweight URL normalization, deduplication hints, or validation before persistence.
 - **`item.extract(ctx)`**: Async job stage. Fetches remote URLs, sniffs MIME/content types, extracts readable text, generates thumbnails.
-- **`item.classify(ctx)`**: Async job stage. Runs after extraction so System 1 models receive clean extracted text or image metadata and emit structured classification (`detected_kind`, `category`, `auto_tags`, `summary`, `confidence`).
+- **`item.classify(ctx)`**: Async job stage. Runs after extraction so System 1 models receive clean extracted text, or the image itself for screenshots and pictures, and emit structured classification (`detected_kind`, `category`, `auto_tags`, `summary`, `confidence`).
 - **`item.post(ctx)`**: Async job stage. Runs after classification for archivers, external sync, or notifications.
 - **`item.deleted(ctx)`**: Async cleanup notification.
 
@@ -461,7 +463,8 @@ All endpoints are mounted under `/v1` and speak JSON (with multipart/binary stre
 - **Summon (`sinus toggle`)**: Opens centered Raycast-style command/search bar immediately (<30ms wake).
 - **Capture Mode**:
   - Paste URL/text/image directly into the bar → Enter saves immediately and dismisses.
-  - Trigger screenshot (`sinus capture-screenshot` or shortcut inside bar) → select region → optional 1-line note/tag → Enter saves.
+  - `sinus capture`, `sinus capture-screenshot`, and the tray menu save instantly in the background and confirm with a desktop notification; the launcher never opens.
+  - `--note`, or the shortcuts inside the bar, open the form instead → optional 1-line note/tag → Enter saves.
   - Drag & drop any file onto the overlay → saves as blob item.
 - **Recall Mode**:
   - Type to live-search (`kind:screenshot rust`, free text, tags).
@@ -479,9 +482,8 @@ All built-in plugins use the exact same `sinus-plugin-rt` interface as third-par
 | `auth-none` | Server | 1 | Default local owner (`id = "local"`), zero auth friction |
 | `auth-token` | Server | 1 | Constant-time bearer token validation against env/config secret |
 | `extractor-web` | Server | 2 | HEAD/GET content sniffing (direct image/PDF vs HTML), OpenGraph/oEmbed, readability extraction, thumbnail generation |
-| `classifier-llm` | Server | 2 | OpenAI-compatible structured System 1 classification (Ollama, vLLM, llama.cpp, OpenRouter, OpenAI, Gemini, Anthropic) |
+| `classifier-llm` | Server | 2 | OpenAI-compatible structured System 1 classification (Ollama, vLLM, llama.cpp, OpenRouter, OpenAI, Gemini, Anthropic). Sends images and screenshots to multimodal models and stores their visible text as searchable `extracted_text`, so no separate OCR plugin is needed |
 | `auth-accounts` | Server | 4 | Multi-user accounts, password/passkey/OAuth sessions, JWT/cookie validation |
-| `ocr-vision` | Server | 4 | Extracts searchable text and descriptions from screenshots and images |
 | `archiver-web` | Server | 4 | Stores local readable snapshot/assets to protect against link rot |
 | `share-links` | Server | 4 | Public/unlisted share URLs and RSS/JSON feeds for shared items and collections |
 
@@ -510,7 +512,7 @@ hot_reload = false
 
 [plugins.config.classifier-llm]
 base_url = "http://localhost:11434/v1"
-model = "qwen2.5:7b"
+model = "qwen2.5vl:7b"
 ```
 
 ---
@@ -530,6 +532,7 @@ Each phase delivers complete, tested modules rather than shallow prototypes:
   - `sinus-platform` (global shortcuts, IPC wake CLI, region screenshots, clipboard, tray) and `sinus-desktop` (GPUI overlay, capture flows, live search, rich native previews, local managed server + remote profile switching, client-side Luau plugin hooks).
 - **Phase 4 — Personal Self-Hosting Polish, Web App & Power Plugins**
   - **No-TOML desktop UX**: manage profiles (add/edit/remove/test connection) and settings directly in the GPUI app and via `sinus profile ...` CLI commands (`desktop.toml` remains internal storage).
+  - **No-TOML AI setup**: `sinus ai ...` and the launcher's `AI Classifier Settings` edit the local managed server's `~/.config/sinus/sinus.toml` and restart it. Local profiles without a `config_path` use that file automatically.
   - **Single-user personal hosting first**: self-hostable personal VPS with `auth-token` (plus SQLite + LocalFS, and optional `PostgresStorage` / `S3BlobStore`), keeping `owner_id` isolation and composable `auth.resolve` / `Actor` boundaries clean so multi-user `auth-accounts` can be added in a later version without core rewrites.
   - **Web App (phone & browser access)**: mobile-friendly web UI served over the same `/v1` HTTP + SSE API (frontend stack to be chosen before implementation).
-  - **Power plugins**: `ocr-vision`, `archiver-web`, and `share-links` (`auth-accounts` deferred to a later multi-user iteration).
+  - **Power plugins**: `archiver-web` and `share-links` (`auth-accounts` deferred to a later multi-user iteration).

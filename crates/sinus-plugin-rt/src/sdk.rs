@@ -112,12 +112,19 @@ export type HttpResponse = {
 
 export type AiSchema = { [string]: any }
 
+export type AiImage = {
+    mime_type: string,
+    data: string,
+}
+
 export type AiStructuredOptions = {
     base_url: string,
     model: string,
     prompt: string,
     schema: AiSchema,
     system: string?,
+    images: { AiImage }?,
+    api_key: string?,
     api_key_env: string?,
     temperature: number?,
     max_tokens: number?,
