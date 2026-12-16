@@ -1,12 +1,10 @@
-use std::fmt;
 use std::future::Future;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
-use sinus_platform::{
-    Clipboard, IpcCommand, IpcResponse, IpcServer, ScreenshotCapturer, TrayEvent, TrayHandle,
-};
+use sinus_platform::{IpcCommand, IpcResponse, IpcServer, TrayEvent, TrayHandle};
 use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -15,12 +13,17 @@ use crate::capture::CaptureDraft;
 use crate::error::{DesktopError, DesktopResult};
 use crate::palette::PaletteDriver;
 use crate::profile::ProfileStore;
-use crate::recall::RecallDriver;
+use crate::recall::{RecallDriver, RecallHandle};
 
+mod instant;
 mod session;
 mod switcher;
 
+use instant::InstantCapturer;
+pub use instant::{CaptureDevices, InstantCapture};
 pub use switcher::{ProfileSwitcher, SaveOutcome, SwitchOutcome};
+
+pub(crate) const UNMAP_DELAY: Duration = Duration::from_millis(150);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowCommand {
@@ -30,31 +33,6 @@ pub enum WindowCommand {
     Capture,
     CaptureScreenshot,
     Quit,
-}
-
-impl WindowCommand {
-    const fn from_ipc(command: IpcCommand) -> Option<Self> {
-        Some(match command {
-            IpcCommand::Toggle => Self::Toggle,
-            IpcCommand::Show => Self::Show,
-            IpcCommand::Hide => Self::Hide,
-            IpcCommand::Capture => Self::Capture,
-            IpcCommand::CaptureScreenshot => Self::CaptureScreenshot,
-            IpcCommand::Quit => Self::Quit,
-            IpcCommand::ReloadProfiles => return None,
-        })
-    }
-}
-
-impl From<TrayEvent> for WindowCommand {
-    fn from(event: TrayEvent) -> Self {
-        match event {
-            TrayEvent::Toggle => Self::Toggle,
-            TrayEvent::Capture => Self::Capture,
-            TrayEvent::CaptureScreenshot => Self::CaptureScreenshot,
-            TrayEvent::Quit => Self::Quit,
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -105,23 +83,16 @@ impl WindowRequests {
     }
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct CaptureSources {
     runtime: Handle,
-    clipboard: Arc<dyn Clipboard>,
-    screenshots: Arc<dyn ScreenshotCapturer>,
-}
-
-impl fmt::Debug for CaptureSources {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CaptureSources").finish_non_exhaustive()
-    }
+    devices: CaptureDevices,
 }
 
 impl CaptureSources {
     #[must_use]
     pub fn stage_clipboard(&self) -> JoinHandle<DesktopResult<Option<CaptureDraft>>> {
-        let clipboard = Arc::clone(&self.clipboard);
+        let clipboard = Arc::clone(&self.devices.clipboard);
         self.runtime.spawn(async move {
             CaptureDraft::from_clipboard(clipboard.as_ref())
                 .await
@@ -131,7 +102,7 @@ impl CaptureSources {
 
     #[must_use]
     pub fn stage_screenshot(&self) -> JoinHandle<DesktopResult<Option<CaptureDraft>>> {
-        let screenshots = Arc::clone(&self.screenshots);
+        let screenshots = Arc::clone(&self.devices.screenshots);
         self.runtime
             .spawn(async move { CaptureDraft::from_screenshot(screenshots.as_ref()).await })
     }
@@ -141,6 +112,8 @@ impl CaptureSources {
 pub struct Services {
     runtime: Runtime,
     profiles: ProfileSwitcher,
+    devices: CaptureDevices,
+    instant: InstantCapturer,
     shutdown: ShutdownHandle,
     supervisor: JoinHandle<()>,
 }
@@ -168,29 +141,32 @@ impl Services {
     pub fn start(
         socket: &Path,
         profiles: ProfileStore,
-        recall: RecallDriver,
+        recall: (RecallHandle, RecallDriver),
         palette: PaletteDriver,
         window: WindowRequests,
+        devices: CaptureDevices,
     ) -> DesktopResult<Self> {
-        Self::start_with_tray(socket, profiles, recall, palette, window, true)
+        Self::start_with_tray(socket, profiles, recall, palette, window, devices, true)
     }
 
     pub fn start_without_tray(
         socket: &Path,
         profiles: ProfileStore,
-        recall: RecallDriver,
+        recall: (RecallHandle, RecallDriver),
         palette: PaletteDriver,
         window: WindowRequests,
+        devices: CaptureDevices,
     ) -> DesktopResult<Self> {
-        Self::start_with_tray(socket, profiles, recall, palette, window, false)
+        Self::start_with_tray(socket, profiles, recall, palette, window, devices, false)
     }
 
     fn start_with_tray(
         socket: &Path,
         profiles: ProfileStore,
-        mut recall: RecallDriver,
+        (recall_handle, mut recall): (RecallHandle, RecallDriver),
         palette: PaletteDriver,
         window: WindowRequests,
+        devices: CaptureDevices,
         enable_tray: bool,
     ) -> DesktopResult<Self> {
         profiles.require(profiles.active())?;
@@ -207,10 +183,15 @@ impl Services {
             ProfileSwitcher::channel(profiles, runtime.handle().clone());
         let (requested, stop) = watch::channel(false);
         let (finished_sender, finished) = watch::channel(false);
-        let reloader = switcher.clone();
+        let instant = InstantCapturer::new(devices.clone(), recall_handle, window.clone());
+        let router = CommandRouter {
+            window: window.clone(),
+            profiles: switcher.clone(),
+            instant: instant.clone(),
+        };
         let supervisor = runtime.spawn(async move {
-            let signals = tokio::spawn(quit_on_signal(window.clone()));
-            let tray = enable_tray.then(|| tokio::spawn(serve_tray(window.clone(), stop.clone())));
+            let signals = tokio::spawn(quit_on_signal(window));
+            let tray = enable_tray.then(|| tokio::spawn(serve_tray(router.clone(), stop.clone())));
             let palette = tokio::spawn(palette.run());
             let recall = tokio::spawn(profile_driver.run(target, recall, stop.clone()));
             let drained = async {
@@ -219,7 +200,7 @@ impl Services {
                     tracing::error!(error = %err, "recall service failed");
                 }
             };
-            serve_ipc(ipc, window, reloader, drained).await;
+            serve_ipc(ipc, router, drained).await;
             signals.abort();
             palette.abort();
             if let Some(tray) = tray
@@ -233,6 +214,8 @@ impl Services {
         Ok(Self {
             runtime,
             profiles: switcher,
+            devices,
+            instant,
             shutdown: ShutdownHandle {
                 requested,
                 finished,
@@ -252,16 +235,15 @@ impl Services {
     }
 
     #[must_use]
-    pub fn capture_sources(
-        &self,
-        clipboard: Arc<dyn Clipboard>,
-        screenshots: Arc<dyn ScreenshotCapturer>,
-    ) -> CaptureSources {
+    pub fn capture_sources(&self) -> CaptureSources {
         CaptureSources {
             runtime: self.runtime.handle().clone(),
-            clipboard,
-            screenshots,
+            devices: self.devices.clone(),
         }
+    }
+
+    pub fn save_instantly(&self, source: InstantCapture) {
+        self.runtime.spawn(self.instant.clone().run(source));
     }
 
     pub fn join(self) {
@@ -278,25 +260,44 @@ async fn stopped(mut stop: watch::Receiver<bool>) {
     }
 }
 
-async fn serve_ipc(
-    ipc: IpcServer,
+#[derive(Debug, Clone)]
+struct CommandRouter {
     window: WindowRequests,
     profiles: ProfileSwitcher,
-    stop: impl Future<Output = ()>,
-) {
+    instant: InstantCapturer,
+}
+
+impl CommandRouter {
+    async fn run(&self, command: IpcCommand) -> Result<(), String> {
+        let command = match command {
+            IpcCommand::Capture => {
+                tokio::spawn(self.instant.clone().run(InstantCapture::Clipboard));
+                return Ok(());
+            }
+            IpcCommand::CaptureScreenshot => {
+                tokio::spawn(self.instant.clone().run(InstantCapture::Screenshot));
+                return Ok(());
+            }
+            IpcCommand::ReloadProfiles => {
+                let reloaded = self.profiles.reload().await;
+                return reloaded.map(drop).map_err(|err| err.to_string());
+            }
+            IpcCommand::Toggle => WindowCommand::Toggle,
+            IpcCommand::Show => WindowCommand::Show,
+            IpcCommand::Hide => WindowCommand::Hide,
+            IpcCommand::CaptureWithNote => WindowCommand::Capture,
+            IpcCommand::CaptureScreenshotWithNote => WindowCommand::CaptureScreenshot,
+            IpcCommand::Quit => WindowCommand::Quit,
+        };
+        self.window.request(command).await
+    }
+}
+
+async fn serve_ipc(ipc: IpcServer, router: CommandRouter, stop: impl Future<Output = ()>) {
     let handler = move |command: IpcCommand| {
-        let window = window.clone();
-        let profiles = profiles.clone();
+        let router = router.clone();
         async move {
-            let outcome = match WindowCommand::from_ipc(command) {
-                Some(command) => window.request(command).await,
-                None => profiles
-                    .reload()
-                    .await
-                    .map(drop)
-                    .map_err(|err| err.to_string()),
-            };
-            match outcome {
+            match router.run(command).await {
                 Ok(()) => IpcResponse::Ok,
                 Err(message) => IpcResponse::Error { message },
             }
@@ -305,14 +306,14 @@ async fn serve_ipc(
     ipc.serve(handler, stop).await;
 }
 
-async fn serve_tray(window: WindowRequests, stop: watch::Receiver<bool>) {
+async fn serve_tray(router: CommandRouter, stop: watch::Receiver<bool>) {
     tokio::select! {
         () = stopped(stop) => {}
-        () = forward_tray_events(window) => {}
+        () = forward_tray_events(router) => {}
     }
 }
 
-async fn forward_tray_events(window: WindowRequests) {
+async fn forward_tray_events(router: CommandRouter) {
     let mut tray = match TrayHandle::spawn().await {
         Ok(tray) => tray,
         Err(err) => {
@@ -321,7 +322,15 @@ async fn forward_tray_events(window: WindowRequests) {
         }
     };
     while let Some(event) = tray.next_event().await {
-        window.send(event.into());
+        let command = match event {
+            TrayEvent::Toggle => IpcCommand::Toggle,
+            TrayEvent::Capture => IpcCommand::Capture,
+            TrayEvent::CaptureScreenshot => IpcCommand::CaptureScreenshot,
+            TrayEvent::Quit => IpcCommand::Quit,
+        };
+        if let Err(err) = router.run(command).await {
+            tracing::warn!(error = %err, ?event, "tray command failed");
+        }
     }
 }
 

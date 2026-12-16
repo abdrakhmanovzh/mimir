@@ -135,7 +135,7 @@ fn changed_profile(
                 None => saved_auth,
                 Some(AuthSource::Given(auth)) => auth,
                 Some(AuthSource::TokenStdin) => RemoteAuth::Bearer {
-                    token: read_token(input)?,
+                    token: read_secret(input)?,
                 },
             };
             Ok(ProfileConfig::Remote(RemoteProfileConfig {
@@ -173,17 +173,17 @@ fn absolute(path: PathBuf) -> PathBuf {
     std::path::absolute(&path).unwrap_or(path)
 }
 
-fn read_token(input: &mut impl BufRead) -> DesktopResult<String> {
+pub(crate) fn read_secret(input: &mut impl BufRead) -> DesktopResult<String> {
     let mut line = String::new();
     input
         .read_line(&mut line)
-        .map_err(DesktopError::TokenInput)?;
-    let token = line.trim();
-    if token.is_empty() {
-        return Err(DesktopError::TokenInput(io::Error::new(
+        .map_err(DesktopError::SecretInput)?;
+    let secret = line.trim();
+    if secret.is_empty() {
+        return Err(DesktopError::SecretInput(io::Error::new(
             io::ErrorKind::UnexpectedEof,
-            "no token was given",
+            "nothing was given",
         )));
     }
-    Ok(token.to_string())
+    Ok(secret.to_string())
 }

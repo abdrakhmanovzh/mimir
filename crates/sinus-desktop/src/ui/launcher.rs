@@ -8,12 +8,13 @@ use gpui::{
     rgb,
 };
 
+use super::ai_form::AiForm;
 use super::capture_form::{CaptureForm, Phase};
 use super::edit_form::EditForm;
 use super::footer::Footer;
-use super::form::focus_neighbor;
+use super::form::{CHOICE_KEY_CONTEXT, focus_neighbor};
 use super::preview::{self, RecentImages};
-use super::profile_form::{CHOICE_KEY_CONTEXT, ProfileForm};
+use super::profile_form::ProfileForm;
 use super::profiles::{PICKER_KEY_CONTEXT, ProfilePicker};
 use super::text_input::{InputEvent, TextInput};
 use super::theme::{self, Fonts};
@@ -25,6 +26,7 @@ use crate::profile::ProfileSummary;
 use crate::recall::{RecallCommand, RecallHandle, RecallState, Toast, Tone};
 use crate::services::{ProfileSwitcher, WindowCommand, WindowRequests};
 
+mod ai_flow;
 mod profile_flow;
 
 const KEY_CONTEXT: &str = "Launcher";
@@ -38,6 +40,7 @@ actions!(
     [
         CaptureClipboard,
         CaptureScreenshot,
+        ConfigureAi,
         Confirm,
         Copy,
         Delete,
@@ -58,13 +61,14 @@ actions!(
     ]
 );
 
-pub fn key_bindings() -> [KeyBinding; 23] {
+pub fn key_bindings() -> [KeyBinding; 24] {
     let context = Some(KEY_CONTEXT);
     let choice = Some(CHOICE_KEY_CONTEXT);
     [
         KeyBinding::new("ctrl-shift-n", CaptureClipboard, context),
         KeyBinding::new("ctrl-shift-v", CaptureClipboard, context),
         KeyBinding::new("ctrl-shift-s", CaptureScreenshot, context),
+        KeyBinding::new("ctrl-shift-a", ConfigureAi, context),
         KeyBinding::new("enter", Confirm, context),
         KeyBinding::new("ctrl-c", Copy, context),
         KeyBinding::new("ctrl-d", Delete, context),
@@ -94,6 +98,7 @@ enum Mode {
     Edit(EditForm),
     Profiles(ProfilePicker),
     ProfileForm(Box<ProfileForm>),
+    AiForm(Box<AiForm>),
 }
 
 pub struct Launcher {
@@ -275,6 +280,7 @@ impl Launcher {
             CommandEffect::Window(command) => self.window_requests.send(command),
             CommandEffect::Recall(command) => self.recall.send(command),
             CommandEffect::PickProfile => self.pick_profile(cx),
+            CommandEffect::ConfigureAi => self.open_ai_form(cx),
             CommandEffect::Capture(seed) => self.begin_capture(seed, false, cx),
         }
     }
@@ -379,7 +385,7 @@ impl Launcher {
                 cx.notify();
             }
             Mode::ProfileForm(_) => self.leave_profile_form(cx),
-            Mode::Capture(_) | Mode::Edit(_) | Mode::Profiles(_) => {
+            Mode::Capture(_) | Mode::Edit(_) | Mode::Profiles(_) | Mode::AiForm(_) => {
                 self.enter_mode(Mode::Recall, window, cx);
             }
             Mode::Recall if self.state.pending_delete.is_some() => {
@@ -406,6 +412,7 @@ impl Launcher {
                 }
             }
             Mode::ProfileForm(_) => self.save_profile(cx),
+            Mode::AiForm(_) => self.save_ai_form(cx),
         }
     }
 
@@ -442,7 +449,7 @@ impl Launcher {
                 picker.select(picker.selected().saturating_add_signed(step).min(last));
                 cx.notify();
             }
-            Mode::Capture(_) | Mode::Edit(_) | Mode::ProfileForm(_) => {}
+            Mode::Capture(_) | Mode::Edit(_) | Mode::ProfileForm(_) | Mode::AiForm(_) => {}
         }
     }
 
@@ -464,6 +471,7 @@ impl Launcher {
             Mode::Capture(form) => handles(form.inputs()),
             Mode::Edit(form) => handles(form.inputs()),
             Mode::ProfileForm(form) => form.focus_targets(cx),
+            Mode::AiForm(form) => form.focus_targets(cx),
             Mode::Profiles(_) => return,
         };
         let steps = if is_forward { 1 } else { targets.len() - 1 };
@@ -619,6 +627,7 @@ impl Launcher {
             Mode::ProfileForm(_) => {
                 "Enter Save · Ctrl+T Test · Tab Next field · ←→ Choose · Esc Back"
             }
+            Mode::AiForm(_) => "Enter Save · Tab Next field · ←→ Choose · Esc Cancel",
         }
     }
 
@@ -671,9 +680,11 @@ impl Launcher {
         }
         let image = match &self.mode {
             Mode::Capture(form) => form.preview(),
-            Mode::Recall | Mode::Edit(_) | Mode::Profiles(_) | Mode::ProfileForm(_) => {
-                self.state.preview.ready()
-            }
+            Mode::Recall
+            | Mode::Edit(_)
+            | Mode::Profiles(_)
+            | Mode::ProfileForm(_)
+            | Mode::AiForm(_) => self.state.preview.ready(),
         };
         if let Some(image) = image {
             self.images.retain(image, window, cx);
@@ -694,6 +705,7 @@ impl Focusable for Launcher {
             Mode::Edit(form) => form.initial_input().focus_handle(cx),
             Mode::Profiles(picker) => picker.focus.clone(),
             Mode::ProfileForm(form) => form.initial_input().focus_handle(cx),
+            Mode::AiForm(form) => form.initial_focus().clone(),
         }
     }
 }
@@ -713,9 +725,11 @@ impl Render for Launcher {
         };
         let content = match &self.mode {
             Mode::Capture(form) => form.render(window, cx).into_any_element(),
-            Mode::Recall | Mode::Edit(_) | Mode::Profiles(_) | Mode::ProfileForm(_) => {
-                self.render_vault(cx).into_any_element()
-            }
+            Mode::Recall
+            | Mode::Edit(_)
+            | Mode::Profiles(_)
+            | Mode::ProfileForm(_)
+            | Mode::AiForm(_) => self.render_vault(cx).into_any_element(),
         };
         let overlay = match &self.mode {
             Mode::Recall | Mode::Capture(_) => None,
@@ -724,6 +738,7 @@ impl Render for Launcher {
                 Some(picker.render(&self.profile_list, &self.state.profile, cx))
             }
             Mode::ProfileForm(form) => Some(form.render(window, cx)),
+            Mode::AiForm(form) => Some(form.render(window, cx)),
         };
 
         div()
@@ -766,6 +781,9 @@ impl Render for Launcher {
             }))
             .on_action(cx.listener(|this, _: &ToggleProfiles, window, cx| {
                 this.toggle_profiles(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ConfigureAi, window, cx| {
+                this.toggle_ai_form(window, cx);
             }))
             .on_action(cx.listener(|this, _: &CaptureClipboard, _, _| {
                 this.window_requests.send(WindowCommand::Capture);

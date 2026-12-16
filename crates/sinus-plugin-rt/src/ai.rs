@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use reqwest::redirect::Policy;
 use reqwest::{Client, Response, StatusCode};
@@ -35,6 +37,31 @@ pub struct SchemaField {
     pub optional: bool,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct AiImage {
+    pub mime_type: String,
+    pub data: Vec<u8>,
+}
+
+impl AiImage {
+    fn data_uri(&self) -> String {
+        format!(
+            "data:{};base64,{}",
+            self.mime_type,
+            STANDARD.encode(&self.data)
+        )
+    }
+}
+
+impl fmt::Debug for AiImage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AiImage")
+            .field("mime_type", &self.mime_type)
+            .field("data", &format_args!("{} bytes", self.data.len()))
+            .finish()
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub struct AiStructuredRequest {
     pub base_url: String,
@@ -42,6 +69,7 @@ pub struct AiStructuredRequest {
     pub api_key: Option<String>,
     pub system: Option<String>,
     pub prompt: String,
+    pub images: Vec<AiImage>,
     pub schema: SchemaSpec,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
@@ -54,6 +82,7 @@ impl fmt::Debug for AiStructuredRequest {
             .field("base_url", &self.base_url)
             .field("model", &self.model)
             .field("api_key", &self.api_key.as_ref().map(|_| REDACTED))
+            .field("images", &self.images)
             .field("timeout", &self.timeout)
             .finish_non_exhaustive()
     }
@@ -303,7 +332,26 @@ struct ChatRequest<'a> {
 #[derive(Serialize)]
 struct ChatMessage<'a> {
     role: &'static str,
-    content: &'a str,
+    content: ChatContent<'a>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(untagged)]
+enum ChatContent<'a> {
+    Text(&'a str),
+    Parts(&'a [ContentPart<'a>]),
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ContentPart<'a> {
+    Text { text: &'a str },
+    ImageUrl { image_url: ImageUrl },
+}
+
+#[derive(Serialize)]
+struct ImageUrl {
+    url: String,
 }
 
 #[derive(Deserialize)]
@@ -363,13 +411,19 @@ pub async fn execute(request: AiStructuredRequest, policy: &AiPolicy) -> PluginR
 async fn complete(request: &AiStructuredRequest, policy: &AiPolicy) -> Result<Value, AiError> {
     let endpoint = Endpoint::resolve(request, policy)?;
     let json_schema = schema_to_json_schema(&request.schema);
+    let parts = image_parts(request);
+    let content = if parts.is_empty() {
+        ChatContent::Text(&request.prompt)
+    } else {
+        ChatContent::Parts(&parts)
+    };
 
     let strict_format = json!({
         "type": "json_schema",
         "json_schema": { "name": SCHEMA_NAME, "strict": true, "schema": json_schema },
     });
     let mut response = endpoint
-        .send(request, request.system.as_deref(), strict_format)
+        .send(request, request.system.as_deref(), content, strict_format)
         .await?;
 
     if matches!(
@@ -378,7 +432,9 @@ async fn complete(request: &AiStructuredRequest, policy: &AiPolicy) -> Result<Va
     ) {
         let system = json_only_system(request.system.as_deref(), &json_schema);
         let loose_format = json!({ "type": "json_object" });
-        response = endpoint.send(request, Some(&system), loose_format).await?;
+        response = endpoint
+            .send(request, Some(&system), content, loose_format)
+            .await?;
     }
 
     let status = response.status();
@@ -390,6 +446,21 @@ async fn complete(request: &AiStructuredRequest, policy: &AiPolicy) -> Result<Va
         });
     }
     validate(parse_completion(&body)?, &request.schema, "$")
+}
+
+fn image_parts(request: &AiStructuredRequest) -> Vec<ContentPart<'_>> {
+    if request.images.is_empty() {
+        return Vec::new();
+    }
+    let text = ContentPart::Text {
+        text: &request.prompt,
+    };
+    let images = request.images.iter().map(|image| ContentPart::ImageUrl {
+        image_url: ImageUrl {
+            url: image.data_uri(),
+        },
+    });
+    [text].into_iter().chain(images).collect()
 }
 
 struct Endpoint {
@@ -420,15 +491,16 @@ impl Endpoint {
         &self,
         request: &AiStructuredRequest,
         system: Option<&str>,
+        content: ChatContent<'_>,
         response_format: Value,
     ) -> Result<Response, AiError> {
-        let system = system.map(|content| ChatMessage {
+        let system = system.map(|text| ChatMessage {
             role: "system",
-            content,
+            content: ChatContent::Text(text),
         });
         let user = ChatMessage {
             role: "user",
-            content: &request.prompt,
+            content,
         };
         let mut builder = self.client.post(self.url.clone()).json(&ChatRequest {
             model: &request.model,

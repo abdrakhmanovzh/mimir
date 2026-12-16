@@ -13,6 +13,7 @@ use tempfile::NamedTempFile;
 use crate::error::{PlatformError, PlatformResult};
 use crate::opener::parse_http_url;
 use crate::paths::{default_desktop_config_path, expand_home, home_dir};
+use crate::server_config::default_server_config_path;
 
 pub const DEFAULT_PROFILE: &str = "local";
 pub const DEFAULT_STARTUP_TIMEOUT_MS: u64 = 10_000;
@@ -267,12 +268,19 @@ impl LocalServerConfig {
     }
 
     #[must_use]
+    pub fn server_config_path(&self) -> PathBuf {
+        self.config_path
+            .clone()
+            .unwrap_or_else(default_server_config_path)
+    }
+
+    #[must_use]
     pub const fn startup_timeout(&self) -> Duration {
         Duration::from_millis(self.startup_timeout_ms)
     }
 }
 
-fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
     let target = match fs::canonicalize(path) {
         Ok(resolved) => resolved,
         Err(err) if err.kind() == io::ErrorKind::NotFound => path.to_path_buf(),

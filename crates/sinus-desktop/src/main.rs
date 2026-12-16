@@ -1,7 +1,10 @@
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use sinus_desktop::cli::{Action, Invocation, LaunchOptions, ProfileOptions, USAGE, parse_args};
+use sinus_desktop::ai::commands::run_ai_command;
+use sinus_desktop::cli::{
+    Action, AiOptions, Invocation, LaunchOptions, ProfileOptions, USAGE, parse_args,
+};
 use sinus_desktop::error::{DesktopError, DesktopResult};
 use sinus_desktop::instance::{Wake, wake};
 use sinus_desktop::palette::palette;
@@ -9,9 +12,13 @@ use sinus_desktop::plugins::ClientPlugins;
 use sinus_desktop::profile::ProfileStore;
 use sinus_desktop::profile::commands::run_profile_command;
 use sinus_desktop::recall::recall;
-use sinus_desktop::services::{Services, WindowCommand, WindowRequests};
+use sinus_desktop::services::{
+    CaptureDevices, InstantCapture, Services, WindowCommand, WindowRequests,
+};
 use sinus_desktop::ui::{self, LauncherSession};
-use sinus_platform::{Clipboard, SystemClipboard, SystemScreenshot, paths};
+use sinus_platform::{
+    Clipboard, Notifier, SystemClipboard, SystemNotifier, SystemScreenshot, paths,
+};
 use tokio::runtime::{Builder, Runtime};
 use tracing_subscriber::EnvFilter;
 
@@ -29,6 +36,7 @@ fn main() -> ExitCode {
     let outcome = match parse_args(std::env::args().skip(1)) {
         Ok(Invocation::Run(options)) => run(options),
         Ok(Invocation::Profile(options)) => manage_profiles(options),
+        Ok(Invocation::Ai(options)) => manage_ai(options),
         Ok(Invocation::Help) => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -62,7 +70,41 @@ fn manage_profiles(options: ProfileOptions) -> DesktopResult<()> {
     Ok(())
 }
 
+fn manage_ai(options: AiOptions) -> DesktopResult<()> {
+    let report =
+        client_runtime()?.block_on(run_ai_command(options, &mut std::io::stdin().lock()))?;
+    println!("{report}");
+    Ok(())
+}
+
+const fn instant_capture(action: Action) -> Option<InstantCapture> {
+    match action {
+        Action::Capture => Some(InstantCapture::Clipboard),
+        Action::CaptureScreenshot => Some(InstantCapture::Screenshot),
+        _ => None,
+    }
+}
+
+const fn initial_window(action: Action) -> Option<WindowCommand> {
+    match action {
+        Action::Capture | Action::CaptureScreenshot => None,
+        Action::CaptureWithNote => Some(WindowCommand::Capture),
+        Action::CaptureScreenshotWithNote => Some(WindowCommand::CaptureScreenshot),
+        Action::Toggle | Action::Show | Action::Hide | Action::Quit => Some(WindowCommand::Show),
+    }
+}
+
 fn run(options: LaunchOptions) -> DesktopResult<()> {
+    let instant = instant_capture(options.action);
+    let outcome = launch(options);
+    if let (Some(capture), Err(err)) = (instant, &outcome) {
+        client_runtime()?
+            .block_on(SystemNotifier.notify(capture.failure_title(), &err.to_string()));
+    }
+    outcome
+}
+
+fn launch(options: LaunchOptions) -> DesktopResult<()> {
     let socket = options
         .socket
         .unwrap_or_else(paths::default_ipc_socket_path);
@@ -77,13 +119,19 @@ fn run(options: LaunchOptions) -> DesktopResult<()> {
     let startup_warning = plugins.startup_warning();
     let (recall, recall_driver) = recall(Arc::clone(&clipboard), plugins.clone());
     let (palette, palette_driver) = palette(Arc::clone(&clipboard), plugins);
+    let devices = CaptureDevices {
+        clipboard,
+        screenshots: Arc::new(SystemScreenshot),
+        notifier: Arc::new(SystemNotifier),
+    };
     let (requests, inbox) = WindowRequests::channel();
     let services = match Services::start(
         &socket,
         profiles,
-        recall_driver,
+        (recall.clone(), recall_driver),
         palette_driver,
         requests.clone(),
+        devices,
     ) {
         Ok(services) => services,
         Err(err) => {
@@ -95,17 +143,16 @@ fn run(options: LaunchOptions) -> DesktopResult<()> {
         }
     };
 
+    if let Some(capture) = instant_capture(options.action) {
+        services.save_instantly(capture);
+    }
     let outcome = ui::run(LauncherSession {
-        initial: match options.action {
-            Action::Capture => WindowCommand::Capture,
-            Action::CaptureScreenshot => WindowCommand::CaptureScreenshot,
-            Action::Toggle | Action::Show | Action::Hide | Action::Quit => WindowCommand::Show,
-        },
+        initial: initial_window(options.action),
         recall,
         palette,
         startup_warning,
         profiles: services.profiles(),
-        sources: services.capture_sources(clipboard, Arc::new(SystemScreenshot)),
+        sources: services.capture_sources(),
         requests,
         inbox,
         shutdown: services.shutdown_handle(),

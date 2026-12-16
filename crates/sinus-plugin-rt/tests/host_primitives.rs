@@ -742,7 +742,7 @@ async fn ai_structured_guards_credentials_hosts_and_schemas_before_calling_out()
         ),
     ])
     .await;
-    let call = async |allowed_host: &str, path: &str, api_key_env: &str, schema: &str| {
+    let call = async |allowed_host: &str, path: &str, options: &str| {
         Probe {
             permissions: &["ai.call"],
             allowed_hosts: &[allowed_host],
@@ -752,58 +752,107 @@ async fn ai_structured_guards_credentials_hosts_and_schemas_before_calling_out()
         .run(&format!(
             r#"return {{ data = sinus.ai.structured({{
                 base_url = "{}", model = "m", prompt = "p",
-                api_key_env = "{api_key_env}", schema = {schema},
+                schema = {{ kind = "string" }}, {options},
             }}) }}"#,
             server.url(path)
         ))
         .await
     };
-    let valid = r#"{ kind = "string" }"#;
+    let env_key = r#"api_key_env = "LLM_KEY""#;
 
     let rejected = [
         (
             "127.0.0.1",
-            "MISSING_KEY",
-            valid,
+            r#"api_key_env = "MISSING_KEY""#,
             "missing api key in environment variable MISSING_KEY",
         ),
         (
             "127.0.0.1",
-            "BLANK_KEY",
-            valid,
+            r#"api_key_env = "BLANK_KEY", api_key = "sk-direct""#,
             "missing api key in environment variable BLANK_KEY",
         ),
         (
             "api.example.com",
-            "LLM_KEY",
-            valid,
+            env_key,
             "not in allowed_hosts: 127.0.0.1",
         ),
-        ("127.0.0.1", "LLM_KEY", "{}", "invalid schema"),
+        ("127.0.0.1", "schema = {}", "invalid schema"),
         (
             "127.0.0.1",
-            "LLM_KEY",
-            r#"{ "string", kind = "string" }"#,
+            r#"schema = { "string", kind = "string" }"#,
             "invalid schema",
         ),
     ];
-    for (allowed_host, api_key_env, schema, expected) in rejected {
-        let message = runtime_message(call(allowed_host, "/v1", api_key_env, schema).await);
+    for (allowed_host, options, expected) in rejected {
+        let message = runtime_message(call(allowed_host, "/v1", options).await);
         assert!(message.contains(expected), "{message} vs {expected}");
     }
     assert_eq!(server.requests(), Vec::<String>::new());
 
-    let output = call("127.0.0.1", "/v1/", "LLM_KEY", valid).await.unwrap();
-    assert_eq!(output, json!({ "kind": "note" }));
-    assert!(server.requests()[0].contains("authorization: bearer sk-secret"));
+    let direct_key = r#"api_key = " sk-direct ", api_key_env = """#;
+    let both_keys = r#"api_key = "sk-direct", api_key_env = "LLM_KEY""#;
+    for (options, sent) in [
+        (env_key, "sk-secret"),
+        (direct_key, "sk-direct"),
+        (both_keys, "sk-secret"),
+    ] {
+        let output = call("127.0.0.1", "/v1/", options).await.unwrap();
+        assert_eq!(output, json!({ "kind": "note" }));
+        let request = server.requests().pop().unwrap();
+        assert!(request.contains(&format!("authorization: bearer {sent}\r\n")));
+    }
 
-    let redirected = runtime_message(call("127.0.0.1", "/moved", "LLM_KEY", valid).await);
+    let redirected = runtime_message(call("127.0.0.1", "/moved", env_key).await);
     assert!(redirected.contains("HTTP 307"), "{redirected}");
     assert_eq!(redirect_target.requests(), Vec::<String>::new());
 
-    let denied = runtime_message(call("127.0.0.1", "/denied", "LLM_KEY", valid).await);
-    assert!(
-        denied.contains("HTTP 401: bad key [redacted]") && !denied.contains("sk-secret"),
-        "{denied}"
-    );
+    for options in [env_key, r#"api_key = "sk-secret""#] {
+        let denied = runtime_message(call("127.0.0.1", "/denied", options).await);
+        assert!(
+            denied.contains("HTTP 401: bad key [redacted]") && !denied.contains("sk-secret"),
+            "{denied}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ai_structured_rejects_unsafe_images_before_calling_out() {
+    let cases = [
+        (
+            r#"table.create(5, { mime_type = "image/png", data = "x" })"#,
+            "at most 4 images",
+        ),
+        (
+            r#"{ { mime_type = "text/html", data = "x" } }"#,
+            "must be an image type, got `text/html`",
+        ),
+        (
+            r#"{ { mime_type = "image/png;base64,eA==", data = "x" } }"#,
+            "must be an image type",
+        ),
+        (
+            r#"{ { mime_type = "image/png", data = "" } }"#,
+            "data must not be empty",
+        ),
+        (
+            r#"{ { mime_type = "image/png", data = string.rep("x", 8 * 1024 * 1024 + 1) } }"#,
+            "data exceeds 8388608 bytes",
+        ),
+    ];
+    for (images, expected) in cases {
+        let probe = Probe {
+            permissions: &["ai.call"],
+            ..Probe::default()
+        };
+        let rejected = probe
+            .run(&format!(
+                r#"return {{ data = sinus.ai.structured({{
+                    base_url = "http://127.0.0.1:9", model = "m", prompt = "p",
+                    schema = {{ kind = "string" }}, images = {images},
+                }}) }}"#
+            ))
+            .await;
+        let message = runtime_message(rejected);
+        assert!(message.contains(expected), "{message} vs {expected}");
+    }
 }

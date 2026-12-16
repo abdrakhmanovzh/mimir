@@ -24,10 +24,14 @@ pub enum DesktopError {
     Unauthorized { url: String, reason: String },
     #[error("{url} did not answer like a Sinus server: {reason}")]
     UnexpectedAnswer { url: String, reason: String },
-    #[error("failed to read the token from standard input: {0}")]
-    TokenInput(#[source] io::Error),
+    #[error("failed to read the secret from standard input: {0}")]
+    SecretInput(#[source] io::Error),
     #[error("environment variable {0} is required by the selected profile but is missing or empty")]
     MissingAuthEnv(String),
+    #[error(
+        "the local server was not started by Sinus, so restart it yourself to apply the change"
+    )]
+    UnmanagedServer,
     #[error("{0}")]
     Rejected(String),
     #[error("{0}")]

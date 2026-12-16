@@ -21,10 +21,8 @@ pub async fn wake(socket: &Path, action: Action) -> DesktopResult<Wake> {
         Ok(IpcResponse::Ok) => Ok(Wake::Delivered),
         Ok(IpcResponse::Error { message }) => Err(DesktopError::Rejected(message)),
         Err(PlatformError::NotRunning { .. }) => Ok(match action {
-            Action::Toggle | Action::Show | Action::Capture | Action::CaptureScreenshot => {
-                Wake::LaunchRequired
-            }
             Action::Hide | Action::Quit => Wake::NothingRunning,
+            _ => Wake::LaunchRequired,
         }),
         Err(err) => Err(err.into()),
     }
@@ -45,7 +43,9 @@ const fn ipc_command(action: Action) -> IpcCommand {
         Action::Show => IpcCommand::Show,
         Action::Hide => IpcCommand::Hide,
         Action::Capture => IpcCommand::Capture,
+        Action::CaptureWithNote => IpcCommand::CaptureWithNote,
         Action::CaptureScreenshot => IpcCommand::CaptureScreenshot,
+        Action::CaptureScreenshotWithNote => IpcCommand::CaptureScreenshotWithNote,
         Action::Quit => IpcCommand::Quit,
     }
 }

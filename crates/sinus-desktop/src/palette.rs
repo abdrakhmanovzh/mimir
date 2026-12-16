@@ -27,6 +27,7 @@ pub enum PaletteAction {
     Window(WindowCommand),
     Recall(RecallCommand),
     PickProfile,
+    ConfigureAi,
     Plugin(ClientCommandAction),
 }
 
@@ -35,6 +36,7 @@ pub enum CommandEffect {
     Window(WindowCommand),
     Recall(RecallCommand),
     PickProfile,
+    ConfigureAi,
     Search(String),
     Capture(CaptureSeed),
     Notify(String),
@@ -81,7 +83,7 @@ impl From<PluginCommand> for PaletteEntry {
     }
 }
 
-fn builtins() -> [PaletteEntry; 6] {
+fn builtins() -> [PaletteEntry; 7] {
     [
         PaletteEntry::builtin(
             "capture-clipboard",
@@ -102,6 +104,11 @@ fn builtins() -> [PaletteEntry; 6] {
             "manage-profiles",
             "Manage Profiles",
             PaletteAction::PickProfile,
+        ),
+        PaletteEntry::builtin(
+            "ai-settings",
+            "AI Classifier Settings",
+            PaletteAction::ConfigureAi,
         ),
         PaletteEntry::builtin(
             "refresh-vault",
@@ -394,6 +401,7 @@ async fn perform(action: PaletteAction, clipboard: &dyn Clipboard) -> DesktopRes
         PaletteAction::Window(command) => CommandEffect::Window(command),
         PaletteAction::Recall(command) => CommandEffect::Recall(command),
         PaletteAction::PickProfile => CommandEffect::PickProfile,
+        PaletteAction::ConfigureAi => CommandEffect::ConfigureAi,
         PaletteAction::Plugin(action) => match action {
             ClientCommandAction::Copy { text } => {
                 clipboard.write_text(&text).await?;

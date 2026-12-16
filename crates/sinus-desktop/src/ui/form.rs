@@ -1,11 +1,13 @@
 use gpui::{
-    App, Div, Entity, FocusHandle, Focusable, FontWeight, SharedString, Stateful, Window, div,
-    prelude::*, px, rgb,
+    App, Context, Div, Entity, FocusHandle, Focusable, FontWeight, SharedString, Stateful, Window,
+    div, prelude::*, px, rgb,
 };
 
+use super::launcher::Launcher;
 use super::text_input::TextInput;
 use super::theme;
 
+pub const CHOICE_KEY_CONTEXT: &str = "Choice";
 const PANEL_WIDTH: f32 = 560.;
 
 pub fn field(label: &'static str, input: &Entity<TextInput>, window: &Window, cx: &App) -> Div {
@@ -93,5 +95,76 @@ pub fn overlay(panel: Div) -> Div {
                 .border_1()
                 .border_color(rgb(theme::BORDER))
                 .bg(rgb(theme::BACKGROUND)),
+        )
+}
+
+pub fn neighbor<T: Copy + PartialEq>(options: &[(T, &str)], current: T, is_forward: bool) -> T {
+    let position = options
+        .iter()
+        .position(|(option, _)| *option == current)
+        .unwrap_or_default();
+    let steps = if is_forward { 1 } else { options.len() - 1 };
+    options
+        .get((position + steps) % options.len())
+        .map_or(current, |(option, _)| *option)
+}
+
+pub type Choose<C> = fn(&mut Launcher, C, &mut Window, &mut Context<Launcher>);
+
+pub fn choices<C: Copy + PartialEq + 'static, const N: usize>(
+    label: &'static str,
+    options: [(C, &'static str); N],
+    selected: C,
+    focus: &FocusHandle,
+    on_choose: Choose<C>,
+    window: &Window,
+    cx: &Context<Launcher>,
+) -> Stateful<Div> {
+    let border = if focus.is_focused(window) {
+        theme::ACCENT
+    } else {
+        theme::BORDER
+    };
+    let pills = options.into_iter().map(|(choice, label)| {
+        let is_selected = choice == selected;
+        button(
+            label,
+            label,
+            if is_selected {
+                theme::TEXT
+            } else {
+                theme::TEXT_MUTED
+            },
+        )
+        .when(is_selected, |pill| pill.bg(rgb(theme::BORDER)))
+        .on_click(cx.listener(move |launcher, _, window, cx| {
+            on_choose(launcher, choice, window, cx);
+        }))
+    });
+    div()
+        .id(label)
+        .key_context(CHOICE_KEY_CONTEXT)
+        .track_focus(focus)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_3()
+        .child(
+            div()
+                .w(px(76.))
+                .flex_none()
+                .text_size(px(11.))
+                .text_color(rgb(theme::TEXT_FAINT))
+                .child(label),
+        )
+        .child(
+            div()
+                .flex()
+                .gap_1()
+                .p(px(2.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(border))
+                .children(pills),
         )
 }

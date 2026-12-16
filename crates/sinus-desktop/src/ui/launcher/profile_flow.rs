@@ -12,7 +12,7 @@ impl Launcher {
         match self.mode {
             Mode::Recall => self.pick_profile(cx),
             Mode::Profiles(_) => self.set_mode(Mode::Recall, cx),
-            Mode::Capture(_) | Mode::Edit(_) | Mode::ProfileForm(_) => return,
+            Mode::Capture(_) | Mode::Edit(_) | Mode::ProfileForm(_) | Mode::AiForm(_) => return,
         }
         window.focus(&self.focus_handle(cx), cx);
     }
@@ -175,10 +175,18 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Mode::ProfileForm(form) = &self.mode
-            && let Some(choice) = form.neighbor_choice(is_forward, window)
-        {
-            self.choose_in_profile_form(choice, window, cx);
+        match &self.mode {
+            Mode::ProfileForm(form) => {
+                if let Some(choice) = form.neighbor_choice(is_forward, window) {
+                    self.choose_in_profile_form(choice, window, cx);
+                }
+            }
+            Mode::AiForm(form) => {
+                if let Some(choice) = form.neighbor_choice(is_forward, window, cx) {
+                    self.choose_in_ai_form(choice, window, cx);
+                }
+            }
+            Mode::Recall | Mode::Capture(_) | Mode::Edit(_) | Mode::Profiles(_) => {}
         }
     }
 

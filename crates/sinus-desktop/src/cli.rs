@@ -1,3 +1,4 @@
+use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -9,10 +10,11 @@ Commands:
   toggle             Show the launcher, or hide it when it is visible
   show               Show the launcher (default)
   hide               Hide the launcher and keep it running
-  capture            Save the clipboard, a link, or a note
-  capture-screenshot Select a screen region and save it
+  capture            Save the clipboard in the background
+  capture-screenshot Select a screen region and save it in the background
   quit               Stop the launcher and the server it manages
   profile            Manage the servers Sinus connects to
+  ai                 Set up automatic tagging on the local server
 
 Profile commands:
   profile list                   List profiles; * marks the active one (alias: ls)
@@ -34,13 +36,29 @@ Profile settings:
   --data-dir <dir>               Where the local server stores its data
   --use                          Make the profile active
 
+AI commands:
+  ai status                      Show the classifier settings
+  ai enable                      Tag new items automatically
+  ai disable                     Stop tagging, but remember the settings
+  ai configure [settings]        Change the given classifier settings
+
+AI settings:
+  --enable, --disable            Turn the classifier on or off
+  --url <url>                    OpenAI-compatible endpoint, e.g. http://localhost:11434/v1
+  --model <model>                Model name; it needs image input to read screenshots
+  --api-key <secret>             Save this API key
+  --api-key-stdin                Save an API key read from standard input
+  --api-key-env <variable>       Read the API key from an environment variable
+  --clear-api-key                Forget the API key
+
 Options:
+  --note             Open the form to add a note before saving (capture commands)
   --config <path>    Use this desktop config file
   --profile <name>   Use this profile instead of the configured one
   --socket <path>    Use this IPC socket
   -h, --help         Print this help";
 
-const LAUNCH_FLAGS: [&str; 3] = ["--config", "--profile", "--socket"];
+const LAUNCH_FLAGS: [&str; 4] = ["--config", "--profile", "--socket", "--note"];
 const PROFILE_FLAGS: [&str; 2] = ["--config", "--socket"];
 const PROFILE_SETTING_FLAGS: [&str; 12] = [
     "--config",
@@ -57,6 +75,20 @@ const PROFILE_SETTING_FLAGS: [&str; 12] = [
     "--use",
 ];
 
+const AI_FLAGS: [&str; 2] = ["--config", "--socket"];
+const AI_SETTING_FLAGS: [&str; 10] = [
+    "--config",
+    "--socket",
+    "--enable",
+    "--disable",
+    "--url",
+    "--model",
+    "--api-key",
+    "--api-key-stdin",
+    "--api-key-env",
+    "--clear-api-key",
+];
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Action {
     Toggle,
@@ -64,7 +96,9 @@ pub enum Action {
     Show,
     Hide,
     Capture,
+    CaptureWithNote,
     CaptureScreenshot,
+    CaptureScreenshotWithNote,
     Quit,
 }
 
@@ -77,6 +111,14 @@ impl Action {
             "capture" => Some(Self::Capture),
             "capture-screenshot" => Some(Self::CaptureScreenshot),
             "quit" => Some(Self::Quit),
+            _ => None,
+        }
+    }
+
+    const fn with_note(self) -> Option<Self> {
+        match self {
+            Self::Capture => Some(Self::CaptureWithNote),
+            Self::CaptureScreenshot => Some(Self::CaptureScreenshotWithNote),
             _ => None,
         }
     }
@@ -135,11 +177,52 @@ pub struct ProfileOptions {
     pub socket: Option<PathBuf>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub enum ApiKeySource {
+    Given(String),
+    Stdin,
+    Env(String),
+    Clear,
+}
+
+impl fmt::Debug for ApiKeySource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Given(_) => f.write_str("Given(<redacted>)"),
+            Self::Stdin => f.write_str("Stdin"),
+            Self::Env(env) => f.debug_tuple("Env").field(env).finish(),
+            Self::Clear => f.write_str("Clear"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AiChange {
+    pub enabled: Option<bool>,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub api_key: Option<ApiKeySource>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AiCommand {
+    Status,
+    Configure(AiChange),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiOptions {
+    pub command: AiCommand,
+    pub config: Option<PathBuf>,
+    pub socket: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Invocation {
     Help,
     Run(LaunchOptions),
     Profile(ProfileOptions),
+    Ai(AiOptions),
 }
 
 #[derive(Default)]
@@ -155,6 +238,8 @@ struct Arguments {
     bind: Option<SocketAddr>,
     data_dir: Option<PathBuf>,
     activate: bool,
+    has_note: bool,
+    ai: AiChange,
 }
 
 pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Invocation, String> {
@@ -191,6 +276,10 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Invocation, 
             let rest = rest.to_vec();
             parsed.into_profile_options(&rest).map(Invocation::Profile)
         }
+        Some((command, rest)) if command == "ai" => {
+            let rest = rest.to_vec();
+            parsed.into_ai_options(&rest).map(Invocation::Ai)
+        }
         _ => parsed.into_launch_options().map(Invocation::Run),
     }
 }
@@ -202,13 +291,24 @@ impl Arguments {
             "--auth-none" => self.set_auth(AuthSource::Given(RemoteAuth::None))?,
             "--local" => self.is_local = true,
             "--use" => self.activate = true,
+            "--note" => self.has_note = true,
+            "--enable" => self.set_enabled(true)?,
+            "--disable" => self.set_enabled(false)?,
+            "--api-key-stdin" => self.set_api_key(ApiKeySource::Stdin)?,
+            "--clear-api-key" => self.set_api_key(ApiKeySource::Clear)?,
             _ => return Ok(false),
         }
         Ok(true)
     }
 
     fn set_value(&mut self, flag: &str, value: Option<String>) -> Result<(), String> {
-        let is_known = LAUNCH_FLAGS.contains(&flag) || PROFILE_SETTING_FLAGS.contains(&flag);
+        let is_known = [
+            LAUNCH_FLAGS.as_slice(),
+            PROFILE_SETTING_FLAGS.as_slice(),
+            AI_SETTING_FLAGS.as_slice(),
+        ]
+        .iter()
+        .any(|flags| flags.contains(&flag));
         if !is_known {
             return Err(format!("unknown argument: {flag}"));
         }
@@ -239,6 +339,9 @@ impl Arguments {
                 self.bind = Some(bind);
             }
             "--data-dir" => self.data_dir = Some(value.into()),
+            "--model" => self.ai.model = Some(value),
+            "--api-key" => self.set_api_key(ApiKeySource::Given(value))?,
+            "--api-key-env" => self.set_api_key(ApiKeySource::Env(value))?,
             _ => return Err(format!("unknown argument: {flag}")),
         }
         Ok(())
@@ -247,6 +350,20 @@ impl Arguments {
     fn set_auth(&mut self, auth: AuthSource) -> Result<(), String> {
         if self.auth.replace(auth).is_some() {
             return Err("only one way to sign in is allowed".to_string());
+        }
+        Ok(())
+    }
+
+    fn set_enabled(&mut self, enabled: bool) -> Result<(), String> {
+        if self.ai.enabled.replace(enabled).is_some() {
+            return Err("pass either --enable or --disable once".to_string());
+        }
+        Ok(())
+    }
+
+    fn set_api_key(&mut self, api_key: ApiKeySource) -> Result<(), String> {
+        if self.ai.api_key.replace(api_key).is_some() {
+            return Err("only one way to set the API key is allowed".to_string());
         }
         Ok(())
     }
@@ -269,6 +386,13 @@ impl Arguments {
             }
         };
         self.allow_flags(&LAUNCH_FLAGS)?;
+        let action = if self.has_note {
+            action
+                .with_note()
+                .ok_or("--note only works with capture and capture-screenshot")?
+        } else {
+            action
+        };
         Ok(LaunchOptions {
             action,
             config: self.config,
@@ -324,6 +448,48 @@ impl Arguments {
             }
         };
         Ok(ProfileOptions {
+            command,
+            config: self.config,
+            socket: self.socket,
+        })
+    }
+
+    fn into_ai_options(self, words: &[String]) -> Result<AiOptions, String> {
+        let words: Vec<_> = words.iter().map(String::as_str).collect();
+        self.allow_flags(if words.first() == Some(&"configure") {
+            &AI_SETTING_FLAGS
+        } else {
+            &AI_FLAGS
+        })?;
+        let toggled = |enabled| {
+            AiCommand::Configure(AiChange {
+                enabled: Some(enabled),
+                ..AiChange::default()
+            })
+        };
+        let command = match words.as_slice() {
+            ["status"] => AiCommand::Status,
+            ["enable"] => toggled(true),
+            ["disable"] => toggled(false),
+            ["configure"] => {
+                let change = AiChange {
+                    base_url: self.url,
+                    ..self.ai
+                };
+                if change == AiChange::default() {
+                    return Err("nothing to change; pass at least one setting".to_string());
+                }
+                AiCommand::Configure(change)
+            }
+            ["status" | "enable" | "disable" | "configure", extra, ..] => {
+                return Err(format!("unexpected argument: {extra}"));
+            }
+            [other, ..] => return Err(format!("unknown ai command: {other}")),
+            [] => {
+                return Err("ai needs a command: status, configure, enable, or disable".to_string());
+            }
+        };
+        Ok(AiOptions {
             command,
             config: self.config,
             socket: self.socket,
@@ -398,6 +564,20 @@ mod tests {
                 LaunchOptions {
                     action: Action::CaptureScreenshot,
                     profile: Some("vps".into()),
+                    ..LaunchOptions::default()
+                },
+            ),
+            (
+                "capture --note",
+                LaunchOptions {
+                    action: Action::CaptureWithNote,
+                    ..LaunchOptions::default()
+                },
+            ),
+            (
+                "--note capture-screenshot",
+                LaunchOptions {
+                    action: Action::CaptureScreenshotWithNote,
                     ..LaunchOptions::default()
                 },
             ),
@@ -524,6 +704,59 @@ mod tests {
     }
 
     #[test]
+    fn ai_commands_describe_only_what_changes() {
+        let change = AiChange::default();
+        let api_key = |source| AiChange {
+            api_key: Some(source),
+            ..change.clone()
+        };
+        let toggled = |enabled| AiChange {
+            enabled: Some(enabled),
+            ..change.clone()
+        };
+        let cases = [
+            ("status", AiCommand::Status),
+            ("enable", AiCommand::Configure(toggled(true))),
+            ("disable", AiCommand::Configure(toggled(false))),
+            (
+                "configure --enable --url http://a.b/v1 --model m --api-key=--k",
+                AiCommand::Configure(AiChange {
+                    enabled: Some(true),
+                    base_url: Some("http://a.b/v1".into()),
+                    model: Some("m".into()),
+                    api_key: Some(ApiKeySource::Given("--k".into())),
+                }),
+            ),
+            (
+                "configure --api-key-stdin",
+                AiCommand::Configure(api_key(ApiKeySource::Stdin)),
+            ),
+            (
+                "configure --api-key-env KEY",
+                AiCommand::Configure(api_key(ApiKeySource::Env("KEY".into()))),
+            ),
+            (
+                "configure --clear-api-key",
+                AiCommand::Configure(api_key(ApiKeySource::Clear)),
+            ),
+        ];
+        for (line, command) in cases {
+            let expected = AiOptions {
+                command,
+                config: Some("/d.toml".into()),
+                socket: Some("/s.sock".into()),
+            };
+            assert_eq!(
+                parse(&format!("--config /d.toml ai {line} --socket=/s.sock")),
+                Ok(Invocation::Ai(expected)),
+                "{line:?}"
+            );
+        }
+        let secret = parse("ai configure --api-key sk-secret");
+        assert!(!format!("{secret:?}").contains("sk-secret"));
+    }
+
+    #[test]
     fn rejects_ambiguous_or_incomplete_input() {
         for line in [
             "launch",
@@ -559,6 +792,20 @@ mod tests {
             "profile add vps --local=yes",
             "profile add vps --local --bind localhost",
             "profile edit vps",
+            "show --note",
+            "capture --note=yes",
+            "capture --model m",
+            "profile list --note",
+            "ai",
+            "ai nope",
+            "ai status extra",
+            "ai status --model m",
+            "ai enable --enable",
+            "ai configure",
+            "ai configure --enable --disable",
+            "ai configure --api-key",
+            "ai configure --api-key k --clear-api-key",
+            "ai configure --token k",
         ] {
             assert!(parse(line).is_err(), "{line:?}");
         }

@@ -13,11 +13,12 @@ use tempfile::TempDir;
 
 use crate::common::{FakeClipboard, LiveServer, select, start_recall_with_plugins, wait_for};
 
-const BUILTINS: [&str; 6] = [
+const BUILTINS: [&str; 7] = [
     "Capture Clipboard",
     "Capture Screenshot",
     "Switch Profile",
     "Manage Profiles",
+    "AI Classifier Settings",
     "Refresh Vault",
     "Quit Sinus",
 ];
@@ -147,6 +148,7 @@ async fn command_mode_lists_filters_and_navigates_despite_broken_plugins() {
     let built_in = [
         ("clipboard", CommandEffect::Window(WindowCommand::Capture)),
         ("profile", CommandEffect::PickProfile),
+        ("ai class", CommandEffect::ConfigureAi),
         ("refresh", CommandEffect::Recall(RecallCommand::Refresh)),
         ("quit", CommandEffect::Window(WindowCommand::Quit)),
     ];

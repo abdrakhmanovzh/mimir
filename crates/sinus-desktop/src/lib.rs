@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod capture;
 pub mod cli;
 pub mod error;

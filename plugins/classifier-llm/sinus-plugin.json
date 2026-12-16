@@ -6,7 +6,7 @@
   "entry": "init.luau",
   "priority": 50,
   "hooks": ["item.classify"],
-  "permissions": ["items.read", "items.enrich", "ai.call", "kv"],
+  "permissions": ["items.read", "items.enrich", "ai.call", "blobs.read", "kv"],
   "config_schema": {
     "base_url": {
       "type": "string",
@@ -14,7 +14,11 @@
     },
     "model": {
       "type": "string",
-      "default": "qwen2.5:7b"
+      "default": "qwen2.5vl:7b"
+    },
+    "api_key": {
+      "type": "string",
+      "default": ""
     },
     "api_key_env": {
       "type": "string",

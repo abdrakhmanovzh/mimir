@@ -14,21 +14,29 @@ use crate::recall::{ConnectionStatus, RecallDriver, reconnect_delay};
 
 const HEALTHY_UPTIME_RESET: Duration = Duration::from_secs(30);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerOwnership {
+    Own,
+    Foreign,
+}
+
 pub async fn run_session(
     target: DesktopResult<ServerTarget>,
     recall: &mut RecallDriver,
     stop: watch::Receiver<bool>,
-) {
+) -> ServerOwnership {
+    let mut ownership = ServerOwnership::Own;
     match target {
         Err(err) => recall.report_connection(ConnectionStatus::Error(err.to_string())),
         Ok(ServerTarget::Remote(client)) => {
+            ownership = ServerOwnership::Foreign;
             until_stopped(stopped(stop.clone()), recall.run(client)).await;
         }
         Ok(ServerTarget::Managed(config)) => {
             let connected =
                 until_stopped(stopped(stop.clone()), start_server(&config, recall)).await;
             if let Some((client, server)) = connected {
-                tokio::join!(
+                (_, ownership) = tokio::join!(
                     until_stopped(stopped(stop.clone()), recall.run(client)),
                     supervise_managed_server(config, server, stop.clone()),
                 );
@@ -36,13 +44,14 @@ pub async fn run_session(
         }
     }
     stopped(stop).await;
+    ownership
 }
 
 async fn supervise_managed_server(
     config: LocalServerConfig,
     mut server: ManagedServer,
     stop: watch::Receiver<bool>,
-) {
+) -> ServerOwnership {
     let mut stop = pin!(stopped(stop));
     let mut started_at = Instant::now();
     let mut restarts = 0usize;
@@ -50,7 +59,7 @@ async fn supervise_managed_server(
     loop {
         if !server.is_owned() {
             stop.await;
-            return;
+            return ServerOwnership::Foreign;
         }
 
         let exited = tokio::select! {
@@ -58,7 +67,7 @@ async fn supervise_managed_server(
                 if let Err(err) = server.shutdown().await {
                     tracing::error!(error = %err, "failed to stop the managed server");
                 }
-                return;
+                return ServerOwnership::Own;
             }
             exited = server.wait_exited() => exited,
         };
@@ -78,12 +87,12 @@ async fn supervise_managed_server(
             .await
             .is_none()
         {
-            return;
+            return ServerOwnership::Own;
         }
         restarts += 1;
 
         let Some(restarted) = until_stopped(stop.as_mut(), restart_server(&config)).await else {
-            return;
+            return ServerOwnership::Own;
         };
         server = restarted;
         started_at = Instant::now();

@@ -1,24 +1,16 @@
 use std::fs;
 use std::path::PathBuf;
 
-use async_trait::async_trait;
 use image::ImageFormat;
 use sinus_client_sdk::{BlobResponse, Bytes};
 use sinus_desktop::capture::{CaptureDraft, MAX_UPLOAD_BYTES};
 use sinus_desktop::recall::RecallHandle;
-use sinus_platform::{ClipboardContent, PlatformError, PlatformResult, ScreenshotCapturer};
+use sinus_platform::{ClipboardContent, PlatformError};
 use sinus_protocol::ItemDetail;
 
-use crate::common::{FakeClipboard, LiveServer, encoded_image, start_recall, wait_for};
-
-struct FakeScreenshot(fn() -> PlatformResult<Bytes>);
-
-#[async_trait]
-impl ScreenshotCapturer for FakeScreenshot {
-    async fn capture_region(&self) -> PlatformResult<Bytes> {
-        (self.0)()
-    }
-}
+use crate::common::{
+    FakeClipboard, FakeScreenshot, LiveServer, encoded_image, start_recall, wait_for,
+};
 
 async fn save(server: &LiveServer, recall: &RecallHandle, draft: CaptureDraft) -> ItemDetail {
     let capture = draft.into_capture(" why it matters ", "#Rust, gpui rust");
