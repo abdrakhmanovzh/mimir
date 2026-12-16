@@ -60,6 +60,7 @@ fn changed_settings(
     };
     Ok(AiClassifierSettings {
         enabled: change.enabled.unwrap_or(saved.enabled),
+        protocol: change.protocol.unwrap_or_else(|| saved.protocol.clone()),
         base_url,
         model: change.model.unwrap_or_else(|| saved.model.clone()),
         api_key,
@@ -74,7 +75,8 @@ fn status(settings: &AiClassifierSettings, path: &Path) -> String {
         "disabled"
     };
     format!(
-        "AI classifier  {state}\nBase URL       {}\nModel          {}\nAPI key        {}\nSaved in       {}",
+        "Classifier     {state}\nProtocol       {}\nBase URL       {}\nModel          {}\nAPI key        {}\nSaved in       {}",
+        settings.protocol,
         hide_password(&settings.base_url),
         settings.model,
         key_summary(settings),

@@ -317,11 +317,11 @@ mod tests {
 
             [plugins]
             dirs = ["/opt/plugins"]
-            enabled = ["auth-token", "classifier-llm"]
+            enabled = ["auth-token", "classifier-system1"]
             hot_reload = true
 
-            [plugins.config.classifier-llm]
-            model = "qwen2.5:7b"
+            [plugins.config.classifier-system1]
+            model = "jev-latest"
 
             [worker]
             poll_interval_ms = 250
@@ -337,15 +337,15 @@ mod tests {
                 config.effective_enabled_plugins(),
                 config.server.data_dir,
                 config.auth.plugin,
-                config.plugins.config["classifier-llm"]["model"].clone(),
+                config.plugins.config["classifier-system1"]["model"].clone(),
                 config.worker.max_attempts,
             ),
             (
                 9000,
-                vec!["auth-token".to_string(), "classifier-llm".to_string()],
+                vec!["auth-token".to_string(), "classifier-system1".to_string()],
                 PathBuf::from("/srv/mimir"),
                 "auth-token".to_string(),
-                Value::String("qwen2.5:7b".into()),
+                Value::String("jev-latest".into()),
                 5,
             )
         );

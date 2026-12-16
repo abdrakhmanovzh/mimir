@@ -34,6 +34,19 @@ pub fn workspace_plugins_dir() -> PathBuf {
         .join("plugins")
 }
 
+fn override_with_local_network(id: &str, plugin_root: &Path) {
+    let original = workspace_plugins_dir().join(id);
+    let copy = plugin_root.join(id);
+    std::fs::create_dir_all(&copy).unwrap();
+    std::fs::copy(original.join("init.luau"), copy.join("init.luau")).unwrap();
+
+    let raw = std::fs::read(original.join("mimir-plugin.json")).unwrap();
+    let mut manifest: Value = serde_json::from_slice(&raw).unwrap();
+    let permissions = manifest["permissions"].as_array_mut().unwrap();
+    permissions.push(json!("network.local"));
+    std::fs::write(copy.join("mimir-plugin.json"), manifest.to_string()).unwrap();
+}
+
 pub fn sample_png(width: u32, height: u32) -> Vec<u8> {
     let mut png = Cursor::new(Vec::new());
     DynamicImage::ImageRgb8(RgbImage::from_pixel(width, height, Rgb([20, 120, 220])))
@@ -179,6 +192,36 @@ return {
     }
 }
 
+pub fn filing_plugin() -> TestPlugin {
+    TestPlugin {
+        id: "test-filing",
+        manifest: json!({
+            "id": "test-filing",
+            "name": "Test Collection Filing",
+            "version": "0.1.0",
+            "target": "server",
+            "priority": 20,
+            "hooks": ["item.extract"],
+            "permissions": ["items.enrich"]
+        }),
+        source: r#"
+return {
+    ["item.extract"] = function(ctx)
+        local names = {}
+        for _, collection in ctx.collections do
+            table.insert(names, `{collection.name}:{collection.kind}`)
+        end
+        table.sort(names)
+        return {
+            collection_ids = string.split(ctx.item.raw_text, " "),
+            data = { names = names },
+        }
+    end,
+}
+"#,
+    }
+}
+
 pub fn post_plugin() -> TestPlugin {
     TestPlugin {
         id: "test-post",
@@ -300,7 +343,7 @@ pub struct TestAppBuilder {
     plugins: Vec<TestPlugin>,
     builtins: Vec<String>,
     plugin_configs: BTreeMap<String, Map<String, Value>>,
-    allow_private_ips: bool,
+    local_network: Vec<String>,
     env: HashMap<String, String>,
     worker: WorkerSettings,
     max_upload_bytes: usize,
@@ -329,8 +372,8 @@ impl TestAppBuilder {
         self
     }
 
-    pub const fn allow_private_ips(mut self) -> Self {
-        self.allow_private_ips = true;
+    pub fn local_network(mut self, id: &str) -> Self {
+        self.local_network.push(id.to_string());
         self
     }
 
@@ -375,6 +418,9 @@ impl TestAppBuilder {
             std::fs::write(plugin_dir.join("init.luau"), plugin.source).unwrap();
             enabled.push(plugin.id.to_string());
         }
+        for id in &self.local_network {
+            override_with_local_network(id, &plugin_root);
+        }
 
         let db = match self.db {
             Some(db) => db,
@@ -391,7 +437,6 @@ impl TestAppBuilder {
                 enabled: Some(enabled),
                 target: PluginTarget::Server,
                 plugin_configs: self.plugin_configs,
-                allow_private_ips: self.allow_private_ips,
                 ..RuntimeConfig::default()
             },
             host,
@@ -460,7 +505,7 @@ impl TestApp {
             plugins: Vec::new(),
             builtins: Vec::new(),
             plugin_configs: BTreeMap::new(),
-            allow_private_ips: false,
+            local_network: Vec::new(),
             env: HashMap::new(),
             worker: WorkerSettings {
                 poll_interval_ms: 50,

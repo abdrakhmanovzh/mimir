@@ -322,7 +322,7 @@ async fn reprocess_rejects_unknown_item_and_disabled_plugin() {
     let unknown_plugin = app
         .post(
             &format!("/v1/items/{id}/reprocess"),
-            json!({ "plugin_id": "classifier-llm" }),
+            json!({ "plugin_id": "classifier-system1" }),
         )
         .await
         .status;

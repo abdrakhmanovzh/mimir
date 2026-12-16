@@ -72,7 +72,12 @@ async fn bundled_plugins_serve_without_any_plugin_directory() {
             .iter()
             .map(|plugin| plugin.id.as_str())
             .collect::<Vec<_>>(),
-        ["auth-none", "auth-token", "classifier-llm", "extractor-web"]
+        [
+            "auth-none",
+            "auth-token",
+            "classifier-system1",
+            "extractor-web"
+        ]
     );
 }
 

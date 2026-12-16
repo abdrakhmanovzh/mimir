@@ -49,13 +49,13 @@ plugin = "auth-none"
 
 [plugins]
 dirs = ["./plugins", "~/.config/mimir/plugins"]
-enabled = ["auth-none", "extractor-web", "classifier-llm", "reading-time"]
+enabled = ["auth-none", "extractor-web", "classifier-system1", "reading-time"]
 
 [plugins.config.reading-time]
 words_per_minute = 200
 ```
 
-- When `enabled` is **omitted**, only the configured auth plugin and `extractor-web` are enabled. Everything else, including the bundled `classifier-llm` and your own plugins, is opt-in.
+- When `enabled` is **omitted**, only the configured auth plugin and `extractor-web` are enabled. Everything else, including the bundled `classifier-system1` and your own plugins, is opt-in.
 - When `enabled` is **present**, it is the complete list. Include the auth plugin, or the server refuses to start.
 - An `enabled` entry that matches no discovered plugin is silently ignored. Check `GET /v1/plugins`, which lists every discovered plugin with its `enabled` flag, hooks, and permissions.
 - Keys under `[plugins.config.<id>]` must exist in that plugin's `config_schema`.
@@ -89,7 +89,7 @@ words_per_minute = 200
 | `priority` | integer | `100` | **Lower number = higher precedence** |
 | `hooks` | string[] | `[]` | Names from [section 3](#3-hook-lifecycle--contracts). Unknown names are rejected |
 | `permissions` | string[] | `[]` | Names from [section 4](#4-permissions--sandbox-model). Unknown names are rejected |
-| `allowed_hosts` | string[] | `[]` | Outbound host allowlist for `mimir.http` and `mimir.ai`. Empty means no host restriction |
+| `allowed_hosts` | string[] | `[]` | Outbound host allowlist for `mimir.http`. Empty means no host restriction |
 | `config_schema` | object | `{}` | Config keys mapped to field specs |
 
 Unknown top-level fields are ignored, so check spelling: a misspelled `permissions` grants nothing and reports nothing.
@@ -103,11 +103,11 @@ Priority sets the order in which plugins run within a hook and which plugin wins
 | Plugin | Priority |
 |---|---|
 | `auth-none`, `auth-token` | 10 |
-| `classifier-llm` | 50 |
+| `classifier-system1` | 50 |
 | `extractor-web` | 80 |
 | Unspecified | 100 |
 
-For example, a title from `classifier-llm` (50) beats one from `extractor-web` (80). To beat both, use a number below 50. Priority never moves a plugin across stages: all `item.extract` hooks run before any `item.classify` hook.
+For example, a kind from `classifier-system1` (50) beats one from `extractor-web` (80). To beat both, use a number below 50. Priority never moves a plugin across stages: all `item.extract` hooks run before any `item.classify` hook.
 
 ### `allowed_hosts` matching
 
@@ -138,7 +138,7 @@ Matching ignores case and port. Patterns are bare hosts, so an entry with a sche
 
 Resolved values are available as `mimir.config.<key>`. An optional key with neither a value nor a default is `nil`. For an enabled plugin, an unknown key, a wrong type, or a missing required key stops the server from starting. Disabled plugins are not config-checked.
 
-Prefer not to put secrets in config. Store the *name* of an environment variable, as `auth-token` does with `token_env`, and read it with `mimir.env.get`. `classifier-llm` also accepts a literal `api_key`, because `mimir ai configure` and the desktop settings form write it to a `mimir.toml` that only its owner can read.
+Prefer not to put secrets in config. Store the *name* of an environment variable, as `auth-token` does with `token_env`, and read it with `mimir.env.get`. `classifier-system1` also accepts a literal `api_key`, because `mimir ai configure` and the desktop settings form write it to a `mimir.toml` that only its owner can read.
 
 ## 3. Hook Lifecycle & Contracts
 
@@ -171,9 +171,9 @@ Every invocation creates a fresh VM and runs the entry script again, and that ti
 
 - Globals and upvalues do not survive between calls. Persist state with `mimir.kv`.
 - Top-level code also runs once at startup to validate the plugin, under the 200 ms limit. Keep it to constants and function definitions.
-- `mimir.kv`, `mimir.http`, `mimir.ai`, `mimir.html`, `mimir.image`, and `mimir.blobs` are asynchronous. Call them like normal functions from inside a hook. They fail at the top level of the script and do not work inside coroutines you create yourself. `pcall` around them works.
+- `mimir.kv`, `mimir.http`, `mimir.html`, `mimir.image`, and `mimir.blobs` are asynchronous. Call them like normal functions from inside a hook. They fail at the top level of the script and do not work inside coroutines you create yourself. `pcall` around them works.
 
-Absent optional fields are `nil`, not a null value. The exception is a JSON `null` nested inside `data` or a stored KV value, which arrives as a non-`nil` userdata sentinel. Check `type(value) == "string"` there rather than `value ~= nil`.
+Absent optional fields are `nil`, not a null value. The exception is a JSON `null` nested inside `data`, a stored KV value, or the result of `mimir.json.decode`, which arrives as a non-`nil` userdata sentinel. Check `type(value) == "string"` there rather than `value ~= nil`.
 
 ### `auth.resolve`
 
@@ -237,6 +237,7 @@ type HookContext = {
 	item: ItemSummary,
 	blobs: { BlobSummary },
 	enrichments: { EnrichmentRecord },
+	collections: { CollectionSummary },
 }
 
 type ItemSummary = {
@@ -271,6 +272,17 @@ type BlobSummary = {
 	created_at: number,
 }
 
+type CollectionSummary = {
+	id: string,
+	owner_id: string,
+	name: string,
+	kind: "manual" | "smart",
+	query: string?,
+	visibility: "private" | "unlisted" | "public",
+	created_at: number,
+	updated_at: number,
+}
+
 type EnrichmentRecord = {
 	item_id: string,
 	plugin_id: string,
@@ -294,6 +306,7 @@ type EnrichmentOutput = {
 	extracted_text: string?,
 	category: string?,
 	auto_tags: { string }?,
+	collection_ids: { string }?,
 	confidence: number?,
 	data: any?,
 }
@@ -304,6 +317,8 @@ Timestamps are Unix milliseconds. `status` is `pending`, `processing`, `ready`, 
 Use each stage for its purpose: `item.extract` fetches and reads content, `item.classify` labels it, and `item.post` does follow-up work such as archiving or notifying.
 
 **Reading earlier output.** Extracted text is on `ctx.enrichments`, not on `ctx.item`. Skip records whose `error` is set. Plugins in the same stage share one snapshot and cannot see each other's output from that stage; later stages can.
+
+**Filing into collections.** `ctx.collections` lists all of the owner's collections. Return the ids of `manual` collections in `collection_ids` to add the item to them. Ids of smart, deleted, or unknown collections are ignored. Filing only ever adds: leaving an id out does not remove the item, and reprocessing an item adds it again if the user had removed it.
 
 **How output is stored.**
 
@@ -345,8 +360,8 @@ Runs in the background after a soft or hard delete, once and without retries. Th
 | `items.enrich` | Required to declare `item.extract` or `item.classify` |
 | `env.read` | `mimir.env.get` for **any** server environment variable |
 | `kv` | `mimir.kv.*` |
-| `network` | `mimir.http.*` |
-| `ai.call` | `mimir.ai.structured` |
+| `network` | `mimir.http.*` to public addresses |
+| `network.local` | `mimir.http.*` to public, loopback, and private addresses |
 | `blobs.read` | `mimir.blobs.read` |
 | `blobs.write` | `mimir.blobs.write` |
 | `items.read` | Declarative: states that the plugin reads item context. Not enforced, since pipeline hooks always receive `ctx` |
@@ -354,7 +369,7 @@ Runs in the background after a soft or hard delete, once and without retries. Th
 | `ui.commands`, `ui.preview` | Required to run the [client hook](#7-client-plugins-mimir-desktop) of the same name. No effect in `mimir-server` |
 | `ui.slot`, `clipboard.read`, `clipboard.write` | Reserved: no hook or host function uses them yet |
 
-`mimir.plugin_id`, `mimir.config`, `mimir.log`, `mimir.crypto`, `mimir.html`, and `mimir.image` need no permission.
+`mimir.plugin_id`, `mimir.config`, `mimir.log`, `mimir.crypto`, `mimir.json`, `mimir.base64`, `mimir.html`, and `mimir.image` need no permission.
 
 Permissions are checked when a function is called. Without `pcall`, a missing permission fails the hook with `permission denied for plugin <id>: missing <permission>`. Request only what you call. As a convention, also declare `items.read` when you read `ctx`, and `items.enrich` when `item.post` returns output.
 
@@ -362,7 +377,7 @@ Permissions are checked when a function is called. Without `pcall`, a missing pe
 
 | Limit | Value |
 |---|---|
-| VM memory per invocation | 32 MiB, including HTTP bodies and blob bytes held as strings |
+| VM memory per invocation | 32 MiB, including HTTP bodies, blob bytes, and their JSON or base64 copies held as strings |
 | Startup load, `auth.resolve`, `item.ingest.before`, `ui.commands`, `ui.preview` | 200 ms wall clock, including all host calls |
 | `item.extract`, `item.classify`, `item.post`, `item.deleted` | 30 s wall clock, including all host calls |
 
@@ -378,20 +393,20 @@ These are not configurable in `mimir.toml`. Running past a limit fails the hook,
 
 ### Network access
 
-| | `mimir.http` | `mimir.ai.structured` |
+| | `network` | `network.local` |
 |---|---|---|
-| Permission | `network` | `ai.call` |
-| `allowed_hosts` | Enforced on every hop | Enforced |
-| Private and local addresses | **Blocked** | **Allowed**, so Ollama, vLLM, and llama.cpp work |
-| Redirects | Up to 5 | Not followed |
+| Public addresses | Allowed | Allowed |
+| Loopback, LAN, and other private or reserved addresses | **Blocked** | **Allowed** |
+| `allowed_hosts` | Enforced on every hop | Enforced on every hop |
+| Redirects | Up to 5, or none with `follow_redirects = false` | Same |
 | Schemes | `http`, `https` | `http`, `https` |
 | Proxy environment variables | Ignored | Ignored |
 
-For `mimir.http`, the host resolves the name, rejects the request if **any** address is loopback, private, link-local, or otherwise reserved, and then connects only to the addresses it checked. Listing a private host in `allowed_hosts` does not lift this block.
+`mimir.http` needs either permission, and `network.local` covers everything `network` does. Without `network.local`, the host resolves the name, rejects the request if **any** address is loopback, private, link-local, or otherwise reserved, and then connects only to the addresses it checked. Listing a private host in `allowed_hosts` does not lift this block.
 
-Redirects to another origin drop the `Authorization`, `Cookie`, and `Proxy-Authorization` headers. Custom headers such as `X-Api-Key` **are forwarded**, so set `allowed_hosts` when you send one.
+Redirects to another origin drop the `Authorization`, `Cookie`, and `Proxy-Authorization` headers. Custom headers such as `X-Api-Key` and the request body **are forwarded**, so set `follow_redirects = false` on every request that carries a secret or private content.
 
-> **Security: treat `ai.call` as a powerful permission.** `api_key_env` can name any server environment variable, does not need `env.read`, and is sent as a bearer token to whatever `base_url` the plugin chooses, including internal addresses. A plugin with `ai.call` and an empty `allowed_hosts` can therefore send server secrets to any host. Pin `allowed_hosts` to your model provider, for example `["api.openai.com"]` or `["localhost"]`, and review this pair first when installing someone else's plugin. The bundled `classifier-llm` leaves `allowed_hosts` empty because its `base_url` is user-configurable.
+> **Security: treat `network.local` as a powerful permission.** It lets a plugin reach services that trust your machine or network, such as admin pages and cloud metadata endpoints. With `env.read`, a plugin with either network permission and an empty `allowed_hosts` can send any server environment variable to any host it can reach. Pin `allowed_hosts` when the hosts are known, for example `["api.typesafe.ai"]` or `["localhost"]`, and review these permissions first when installing someone else's plugin. The bundled `classifier-system1` leaves `allowed_hosts` empty because its `base_url` is user-configurable.
 
 ### Host-bound scope
 
@@ -475,6 +490,7 @@ type HttpOptions = {
 	headers: { [string]: string }?,
 	timeout_ms: number?,
 	max_bytes: number?,
+	follow_redirects: boolean?,
 }
 
 type HttpRequestOptions = {
@@ -484,6 +500,7 @@ type HttpRequestOptions = {
 	body: string?,
 	timeout_ms: number?,
 	max_bytes: number?,
+	follow_redirects: boolean?,
 }
 
 type HttpResponse = {
@@ -494,7 +511,7 @@ type HttpResponse = {
 }
 ```
 
-Requires `network`.
+Requires `network` or `network.local`. See [network access](#network-access).
 
 - **Any HTTP status is a normal return, including 404 and 500.** Check `response.status`. Only transport, policy, and limit failures raise errors.
 - `method` defaults to `GET` and may be `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, or `OPTIONS`.
@@ -502,7 +519,45 @@ Requires `network`.
 - `max_bytes` defaults to and is capped at 10485760 (10 MiB). A larger body raises an error; it is not truncated.
 - `response.url` is the final URL after redirects. Response header names are lowercase, and repeated headers are joined with `", "`.
 - `Host`, `Connection`, `Content-Length`, `TE`, `Trailer`, `Transfer-Encoding`, and `Upgrade` are managed by the host, and setting one raises an error.
-- There is no JSON encoder or decoder in the sandbox.
+- With `follow_redirects = false`, a redirect response raises an error and nothing is sent to its target. The default is `true`.
+
+```lua
+local response = mimir.http.request({
+	method = "POST",
+	url = "https://api.example.com/v1/labels",
+	headers = {
+		["Content-Type"] = "application/json",
+		["X-Api-Key"] = mimir.env.get("EXAMPLE_API_KEY"),
+	},
+	body = mimir.json.encode({ text = text }),
+	follow_redirects = false,
+})
+if response.status ~= 200 then
+	error(`labels failed with HTTP {response.status}`)
+end
+local labels = mimir.json.decode(response.body).labels
+```
+
+### `mimir.json`
+
+```lua
+mimir.json.encode(value: any) -> string
+mimir.json.decode(text: string) -> any
+```
+
+- `encode` writes compact JSON with sorted object keys. Functions, recursive tables, and strings that are not valid UTF-8 raise an error. NaN and infinity become `null`.
+- A table with list items becomes an array, and any named keys next to them are dropped. Any other table becomes an object, including `{}`.
+- Arrays from `decode` stay arrays when encoded again, even when empty, so use `mimir.json.decode("[]")` where an API needs an empty array.
+- `decode` raises an error that starts with `invalid json` for malformed text. Wrap it in `pcall` for text you do not control. JSON `null` arrives as the userdata sentinel described in the [execution model](#execution-model).
+
+### `mimir.base64`
+
+```lua
+mimir.base64.encode(bytes: string) -> string
+mimir.base64.decode(text: string) -> string
+```
+
+Uses the standard alphabet with padding. The decoded side can be any binary string. `decode` raises an error that starts with `invalid base64` for anything else, including whitespace and the URL-safe alphabet.
 
 ### `mimir.html`
 
@@ -587,85 +642,31 @@ local preview = mimir.blobs.write({
 })
 ```
 
-### `mimir.ai.structured`
+### Calling AI models
 
-```lua
-mimir.ai.structured(options: AiStructuredOptions) -> { [string]: any }
+There is no AI function in the host. A plugin that calls a model builds the provider's request itself with `mimir.json`, `mimir.base64`, and `mimir.http`, so a new provider or wire format never needs a change to Mimir.
 
-type AiStructuredOptions = {
-	base_url: string,
-	model: string,
-	prompt: string,
-	schema: AiSchema,
-	system: string?,
-	images: { AiImage }?,
-	api_key: string?,
-	api_key_env: string?,
-	temperature: number?,
-	max_tokens: number?,
-	timeout_ms: number?,
-}
+[`classifier-system1`](../plugins/classifier-system1/init.luau) is the reference. It asks a System 1 decision model every question about an item in one request. Such models return choices and probabilities and do not write text.
 
-type AiImage = {
-	mime_type: string,
-	data: string,
-}
+| `protocol` | Request | API key header | Images |
+|---|---|---|---|
+| `systemone` (default) | `POST <base_url>/systemone` | `Authorization: Bearer <key>` | `assets`, with `TypeSafe-Danger-Zone-Images: true` |
+| `gemini` | `POST <base_url>/decisions` | `x-goog-api-key: <key>` | `image` blocks in `input` |
+| `openai` | `POST <base_url>/decisions` | `Authorization: Bearer <key>` | `input_image` blocks in `input` |
 
-type AiSchema = { [string]: any }
-```
+- `base_url` includes the version prefix, such as `https://api.typesafe.ai/v1`, `https://generativelanguage.googleapis.com/v1beta`, or `http://localhost:11434/v1`. A `base_url` that already ends with the request path is used as is.
+- `api_key` is used when it is set. Otherwise the key is read from the environment variable named by `api_key_env`, and an unset or blank variable is an error. With neither, no key is sent.
+- `timeout_ms` is capped at 15000, like every `mimir.http` request.
+- If the server answers an image with HTTP 400, 415, or 422, the plugin asks again with text only.
 
-Requires `ai.call`. Sends a request to `<base_url>/chat/completions` on any OpenAI-compatible server and returns an object that has been validated against `schema`.
+To add a protocol, copy the plugin directory to `~/.config/mimir/plugins`, keep its `id`, and add an entry to the `PROTOCOLS` table in `init.luau`. Then select it with `mimir ai configure --protocol <name>` or the **Protocol** field in the launcher's settings.
 
-- `base_url` includes the version prefix, such as `http://localhost:11434/v1`.
-- `api_key_env` is the **name** of an environment variable, not the key. `nil` or `""` sends no key. If the named variable is unset or blank, the call raises an error.
-- `api_key` is the key itself, for plugins whose users enter it as config. It is used only when `api_key_env` is empty. The resolved key is redacted from upstream error messages.
-- `images` attaches up to 4 images of at most 8 MiB each to the user message. `mime_type` must be an `image/` type and `data` holds the raw bytes, such as `mimir.blobs.read(id).bytes`; the host encodes them as base64. The images count towards the VM memory limit, and the model must accept image input.
-- `timeout_ms` is capped at 30000 and never exceeds the hook's remaining time.
-- The host requests strict JSON Schema output first. If the server answers 400 or 422, it retries once in JSON object mode with the schema added to the system prompt.
-- A non-2xx status, invalid JSON, or output that does not match the schema raises an error.
+When you write your own:
 
-#### Schema DSL
-
-| Syntax | Meaning |
-|---|---|
-| `"string"`, `"number"`, `"integer"`, `"boolean"` | Required primitive |
-| `"string?"`, `"number?"`, `"integer?"`, `"boolean?"` | Optional primitive object field |
-| `{ "string" }` | Array with exactly one item type |
-| `{ name = "string" }` | Nested object |
-| `{ { name = "string" } }` | Array of objects |
-
-```lua
-local result = mimir.ai.structured({
-	base_url = "http://localhost:11434/v1",
-	model = "qwen2.5:7b",
-	prompt = text,
-	schema = {
-		title = "string",
-		year = "integer?",
-		topics = { "string" },
-		authors = { { name = "string", affiliation = "string?" } },
-	},
-})
-```
-
-- The top level must be a non-empty object, and nested objects must not be empty.
-- `?` works only on primitive object fields. Arrays, nested objects, and array items cannot be optional; ask for an empty array instead.
-- Missing or null optional fields are `nil` in the result. Missing required fields and unexpected fields are errors.
-- The DSL has no enums, ranges, or descriptions. State those rules in `system` and check the values yourself, for example with `math.clamp(result.confidence, 0, 1)`.
-- Captured content is untrusted. Put it in `prompt`, keep instructions in `system`, and tell the model to treat the content as data.
-
-To read an image, pass its bytes next to the prompt:
-
-```lua
-local blob = mimir.blobs.read(preview_id)
-local result = blob and mimir.ai.structured({
-	base_url = "http://localhost:11434/v1",
-	model = "qwen2.5vl:7b",
-	prompt = "Transcribe the visible text.",
-	images = { { mime_type = blob.mime_type, data = blob.bytes } },
-	schema = { text = "string" },
-})
-```
+- Set `follow_redirects = false`, so the key and the content only go to the configured server.
+- Remove the key from any text you pass to `error` or `mimir.log`, because servers can echo it. Plugin errors are stored on the item.
+- Captured content is untrusted. Keep it apart from your instructions, and check that a returned choice is one you offered.
+- Resize images with `mimir.image.thumbnail` first. The base64 text and the encoded body are further copies that count toward the 32 MiB limit.
 
 ## 6. Minimal End-to-End Example
 
@@ -762,8 +763,8 @@ Once `status` is `ready`, `resolved_tags` contains `long-read`, and `enrichments
 2. Use the `mimir` global. Never call `require`.
 3. Keep the plugin in one script, with only constants and functions at the top level.
 4. Make the manifest `hooks` match the keys of the returned table exactly.
-5. Declare every permission you use, and set `allowed_hosts` whenever you use `network` or `ai.call` with known hosts.
-6. Remember that a lower `priority` number wins, and choose it relative to 50 (`classifier-llm`) and 80 (`extractor-web`).
+5. Declare every permission you use, and set `allowed_hosts` whenever you use `network` or `network.local` with known hosts.
+6. Remember that a lower `priority` number wins, and choose it relative to 50 (`classifier-system1`) and 80 (`extractor-web`).
 7. Read extracted text from `ctx.enrichments`, and skip records with an `error`.
 8. Return `nil` for items that do not apply. Return the full draft from `item.ingest.before`.
 9. Check `response.status`, and wrap optional host calls in `pcall`.
@@ -884,6 +885,6 @@ return {
 
 ### Differences from server plugins
 
-- Both hooks have a 200 ms limit, including any `mimir.http` or `mimir.ai` call. An error is logged, and the plugin contributes nothing to that view.
+- Both hooks have a 200 ms limit, including any `mimir.http` call. An error is logged, and the plugin contributes nothing to that view.
 - `mimir.kv` and `mimir.blobs` raise an error, even with the permission.
 - `mimir.env` reads the environment of the desktop app, not the server.

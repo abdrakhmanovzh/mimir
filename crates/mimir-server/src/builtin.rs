@@ -15,6 +15,6 @@ pub fn bundled_plugins() -> Vec<EmbeddedPlugin> {
         bundled!("auth-none"),
         bundled!("auth-token"),
         bundled!("extractor-web"),
-        bundled!("classifier-llm"),
+        bundled!("classifier-system1"),
     ]
 }

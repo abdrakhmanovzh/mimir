@@ -10,17 +10,19 @@ use crate::opener::parse_http_url;
 use crate::paths::default_config_dir;
 use crate::profile::write_atomically;
 
-pub const DEFAULT_AI_BASE_URL: &str = "http://localhost:11434/v1";
-pub const DEFAULT_AI_MODEL: &str = "qwen2.5vl:7b";
+pub const DEFAULT_AI_PROTOCOL: &str = "systemone";
+pub const DEFAULT_AI_BASE_URL: &str = "https://api.typesafe.ai/v1";
+pub const DEFAULT_AI_MODEL: &str = "jev-latest";
 
 const SERVER_CONFIG_FILENAME: &str = "mimir.toml";
-const CLASSIFIER_PLUGIN: &str = "classifier-llm";
+const CLASSIFIER_PLUGIN: &str = "classifier-system1";
 const EXTRACTOR_PLUGIN: &str = "extractor-web";
 const DEFAULT_AUTH_PLUGIN: &str = "auth-none";
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct AiClassifierSettings {
     pub enabled: bool,
+    pub protocol: String,
     pub base_url: String,
     pub model: String,
     pub api_key: Option<String>,
@@ -31,6 +33,7 @@ impl Default for AiClassifierSettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            protocol: DEFAULT_AI_PROTOCOL.to_string(),
             base_url: DEFAULT_AI_BASE_URL.to_string(),
             model: DEFAULT_AI_MODEL.to_string(),
             api_key: None,
@@ -43,6 +46,7 @@ impl fmt::Debug for AiClassifierSettings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AiClassifierSettings")
             .field("enabled", &self.enabled)
+            .field("protocol", &self.protocol)
             .field("base_url", &self.base_url)
             .field("model", &self.model)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
@@ -55,8 +59,10 @@ impl AiClassifierSettings {
     fn validate(&self) -> Result<(), String> {
         parse_http_url(&self.base_url)
             .map_err(|reason| format!("invalid ai base_url {:?}: {reason}", self.base_url))?;
-        if self.model.trim().is_empty() {
-            return Err("ai model must not be empty".into());
+        for (name, value) in [("protocol", &self.protocol), ("model", &self.model)] {
+            if value.trim().is_empty() {
+                return Err(format!("ai {name} must not be empty"));
+            }
         }
         Ok(())
     }
@@ -89,6 +95,7 @@ pub fn load_ai_settings(path: &Path) -> PlatformResult<AiClassifierSettings> {
     let defaults = AiClassifierSettings::default();
     Ok(AiClassifierSettings {
         enabled,
+        protocol: setting("protocol").unwrap_or(defaults.protocol),
         base_url: setting("base_url").unwrap_or(defaults.base_url),
         model: setting("model").unwrap_or(defaults.model),
         api_key: setting("api_key"),
@@ -154,10 +161,11 @@ fn apply(table: &mut Table, settings: &AiClassifierSettings) -> Result<(), Strin
 
     let config = subtable(subtable(plugins, "config")?, CLASSIFIER_PLUGIN)?;
     for (name, value) in [
-        ("base_url", Some(&settings.base_url)),
-        ("model", Some(&settings.model)),
-        ("api_key", settings.api_key.as_ref()),
-        ("api_key_env", settings.api_key_env.as_ref()),
+        ("protocol", Some(settings.protocol.as_str())),
+        ("base_url", Some(settings.base_url.as_str())),
+        ("model", Some(settings.model.as_str())),
+        ("api_key", settings.api_key.as_deref()),
+        ("api_key_env", settings.api_key_env.as_deref()),
     ] {
         match value {
             Some(value) => config.insert(name.into(), value.trim().into()),

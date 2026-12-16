@@ -167,9 +167,9 @@ mod tests {
         fn selects_kind_from_highest_priority_plugin() {
             let entries = vec![
                 enrichment("extractor-web", Some("webpage"), None, &[], None),
-                enrichment("classifier-llm", Some("Article"), None, &[], None),
+                enrichment("classifier-system1", Some("Article"), None, &[], None),
             ];
-            let priority = vec!["classifier-llm".into(), "extractor-web".into()];
+            let priority = vec!["classifier-system1".into(), "extractor-web".into()];
 
             let resolved = resolve_enrichments(&[], &entries, &priority);
 
@@ -180,9 +180,9 @@ mod tests {
         fn falls_back_to_lower_priority_plugin_when_field_is_missing() {
             let entries = vec![
                 enrichment("extractor-web", None, Some("Extracted Title"), &[], None),
-                enrichment("classifier-llm", Some("article"), None, &[], None),
+                enrichment("classifier-system1", Some("article"), None, &[], None),
             ];
-            let priority = vec!["classifier-llm".into(), "extractor-web".into()];
+            let priority = vec!["classifier-system1".into(), "extractor-web".into()];
 
             let resolved = resolve_enrichments(&[], &entries, &priority);
 
@@ -208,10 +208,10 @@ mod tests {
         fn places_user_tags_before_plugin_tags_without_duplicates() {
             let entries = vec![
                 enrichment("extractor-web", None, None, &["Web", "Rust"], None),
-                enrichment("classifier-llm", None, None, &["rust", "systems"], None),
+                enrichment("classifier-system1", None, None, &["rust", "systems"], None),
             ];
             let user_tags = vec!["  Research ".into(), "rust".into()];
-            let priority = vec!["classifier-llm".into(), "extractor-web".into()];
+            let priority = vec!["classifier-system1".into(), "extractor-web".into()];
 
             let resolved = resolve_enrichments(&user_tags, &entries, &priority);
 

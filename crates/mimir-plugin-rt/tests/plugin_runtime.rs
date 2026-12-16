@@ -108,6 +108,7 @@ fn sample_hook_context() -> HookContext {
         },
         blobs: vec![],
         enrichments: vec![],
+        collections: vec![],
     }
 }
 

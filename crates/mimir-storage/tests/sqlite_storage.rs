@@ -99,7 +99,7 @@ async fn enrichment_recompute_updates_resolved_fields_and_fts_index() {
 
     db.upsert_enrichment(EnrichmentInput {
         item_id: created.id.clone(),
-        plugin_id: "classifier-llm".into(),
+        plugin_id: "classifier-system1".into(),
         stage: JobStage::Classify,
         detected_kind: Some("article".into()),
         title: None,
@@ -118,7 +118,7 @@ async fn enrichment_recompute_updates_resolved_fields_and_fts_index() {
     let resolved = db
         .recompute_resolved(
             &created.id,
-            &["classifier-llm".into(), "extractor-web".into()],
+            &["classifier-system1".into(), "extractor-web".into()],
             1_300,
         )
         .await

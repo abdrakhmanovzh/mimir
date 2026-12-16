@@ -160,6 +160,7 @@ pub fn choices<C: Copy + PartialEq + 'static, const N: usize>(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .gap_1()
                 .p(px(2.))
                 .rounded(px(8.))
