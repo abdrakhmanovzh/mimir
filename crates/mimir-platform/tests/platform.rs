@@ -448,6 +448,9 @@ fn ai_settings_edit_only_the_classifier_and_stay_private() {
         model: "decision-1".into(),
         api_key: Some("sk-secret".into()),
         api_key_env: None,
+        categories: vec!["home lab".into(), "other".into()],
+        tags: vec!["rust".into(), "gpui".into()],
+        tag_threshold: 0.875,
     };
     assert!(!format!("{direct:?}").contains("sk-secret"));
     assert_eq!(
@@ -455,7 +458,14 @@ fn ai_settings_edit_only_the_classifier_and_stay_private() {
         AiClassifierSettings::default()
     );
 
-    save_ai_settings(&path, &direct).unwrap();
+    let untidy = AiClassifierSettings {
+        categories: [" Home Lab ", "other", "", "OTHER"]
+            .map(String::from)
+            .into(),
+        tags: ["Rust", " rust", "GPUI", " "].map(String::from).into(),
+        ..direct.clone()
+    };
+    save_ai_settings(&path, &untidy).unwrap();
     assert_eq!(load_ai_settings(&path).unwrap(), direct);
     assert_eq!(
         fs::metadata(&path).unwrap().permissions().mode() & 0o777,
@@ -477,6 +487,7 @@ fn ai_settings_edit_only_the_classifier_and_stay_private() {
         enabled: false,
         api_key: None,
         api_key_env: Some("AI_KEY".into()),
+        tags: Vec::new(),
         ..direct
     };
     let enabled = AiClassifierSettings {
@@ -488,6 +499,9 @@ fn ai_settings_edit_only_the_classifier_and_stay_private() {
         base_url = "https://api.example.com/v1"
         model = "decision-1"
         api_key_env = "AI_KEY"
+        categories = ["home lab", "other"]
+        tags = []
+        tag_threshold = 0.875
         max_prompt_chars = 100
     }
     .into();
@@ -508,24 +522,101 @@ fn ai_settings_edit_only_the_classifier_and_stay_private() {
         assert_eq!(read(), expected);
         assert_eq!(&load_ai_settings(&path).unwrap(), settings);
     }
+}
 
+#[test]
+fn invalid_ai_settings_are_not_saved() {
+    use mimir_platform::{AiClassifierSettings, save_ai_settings};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mimir.toml");
     for invalid in [
         AiClassifierSettings {
             base_url: "localhost:11434".into(),
-            ..enabled.clone()
+            ..AiClassifierSettings::default()
         },
         AiClassifierSettings {
             protocol: " ".into(),
-            ..enabled.clone()
+            ..AiClassifierSettings::default()
         },
         AiClassifierSettings {
             model: " ".into(),
-            ..enabled
+            ..AiClassifierSettings::default()
+        },
+        AiClassifierSettings {
+            categories: vec![" ".into()],
+            ..AiClassifierSettings::default()
+        },
+        AiClassifierSettings {
+            categories: (0..256).map(|index| index.to_string()).collect(),
+            ..AiClassifierSettings::default()
+        },
+        AiClassifierSettings {
+            tag_threshold: 1.01,
+            ..AiClassifierSettings::default()
+        },
+        AiClassifierSettings {
+            tag_threshold: f64::NAN,
+            ..AiClassifierSettings::default()
         },
     ] {
         assert!(save_ai_settings(&path, &invalid).is_err(), "{invalid:?}");
     }
-    assert_eq!(read(), expected);
+    assert!(!path.exists());
+}
+
+#[test]
+fn ai_labels_default_to_the_bundled_manifest_and_bad_ones_are_reported() {
+    use mimir_platform::{AiClassifierSettings, load_ai_settings};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mimir.toml");
+    let manifest: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../plugins/classifier-system1/mimir-plugin.json"
+    ))
+    .unwrap();
+    let schema = &manifest["config_schema"];
+    let defaults = AiClassifierSettings::default();
+    assert_eq!(
+        serde_json::json!([defaults.categories, defaults.tags, defaults.tag_threshold]),
+        serde_json::json!([
+            schema["categories"]["default"],
+            schema["tags"]["default"],
+            schema["tag_threshold"]["default"]
+        ])
+    );
+
+    let load = |line: &str| {
+        fs::write(
+            &path,
+            format!("[plugins.config.classifier-system1]\n{line}\n"),
+        )
+        .unwrap();
+        load_ai_settings(&path)
+    };
+    assert_eq!(
+        load("tags = [\" Rust\", \"rust\", \"\"]\ntag_threshold = 1").unwrap(),
+        AiClassifierSettings {
+            tags: vec!["rust".into()],
+            tag_threshold: 1.0,
+            ..defaults
+        }
+    );
+    for (line, key) in [
+        ("categories = \"work\"", "categories"),
+        ("categories = [1]", "categories"),
+        ("tags = [\"rust\", true]", "tags"),
+        ("tag_threshold = \"0.8\"", "tag_threshold"),
+        ("tag_threshold = -0.1", "tag_threshold"),
+        ("tag_threshold = 2", "tag_threshold"),
+        ("tag_threshold = nan", "tag_threshold"),
+    ] {
+        let error = load(line).unwrap_err();
+        assert!(
+            matches!(&error, PlatformError::ServerConfig { message, .. } if message.contains(key)),
+            "{line}: {error}"
+        );
+    }
 }
 
 #[test]

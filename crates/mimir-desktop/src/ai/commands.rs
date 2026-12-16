@@ -5,6 +5,7 @@ use mimir_platform::paths::default_ipc_socket_path;
 use mimir_platform::{AiClassifierSettings, load_ai_settings, save_ai_settings};
 
 use super::{is_same_server, key_summary};
+use crate::capture::format_tags;
 use crate::cli::{AiChange, AiCommand, AiOptions, ApiKeySource};
 use crate::error::DesktopResult;
 use crate::instance::reload_profiles;
@@ -65,6 +66,11 @@ fn changed_settings(
         model: change.model.unwrap_or_else(|| saved.model.clone()),
         api_key,
         api_key_env,
+        categories: change
+            .categories
+            .unwrap_or_else(|| saved.categories.clone()),
+        tags: change.tags.unwrap_or_else(|| saved.tags.clone()),
+        tag_threshold: change.tag_threshold.unwrap_or(saved.tag_threshold),
     })
 }
 
@@ -75,11 +81,22 @@ fn status(settings: &AiClassifierSettings, path: &Path) -> String {
         "disabled"
     };
     format!(
-        "Classifier     {state}\nProtocol       {}\nBase URL       {}\nModel          {}\nAPI key        {}\nSaved in       {}",
+        "Classifier     {state}\nProtocol       {}\nBase URL       {}\nModel          {}\nAPI key        {}\nCategories     {}\nTags           {}\nTag threshold  {}\nSaved in       {}",
         settings.protocol,
         hide_password(&settings.base_url),
         settings.model,
         key_summary(settings),
+        label_summary(&settings.categories),
+        label_summary(&settings.tags),
+        settings.tag_threshold,
         path.display()
     )
+}
+
+fn label_summary(labels: &[String]) -> String {
+    if labels.is_empty() {
+        "none".to_string()
+    } else {
+        format_tags(labels)
+    }
 }

@@ -302,7 +302,7 @@ plugins/classifier-system1/
     "api_key_env": { "type": "string", "default": "" },
     "timeout_ms": { "type": "number", "default": 15000 },
     "max_prompt_chars": { "type": "number", "default": 16000 },
-    "tag_threshold": { "type": "number", "default": 0.65 },
+    "tag_threshold": { "type": "number", "default": 0.8 },
     "collection_threshold": { "type": "number", "default": 0.75 },
     "taxonomy": {
       "type": "string_array",
@@ -395,7 +395,7 @@ return {
                             snippet = "A fragment of source code or a command",
                         },
                     },
-                    rust = { type = "noul", instructions = "Should this item be tagged \"rust\"?" },
+                    rust = { type = "noul", instructions = "Is \"rust\" a main subject of this item's content?" },
                 },
             }),
             follow_redirects = false,
@@ -408,7 +408,7 @@ return {
         return {
             detected_kind = answers.kind.choice,
             confidence = answers.kind.confidence,
-            auto_tags = if answers.rust.noul >= 0.65 then { "rust" } else {},
+            auto_tags = if answers.rust.noul >= 0.8 then { "rust" } else {},
         }
     end,
 }
@@ -564,7 +564,7 @@ Each phase delivers complete, tested modules rather than shallow prototypes:
   - `mimir-platform` (global shortcuts, IPC wake CLI, region screenshots, clipboard, tray) and `mimir-desktop` (GPUI overlay, capture flows, live search, rich native previews, local managed server + remote profile switching, client-side Luau plugin hooks).
 - **Phase 4 — Personal Self-Hosting Polish, Web App & Power Plugins**
   - **No-TOML desktop UX**: manage profiles (add/edit/remove/test connection) and settings directly in the GPUI app and via `mimir profile ...` CLI commands (`desktop.toml` remains internal storage).
-  - **No-TOML AI setup**: `mimir ai ...` and the launcher's `AI Classifier Settings` edit the local managed server's `~/.config/mimir/mimir.toml` and restart it. Local profiles without a `config_path` use that file automatically.
+  - **No-TOML AI setup**: `mimir ai ...` and the launcher's `AI Classifier Settings` edit the endpoint, key, categories, tags, and tag threshold in the local managed server's `~/.config/mimir/mimir.toml` and restart it. Local profiles without a `config_path` use that file automatically.
   - **Single-user personal hosting first**: self-hostable personal VPS with `auth-token` (plus SQLite + LocalFS, and optional `PostgresStorage` / `S3BlobStore`), keeping `owner_id` isolation and composable `auth.resolve` / `Actor` boundaries clean so multi-user `auth-accounts` can be added in a later version without core rewrites.
   - **Web App (phone & browser access)**: mobile-friendly web UI served over the same `/v1` HTTP + SSE API (frontend stack to be chosen before implementation).
   - **Power plugins**: `archiver-web` and `share-links` (`auth-accounts` deferred to a later multi-user iteration).

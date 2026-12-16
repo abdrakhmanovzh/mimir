@@ -108,7 +108,7 @@ fn ai_settings_reach_the_managed_server_without_showing_the_key() {
 
         let configured = mimir_ai(
             dir.path(),
-            "configure --enable --protocol in-house-v2 --url https://ai.example.com/v1 --model eyes --api-key-stdin",
+            "configure --enable --protocol in-house-v2 --url https://ai.example.com/v1 --model eyes --api-key-stdin --categories Work,other --tags gpui,tea --tag-threshold 0.875",
             &format!("{API_KEY}\n"),
         )
         .await;
@@ -126,6 +126,9 @@ fn ai_settings_reach_the_managed_server_without_showing_the_key() {
                 "https://ai.example.com/v1",
                 "eyes",
                 "saved",
+                "work, other",
+                "gpui, tea",
+                "0.875",
             ] {
                 assert!(report.contains(expected), "{report}");
             }
@@ -137,6 +140,7 @@ fn ai_settings_reach_the_managed_server_without_showing_the_key() {
 
         let moved = mimir_ai(dir.path(), "configure --url https://other.example.com", "").await;
         assert!(moved.contains("API key was removed"), "{moved}");
+        assert!(moved.contains("gpui, tea"), "{moved}");
         let third = connected_since(&recall, second).await;
 
         let mut settings = load_ai_settings(&server_config).unwrap();

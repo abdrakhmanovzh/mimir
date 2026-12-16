@@ -1,6 +1,7 @@
-use mimir_platform::AiClassifierSettings;
+use mimir_platform::{AiClassifierSettings, DEFAULT_AI_CATEGORIES, normalize_labels};
 
 use super::{AiPreset, is_same_server, matching_preset};
+use crate::capture::format_tags;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum KeyKind {
@@ -19,6 +20,9 @@ pub struct AiDraft {
     pub key: KeyKind,
     pub api_key: String,
     pub api_key_env: String,
+    pub categories: String,
+    pub tags: String,
+    pub tag_threshold: String,
 }
 
 impl From<&AiClassifierSettings> for AiDraft {
@@ -35,6 +39,9 @@ impl From<&AiClassifierSettings> for AiDraft {
             },
             api_key: String::new(),
             api_key_env: settings.api_key_env.clone().unwrap_or_default(),
+            categories: format_tags(&settings.categories),
+            tags: format_tags(&settings.tags),
+            tag_threshold: settings.tag_threshold.to_string(),
         }
     }
 }
@@ -70,6 +77,15 @@ impl AiDraft {
         let protocol = filled(&self.protocol).ok_or("Enter the protocol")?;
         let base_url = filled(&self.base_url).ok_or("Enter the base URL")?;
         let model = filled(&self.model).ok_or("Enter the model name")?;
+        let tag_threshold = self
+            .tag_threshold
+            .trim()
+            .parse()
+            .map_err(|_| "Enter a tag threshold from 0 to 1, e.g. 0.8")?;
+        let mut categories = normalize_labels(self.categories.split(','));
+        if categories.is_empty() {
+            categories = normalize_labels(DEFAULT_AI_CATEGORIES);
+        }
         let saved_key = reusable_key(saved, &base_url);
         let (api_key, api_key_env) = match self.key {
             KeyKind::None => (None, None),
@@ -90,6 +106,9 @@ impl AiDraft {
             model,
             api_key,
             api_key_env,
+            categories,
+            tags: normalize_labels(self.tags.split(',')),
+            tag_threshold,
         })
     }
 }
@@ -115,7 +134,7 @@ mod tests {
     type Edit<'a> = &'a dyn Fn(&mut AiDraft);
 
     #[test]
-    fn blank_key_keeps_the_saved_one_only_for_the_same_server() {
+    fn edited_fields_become_settings_and_a_blank_key_stays_with_its_server() {
         let saved = AiClassifierSettings {
             enabled: true,
             protocol: "openai".into(),
@@ -123,6 +142,9 @@ mod tests {
             model: "gpt-6-luna".into(),
             api_key: Some("sk-old".into()),
             api_key_env: None,
+            categories: vec!["deep work".into(), "other".into()],
+            tags: vec!["rust".into(), "ai".into()],
+            tag_threshold: 0.875,
         };
         let with_key = |api_key: Option<&str>, api_key_env: Option<&str>| AiClassifierSettings {
             api_key: api_key.map(str::to_string),
@@ -130,7 +152,7 @@ mod tests {
             ..saved.clone()
         };
         let moved = |draft: &mut AiDraft| draft.base_url = "https://api.typesafe.ai/v1".into();
-        let cases: [(Edit<'_>, Result<AiClassifierSettings, &str>); 9] = [
+        let cases: [(Edit<'_>, Result<AiClassifierSettings, &str>); 12] = [
             (&|_| {}, Ok(saved.clone())),
             (
                 &|draft| draft.api_key = " sk-new ".into(),
@@ -152,6 +174,34 @@ mod tests {
             (&|draft| draft.base_url = " ".into(), Err("base URL")),
             (&|draft| draft.model.clear(), Err("model")),
             (&|draft| draft.protocol = " ".into(), Err("protocol")),
+            (
+                &|draft| {
+                    draft.categories = " Home Lab,, home lab ,Other".into();
+                    draft.tags = "GPUI, gpui,ai,".into();
+                    draft.tag_threshold = " 1 ".into();
+                },
+                Ok(AiClassifierSettings {
+                    categories: vec!["home lab".into(), "other".into()],
+                    tags: vec!["gpui".into(), "ai".into()],
+                    tag_threshold: 1.0,
+                    ..saved.clone()
+                }),
+            ),
+            (
+                &|draft| {
+                    draft.categories = " , ".into();
+                    draft.tags.clear();
+                },
+                Ok(AiClassifierSettings {
+                    categories: normalize_labels(DEFAULT_AI_CATEGORIES),
+                    tags: Vec::new(),
+                    ..saved.clone()
+                }),
+            ),
+            (
+                &|draft| draft.tag_threshold = "high".into(),
+                Err("tag threshold"),
+            ),
         ];
         for (edit, expected) in cases {
             let mut draft = AiDraft::from(&saved);
@@ -180,6 +230,7 @@ mod tests {
             model: "in-house".into(),
             api_key: None,
             api_key_env: Some("AI_KEY".into()),
+            ..AiClassifierSettings::default()
         };
         let mut draft = AiDraft::from(&saved);
         for preset in PRESETS {
