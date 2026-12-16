@@ -25,6 +25,17 @@ use tracing_subscriber::EnvFilter;
 const DEFAULT_LOG_FILTER: &str = "warn,mimir=info,mimir_desktop=info";
 
 fn main() -> ExitCode {
+    let invocation = match parse_args(std::env::args().skip(1)) {
+        Ok(invocation) => invocation,
+        Err(err) => {
+            eprintln!("error: {err}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    if matches!(invocation, Invocation::Run(_)) {
+        mimir_desktop::gpu::prefer_active_igpu();
+    }
+
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
@@ -33,17 +44,13 @@ fn main() -> ExitCode {
         )
         .init();
 
-    let outcome = match parse_args(std::env::args().skip(1)) {
-        Ok(Invocation::Run(options)) => run(options),
-        Ok(Invocation::Profile(options)) => manage_profiles(options),
-        Ok(Invocation::Ai(options)) => manage_ai(options),
-        Ok(Invocation::Help) => {
+    let outcome = match invocation {
+        Invocation::Run(options) => run(options),
+        Invocation::Profile(options) => manage_profiles(options),
+        Invocation::Ai(options) => manage_ai(options),
+        Invocation::Help => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
-        }
-        Err(err) => {
-            eprintln!("error: {err}\n\n{USAGE}");
-            return ExitCode::from(2);
         }
     };
 
