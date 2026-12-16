@@ -1,11 +1,13 @@
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use image::{ImageFormat, RgbaImage};
-use sinus_client_sdk::{SinusClient, UploadFile};
+use sinus_client_sdk::{Bytes, SinusClient, UploadFile};
 use sinus_core::BlobStore;
 use sinus_desktop::recall::{RecallHandle, RecallState, recall};
+use sinus_platform::{Clipboard, ClipboardContent, PlatformResult};
 use sinus_plugin_rt::{PluginRegistry, PluginTarget, RuntimeConfig};
 use sinus_protocol::{CreateItemRequest, ItemDetail};
 use sinus_server::{
@@ -17,8 +19,43 @@ use tokio::net::TcpListener;
 
 const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[derive(Default)]
+pub struct FakeClipboard(Mutex<Option<ClipboardContent>>);
+
+impl FakeClipboard {
+    pub const fn holding(content: ClipboardContent) -> Self {
+        Self(Mutex::new(Some(content)))
+    }
+
+    pub fn content(&self) -> Option<ClipboardContent> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn put(&self, content: ClipboardContent) {
+        self.0.lock().unwrap().replace(content);
+    }
+}
+
+#[async_trait]
+impl Clipboard for FakeClipboard {
+    async fn read(&self) -> PlatformResult<Option<ClipboardContent>> {
+        Ok(self.content())
+    }
+
+    async fn write_text(&self, text: &str) -> PlatformResult<()> {
+        self.put(ClipboardContent::Text(text.to_string()));
+        Ok(())
+    }
+
+    async fn write_png(&self, png: &[u8]) -> PlatformResult<()> {
+        self.put(ClipboardContent::ImagePng(Bytes::copy_from_slice(png)));
+        Ok(())
+    }
+}
+
 pub struct LiveServer {
     pub client: SinusClient,
+    pub url: String,
     state: AppState,
     _dir: TempDir,
 }
@@ -26,7 +63,8 @@ pub struct LiveServer {
 impl LiveServer {
     pub async fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let db = Arc::new(SqliteStorage::connect_in_memory().await.unwrap());
+        let database = format!("sqlite://{}", dir.path().join("sinus.db").display());
+        let db = Arc::new(SqliteStorage::connect(&database).await.unwrap());
         let blob_store: Arc<dyn BlobStore> =
             Arc::new(LocalFsBlobStore::new(dir.path().join("blobs")));
         let stores = Stores::from_sqlite(&db, blob_store);
@@ -65,7 +103,8 @@ impl LiveServer {
         });
 
         Self {
-            client: SinusClient::from_url(url).unwrap(),
+            client: SinusClient::from_url(url.clone()).unwrap(),
+            url,
             state,
             _dir: dir,
         }
@@ -80,9 +119,14 @@ impl LiveServer {
     }
 
     pub async fn create_image(&self, shade: u8) -> ItemDetail {
-        let png = UploadFile::new("image/png", png(shade)).with_filename("shot.png");
+        let png = encoded_image(shade, ImageFormat::Png);
+        self.upload(UploadFile::new("image/png", png).with_filename("shot.png"))
+            .await
+    }
+
+    pub async fn upload(&self, file: UploadFile) -> ItemDetail {
         self.client
-            .create_item_with_files(&CreateItemRequest::default(), vec![png])
+            .create_item_with_files(&CreateItemRequest::default(), vec![file])
             .await
             .unwrap()
     }
@@ -94,18 +138,33 @@ impl Drop for LiveServer {
     }
 }
 
-fn png(shade: u8) -> Vec<u8> {
+pub fn encoded_image(shade: u8, format: ImageFormat) -> Vec<u8> {
     let mut encoded = Cursor::new(Vec::new());
     RgbaImage::from_pixel(8, 8, image::Rgba([shade, 0, 0, 255]))
-        .write_to(&mut encoded, ImageFormat::Png)
+        .write_to(&mut encoded, format)
         .unwrap();
     encoded.into_inner()
 }
 
 pub fn start_recall(client: &SinusClient) -> RecallHandle {
-    let (handle, driver) = recall();
-    tokio::spawn(driver.run(client.clone()));
+    start_recall_with(client, Arc::new(FakeClipboard::default()))
+}
+
+pub fn start_recall_with(client: &SinusClient, clipboard: Arc<FakeClipboard>) -> RecallHandle {
+    let (handle, mut driver) = recall(clipboard);
+    let client = client.clone();
+    tokio::spawn(async move { driver.run(client).await });
     handle
+}
+
+pub async fn wait_for_toast(recall: &RecallHandle, message: &str) -> RecallState {
+    wait_for(recall, |state| {
+        state
+            .toast
+            .as_ref()
+            .is_some_and(|toast| toast.message.contains(message))
+    })
+    .await
 }
 
 pub async fn wait_for(

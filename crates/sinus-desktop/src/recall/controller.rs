@@ -1,54 +1,84 @@
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use sinus_client_sdk::{ClientResult, ListItemsParams, SinusClient};
-use sinus_protocol::{ItemDetail, ItemSummary, Page, ServerEvent};
+use sinus_client_sdk::{ClientError, ClientResult, ListItemsParams, SinusClient};
+use sinus_platform::{Clipboard, open_url};
+use sinus_protocol::{
+    CollectionSummary, ItemDetail, ItemSummary, Page, ServerEvent, UpdateItemRequest,
+};
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinError, JoinSet};
 use tokio::time::{Instant, sleep_until};
 
+use super::actions::copy_primary;
 use super::blob_cache::{BlobCache, CachedBlob};
 use super::live::{LiveUpdate, follow_events};
-use super::{ConnectionStatus, Loadable, RecallCommand, RecallState};
+use super::{ConnectionStatus, Loadable, Message, RecallCommand, RecallState, Reply, Toast, Tone};
+use crate::capture::Capture;
+use crate::error::DesktopResult;
 
 const PAGE_SIZE: u32 = 50;
 const PREFETCH_DISTANCE: usize = 10;
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);
 
-#[derive(Debug)]
 pub struct RecallDriver {
-    commands: mpsc::UnboundedReceiver<RecallCommand>,
+    messages: mpsc::UnboundedReceiver<Message>,
     state: watch::Sender<RecallState>,
+    clipboard: Arc<dyn Clipboard>,
+}
+
+impl fmt::Debug for RecallDriver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecallDriver")
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RecallDriver {
     pub(super) const fn new(
-        commands: mpsc::UnboundedReceiver<RecallCommand>,
+        messages: mpsc::UnboundedReceiver<Message>,
         state: watch::Sender<RecallState>,
+        clipboard: Arc<dyn Clipboard>,
     ) -> Self {
-        Self { commands, state }
+        Self {
+            messages,
+            state,
+            clipboard,
+        }
     }
 
     pub fn report_connection(&self, status: ConnectionStatus) {
         self.state.send_modify(|state| state.connection = status);
     }
 
-    pub async fn run(self, client: SinusClient) {
-        let Self {
-            mut commands,
-            state,
-        } = self;
+    pub fn reset(&mut self, profile: &str) {
+        while self.messages.try_recv().is_ok() {}
+        self.state.send_replace(RecallState {
+            profile: profile.to_string(),
+            ..RecallState::default()
+        });
+    }
+
+    pub async fn run(&mut self, client: SinusClient) {
         let (live_sender, mut live) = mpsc::unbounded_channel();
         let mut subscription = JoinSet::new();
         subscription.spawn(follow_events(client.clone(), live_sender));
 
-        let mut controller = Controller::new(client, state);
+        let mut controller =
+            Controller::new(client, self.state.clone(), Arc::clone(&self.clipboard));
         controller.search();
+        controller.load_collections();
         loop {
             let search_due = controller.search_due;
             tokio::select! {
-                command = commands.recv() => match command {
-                    Some(command) => controller.handle(command),
+                message = self.messages.recv() => match message {
+                    Some(Message::Command(command)) => controller.handle(command),
+                    Some(Message::Capture { capture, reply }) => controller.capture(capture, reply),
+                    Some(Message::Update { item_id, request, reply }) => {
+                        controller.update_item(item_id, request, reply);
+                    }
                     None => break,
                 },
                 Some(update) = live.recv() => controller.apply_live(update),
@@ -71,18 +101,33 @@ enum Outcome {
         result: ClientResult<Page<ItemSummary>>,
     },
     Detail {
-        item_id: String,
+        serial: u64,
         result: ClientResult<Arc<ItemDetail>>,
     },
     Preview {
         blob_id: String,
         result: ClientResult<Arc<CachedBlob>>,
     },
+    Collections(ClientResult<Vec<CollectionSummary>>),
+    Captured {
+        result: ClientResult<()>,
+        reply: Reply,
+    },
+    Updated {
+        result: ClientResult<Box<ItemSummary>>,
+        reply: Reply,
+    },
+    Deleted {
+        item_id: String,
+        result: ClientResult<()>,
+    },
+    Notify(DesktopResult<&'static str>),
 }
 
 struct Controller {
     client: SinusClient,
     state: watch::Sender<RecallState>,
+    clipboard: Arc<dyn Clipboard>,
     blobs: Arc<BlobCache>,
     tasks: JoinSet<Outcome>,
     generation: u64,
@@ -90,15 +135,23 @@ struct Controller {
     search_task: Option<AbortHandle>,
     page_task: Option<AbortHandle>,
     detail_task: Option<AbortHandle>,
+    detail_serial: u64,
     preview_task: Option<AbortHandle>,
     preview_blob: Option<String>,
+    collections_task: Option<AbortHandle>,
+    copy_task: Option<AbortHandle>,
 }
 
 impl Controller {
-    fn new(client: SinusClient, state: watch::Sender<RecallState>) -> Self {
+    fn new(
+        client: SinusClient,
+        state: watch::Sender<RecallState>,
+        clipboard: Arc<dyn Clipboard>,
+    ) -> Self {
         Self {
             client,
             state,
+            clipboard,
             blobs: Arc::default(),
             tasks: JoinSet::new(),
             generation: 0,
@@ -106,14 +159,23 @@ impl Controller {
             search_task: None,
             page_task: None,
             detail_task: None,
+            detail_serial: 0,
             preview_task: None,
             preview_blob: None,
+            collections_task: None,
+            copy_task: None,
         }
     }
 
     fn handle(&mut self, command: RecallCommand) {
         match command {
             RecallCommand::SetQuery(query) => self.set_query(query),
+            RecallCommand::SetCollection(id) => self.set_collection(id),
+            RecallCommand::NextCollection => self.cycle_collection(1),
+            RecallCommand::PreviousCollection => {
+                let last = self.state.borrow().collections.len();
+                self.cycle_collection(last);
+            }
             RecallCommand::SelectNext => {
                 self.select(|state| Some(state.selected.map_or(0, |index| index + 1)));
             }
@@ -127,6 +189,11 @@ impl Controller {
             }
             RecallCommand::LoadMore => self.load_more(),
             RecallCommand::Refresh => self.refresh(),
+            RecallCommand::Copy => self.copy_selected(),
+            RecallCommand::OpenUrl => self.open_selected(),
+            RecallCommand::Reprocess => self.reprocess_selected(),
+            RecallCommand::Delete => self.delete_selected(),
+            RecallCommand::CancelDelete => self.cancel_delete(),
         }
     }
 
@@ -140,13 +207,46 @@ impl Controller {
         self.state.send_modify(|state| {
             state.query = query;
             state.searching = true;
+            state.pending_delete = None;
         });
         self.search_due = Some(Instant::now() + SEARCH_DEBOUNCE);
+    }
+
+    fn set_collection(&mut self, id: Option<String>) {
+        if self.state.borrow().active_collection == id {
+            return;
+        }
+        cancel(&mut self.search_task);
+        self.state.send_modify(|state| {
+            state.active_collection = id;
+            state.pending_delete = None;
+        });
+        self.search();
+    }
+
+    fn cycle_collection(&mut self, steps: usize) {
+        let target = {
+            let state = self.state.borrow();
+            let current = state.active_collection.as_ref().map_or(0, |active| {
+                state
+                    .collections
+                    .iter()
+                    .position(|collection| collection.id == *active)
+                    .map_or(0, |index| index + 1)
+            });
+            let target = (current + steps) % (state.collections.len() + 1);
+            target
+                .checked_sub(1)
+                .and_then(|index| state.collections.get(index))
+                .map(|collection| collection.id.clone())
+        };
+        self.set_collection(target);
     }
 
     fn select(&mut self, target: impl FnOnce(&RecallState) -> Option<usize>) {
         let previous = self.selected_id();
         self.state.send_modify(|state| {
+            state.pending_delete = None;
             let last = state.items.len().checked_sub(1);
             if let (Some(index), Some(last)) = (target(state), last) {
                 state.selected = Some(index.min(last));
@@ -167,9 +267,19 @@ impl Controller {
 
     fn refresh(&mut self) {
         self.schedule_refresh();
+        self.load_collections();
         if let Some(item_id) = self.selected_id() {
             self.load_detail(item_id);
         }
+    }
+
+    fn load_collections(&mut self) {
+        cancel(&mut self.collections_task);
+        let client = self.client.clone();
+        self.collections_task = Some(
+            self.tasks
+                .spawn(async move { Outcome::Collections(client.list_collections().await) }),
+        );
     }
 
     fn schedule_refresh(&mut self) {
@@ -186,15 +296,18 @@ impl Controller {
         self.generation += 1;
         cancel(&mut self.page_task);
 
-        let (query, target) = {
+        let (params, target) = {
             let state = self.state.borrow();
-            let is_refresh = state.results_query.as_ref() == Some(&state.query);
-            let target = if is_refresh { state.items.len() } else { 0 };
-            (state.query.clone(), target)
+            let target = if state.is_showing_current_results() {
+                state.items.len()
+            } else {
+                0
+            };
+            (page_params(&state), target)
         };
         let (client, generation) = (self.client.clone(), self.generation);
         self.search_task = Some(self.tasks.spawn(async move {
-            let result = fetch_items(&client, &query, target).await;
+            let result = fetch_items(&client, params, target).await;
             Outcome::Search { generation, result }
         }));
         self.state.send_modify(|state| state.searching = true);
@@ -205,28 +318,32 @@ impl Controller {
         if is_busy || self.search_due.is_some() {
             return;
         }
-        let (query, cursor) = {
+        let params = {
             let state = self.state.borrow();
             let Some(cursor) = state.next_cursor.clone() else {
                 return;
             };
-            (state.query.clone(), cursor)
+            page_params(&state).with_cursor(cursor)
         };
         let (client, generation) = (self.client.clone(), self.generation);
         self.page_task = Some(self.tasks.spawn(async move {
-            let params = page_params(&query).with_cursor(cursor);
             let result = client.list_items(&params).await;
             Outcome::NextPage { generation, result }
         }));
     }
 
     fn load_detail(&mut self, item_id: String) {
-        cancel(&mut self.detail_task);
-        let client = self.client.clone();
+        self.cancel_detail();
+        let (client, serial) = (self.client.clone(), self.detail_serial);
         self.detail_task = Some(self.tasks.spawn(async move {
             let result = client.get_item(&item_id).await.map(Arc::new);
-            Outcome::Detail { item_id, result }
+            Outcome::Detail { serial, result }
         }));
+    }
+
+    fn cancel_detail(&mut self) {
+        self.detail_serial += 1;
+        cancel(&mut self.detail_task);
     }
 
     fn load_preview(&mut self, detail: &ItemDetail) {
@@ -252,6 +369,101 @@ impl Controller {
             let result = blobs.fetch(&client, &item_id, &blob_id).await;
             Outcome::Preview { blob_id, result }
         }));
+    }
+
+    fn capture(&mut self, capture: Capture, reply: Reply) {
+        let client = self.client.clone();
+        self.tasks.spawn(async move {
+            let Capture { request, files } = capture;
+            let created = if files.is_empty() {
+                client.create_item(&request).await
+            } else {
+                client.create_item_with_files(&request, files).await
+            };
+            Outcome::Captured {
+                result: created.map(|_| ()),
+                reply,
+            }
+        });
+    }
+
+    fn update_item(&mut self, item_id: String, request: UpdateItemRequest, reply: Reply) {
+        let client = self.client.clone();
+        self.tasks.spawn(async move {
+            let result = client.update_item(&item_id, &request).await.map(Box::new);
+            Outcome::Updated { result, reply }
+        });
+    }
+
+    fn copy_selected(&mut self) {
+        let Some(item_id) = self.selected_id() else {
+            return;
+        };
+        cancel(&mut self.copy_task);
+        let loaded = self.state.borrow().detail.ready().map(Arc::clone);
+        let client = self.client.clone();
+        let blobs = Arc::clone(&self.blobs);
+        let clipboard = Arc::clone(&self.clipboard);
+        self.copy_task = Some(self.tasks.spawn(async move {
+            let detail = match loaded {
+                Some(detail) => detail,
+                None => match client.get_item(&item_id).await {
+                    Ok(detail) => Arc::new(detail),
+                    Err(err) => return Outcome::Notify(Err(err.into())),
+                },
+            };
+            Outcome::Notify(copy_primary(&client, &blobs, clipboard.as_ref(), &detail).await)
+        }));
+    }
+
+    fn open_selected(&self) {
+        let url = match self.state.borrow().selected_item() {
+            Some(item) => item.source_url.clone(),
+            None => return,
+        };
+        self.notify(match url.as_deref().map(open_url) {
+            None => Toast::new(Tone::Warning, "This item has no link to open"),
+            Some(Ok(())) => Toast::new(Tone::Success, "Opened in your browser"),
+            Some(Err(err)) => Toast::new(Tone::Error, err.to_string()),
+        });
+    }
+
+    fn reprocess_selected(&mut self) {
+        let Some(item_id) = self.selected_id() else {
+            return;
+        };
+        let client = self.client.clone();
+        self.tasks.spawn(async move {
+            let queued = client.reprocess_item(&item_id, None).await;
+            Outcome::Notify(queued.map(|_| "Reprocessing queued").map_err(Into::into))
+        });
+    }
+
+    fn delete_selected(&mut self) {
+        let Some(item_id) = self.selected_id() else {
+            return;
+        };
+        let is_confirmed = self.state.borrow().pending_delete.as_ref() == Some(&item_id);
+        if !is_confirmed {
+            self.state
+                .send_modify(|state| state.pending_delete = Some(item_id));
+            return;
+        }
+        self.cancel_delete();
+        let client = self.client.clone();
+        self.tasks.spawn(async move {
+            let result = client.delete_item(&item_id).await;
+            Outcome::Deleted { item_id, result }
+        });
+    }
+
+    fn cancel_delete(&self) {
+        self.state
+            .send_if_modified(|state| state.pending_delete.take().is_some());
+    }
+
+    fn notify(&self, toast: Toast) {
+        self.state.send_modify(|state| state.toast = Some(toast));
     }
 
     fn apply_live(&mut self, update: LiveUpdate) {
@@ -291,9 +503,7 @@ impl Controller {
             Ok(Outcome::NextPage { generation, result }) if generation == self.generation => {
                 self.apply_next_page(result);
             }
-            Ok(Outcome::Detail { item_id, result })
-                if self.selected_id().as_deref() == Some(&item_id) =>
-            {
+            Ok(Outcome::Detail { serial, result }) if serial == self.detail_serial => {
                 self.apply_detail(result);
             }
             Ok(Outcome::Preview { blob_id, result })
@@ -301,20 +511,108 @@ impl Controller {
             {
                 self.apply_preview(result);
             }
+            Ok(Outcome::Collections(result)) => self.apply_collections(result),
+            Ok(Outcome::Captured { result, reply }) => self.apply_capture(result, reply),
+            Ok(Outcome::Updated { result, reply }) => self.apply_update(result, reply),
+            Ok(Outcome::Deleted { item_id, result }) => match result {
+                Ok(()) => self.remove_item(&item_id),
+                Err(err) => self.notify(Toast::new(Tone::Error, err.to_string())),
+            },
+            Ok(Outcome::Notify(outcome)) => self.notify(match outcome {
+                Ok(message) => Toast::new(Tone::Success, message),
+                Err(err) => Toast::new(Tone::Error, err.to_string()),
+            }),
             Ok(_) => {}
             Err(err) if err.is_cancelled() => {}
             Err(err) => tracing::error!(error = %err, "recall task failed"),
         }
     }
 
+    fn apply_collections(&mut self, result: ClientResult<Vec<CollectionSummary>>) {
+        let collections = match result {
+            Ok(collections) => collections,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to load collections");
+                return;
+            }
+        };
+        let is_active_missing = {
+            let state = self.state.borrow();
+            state.active_collection.as_ref().is_some_and(|active| {
+                !collections
+                    .iter()
+                    .any(|collection| collection.id == *active)
+            })
+        };
+        self.state
+            .send_modify(|state| state.collections = Arc::new(collections));
+        if is_active_missing {
+            self.set_collection(None);
+        }
+    }
+
+    fn apply_capture(&mut self, result: ClientResult<()>, reply: Reply) {
+        if result.is_ok() {
+            let message = format!("Saved to {}", self.state.borrow().profile);
+            self.notify(Toast::new(Tone::Success, message));
+            self.schedule_refresh();
+        }
+        respond(reply, result.map_err(Into::into));
+    }
+
+    fn apply_update(&mut self, result: ClientResult<Box<ItemSummary>>, reply: Reply) {
+        let outcome = result.map(|summary| {
+            let is_selected = self.selected_id().as_ref() == Some(&summary.id);
+            let item_id = summary.id.clone();
+            self.state.send_modify(|state| {
+                if let Loadable::Ready(detail) = &mut state.detail
+                    && detail.summary.id == summary.id
+                {
+                    Arc::make_mut(detail).summary.clone_from(&summary);
+                }
+                let items = Arc::make_mut(&mut state.items);
+                if let Some(item) = items.iter_mut().find(|item| item.id == summary.id) {
+                    *item = *summary;
+                }
+            });
+            self.notify(Toast::new(Tone::Success, "Changes saved"));
+            self.schedule_refresh();
+            if is_selected {
+                self.load_detail(item_id);
+            }
+        });
+        respond(reply, outcome.map_err(Into::into));
+    }
+
+    fn remove_item(&mut self, item_id: &str) {
+        let previous = self.selected_id();
+        self.generation += 1;
+        cancel(&mut self.search_task);
+        self.blobs.invalidate_item(item_id);
+        self.state.send_modify(|state| {
+            let mut items = Vec::clone(&state.items);
+            items.retain(|item| item.id != item_id);
+            state.selected = carry_selection(state, &items);
+            state.items = Arc::new(items);
+        });
+        self.sync_detail(previous.as_deref());
+        self.notify(Toast::new(Tone::Success, "Item deleted"));
+        self.schedule_refresh();
+    }
+
     fn apply_search(&mut self, result: ClientResult<Page<ItemSummary>>) {
         let previous = self.selected_id();
+        let is_collection_missing = self.state.borrow().active_collection.is_some()
+            && result.as_ref().is_err_and(ClientError::is_not_found);
         self.state.send_modify(|state| {
             state.searching = false;
             match result {
                 Ok(page) => {
                     state.selected = carry_selection(state, &page.items);
                     state.results_query = Some(state.query.clone());
+                    state
+                        .results_collection
+                        .clone_from(&state.active_collection);
                     state.items = Arc::new(page.items);
                     state.next_cursor = page.next_cursor;
                     state.search_error = None;
@@ -323,6 +621,9 @@ impl Controller {
             }
         });
         self.sync_detail(previous.as_deref());
+        if is_collection_missing {
+            self.load_collections();
+        }
     }
 
     fn apply_next_page(&self, result: ClientResult<Page<ItemSummary>>) {
@@ -375,7 +676,7 @@ impl Controller {
         if selected.as_deref() == previous {
             return;
         }
-        cancel(&mut self.detail_task);
+        self.cancel_detail();
         cancel(&mut self.preview_task);
         self.preview_blob = None;
         self.state.send_modify(|state| {
@@ -385,6 +686,7 @@ impl Controller {
                 Loadable::Empty
             };
             state.preview = Loadable::Empty;
+            state.pending_delete = None;
         });
         if let Some(item_id) = selected {
             self.load_detail(item_id);
@@ -409,9 +711,18 @@ fn is_running(task: Option<&AbortHandle>) -> bool {
     task.is_some_and(|task| !task.is_finished())
 }
 
-fn page_params(query: &str) -> ListItemsParams {
-    let params = ListItemsParams::new().with_limit(PAGE_SIZE);
-    match query.trim() {
+fn respond(reply: Reply, outcome: DesktopResult<()>) {
+    if let Err(Err(err)) = reply.send(outcome) {
+        tracing::error!(error = %err, "a request failed after its requester left");
+    }
+}
+
+fn page_params(state: &RecallState) -> ListItemsParams {
+    let mut params = ListItemsParams::new().with_limit(PAGE_SIZE);
+    if let Some(collection) = &state.active_collection {
+        params = params.with_collection(collection);
+    }
+    match state.query.trim() {
         "" => params,
         query => params.with_query(query),
     }
@@ -419,11 +730,10 @@ fn page_params(query: &str) -> ListItemsParams {
 
 async fn fetch_items(
     client: &SinusClient,
-    query: &str,
+    mut params: ListItemsParams,
     target: usize,
 ) -> ClientResult<Page<ItemSummary>> {
     let mut items = Vec::new();
-    let mut params = page_params(query);
     loop {
         let page = client.list_items(&params).await?;
         items.extend(page.items);
@@ -440,8 +750,10 @@ fn carry_selection(state: &RecallState, items: &[ItemSummary]) -> Option<usize> 
         .selected_item()
         .and_then(|selected| items.iter().position(|item| item.id == selected.id));
     same_item.or_else(|| {
-        let is_refresh = state.results_query.as_ref() == Some(&state.query);
-        let nearest = state.selected.filter(|_| is_refresh).unwrap_or(0);
+        let nearest = state
+            .selected
+            .filter(|_| state.is_showing_current_results())
+            .unwrap_or(0);
         Some(nearest.min(last))
     })
 }

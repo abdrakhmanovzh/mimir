@@ -451,7 +451,7 @@ All endpoints are mounted under `/v1` and speak JSON (with multipart/binary stre
 
 | Capability | Linux (Wayland / X11) | macOS | Windows |
 |---|---|---|---|
-| **Global Wake** | XDG Desktop Portal `GlobalShortcuts` + fast local IPC CLI (`sinus toggle`, `sinus capture`) for compositor keybinds | Carbon / CGEvent hotkey + IPC CLI | `RegisterHotKey` + IPC CLI |
+| **Global Wake** | XDG Desktop Portal `GlobalShortcuts` + fast local IPC CLI (`sinus toggle`, `sinus capture`, `sinus capture-screenshot`) for compositor keybinds | Carbon / CGEvent hotkey + IPC CLI | `RegisterHotKey` + IPC CLI |
 | **Region Screenshot** | XDG Desktop Portal `Screenshot` (with optional compositor backend) | ScreenCaptureKit / native capture | Windows Graphics Capture API |
 | **Clipboard** | Wayland/X11 native clipboard (text, URL, PNG image) | `NSPasteboard` | Win32 Clipboard |
 | **Background Presence** | StatusNotifierItem tray + daemonized GPUI window | Menu bar item | System tray icon |
@@ -461,7 +461,7 @@ All endpoints are mounted under `/v1` and speak JSON (with multipart/binary stre
 - **Summon (`sinus toggle`)**: Opens centered Raycast-style command/search bar immediately (<30ms wake).
 - **Capture Mode**:
   - Paste URL/text/image directly into the bar → Enter saves immediately and dismisses.
-  - Trigger screenshot (`sinus capture` or shortcut inside bar) → select region → optional 1-line note/tag → Enter saves.
+  - Trigger screenshot (`sinus capture-screenshot` or shortcut inside bar) → select region → optional 1-line note/tag → Enter saves.
   - Drag & drop any file onto the overlay → saves as blob item.
 - **Recall Mode**:
   - Type to live-search (`kind:screenshot rust`, free text, tags).

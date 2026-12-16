@@ -5588,11 +5588,13 @@ dependencies = [
 name = "sinus-desktop"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "chrono",
  "gpui",
  "gpui_platform",
  "image",
+ "serde_json",
  "sinus-client-sdk",
  "sinus-core",
  "sinus-platform",

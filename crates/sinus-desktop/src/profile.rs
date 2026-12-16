@@ -1,13 +1,11 @@
+use std::path::PathBuf;
+
 use sinus_client_sdk::{ClientAuth, ClientConfig, SinusClient};
-use sinus_platform::{DesktopConfig, LocalServerConfig, ProfileConfig, RemoteAuth};
+use sinus_platform::{
+    DesktopConfig, LocalServerConfig, ProfileConfig, RemoteAuth, paths::default_desktop_config_path,
+};
 
 use crate::error::{DesktopError, DesktopResult};
-
-#[derive(Debug, Clone)]
-pub struct ActiveProfile {
-    pub name: String,
-    pub target: ServerTarget,
-}
 
 #[derive(Debug, Clone)]
 pub enum ServerTarget {
@@ -15,29 +13,94 @@ pub enum ServerTarget {
     Remote(SinusClient),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileSummary {
+    pub name: String,
+    pub mode: &'static str,
+    pub url: String,
+}
+
+#[derive(Debug)]
+pub struct ProfileStore {
+    config: DesktopConfig,
+    path: PathBuf,
+    active: String,
+    is_overridden: bool,
+}
+
+impl ProfileStore {
+    pub fn load(path: Option<PathBuf>, requested: Option<String>) -> DesktopResult<Self> {
+        let config = DesktopConfig::load(path.as_deref())?;
+        let is_overridden = requested.is_some();
+        Ok(Self {
+            path: path.unwrap_or_else(default_desktop_config_path),
+            active: requested.unwrap_or_else(|| config.active_profile.clone()),
+            config,
+            is_overridden,
+        })
+    }
+
+    #[must_use]
+    pub fn active(&self) -> &str {
+        &self.active
+    }
+
+    #[must_use]
+    pub fn summaries(&self) -> Vec<ProfileSummary> {
+        self.config
+            .profiles
+            .iter()
+            .map(|(name, profile)| ProfileSummary {
+                name: name.clone(),
+                mode: match profile {
+                    ProfileConfig::LocalManaged(_) => "local",
+                    ProfileConfig::Remote(_) => "remote",
+                },
+                url: profile.base_url(),
+            })
+            .collect()
+    }
+
+    pub fn resolve(&self, name: &str) -> DesktopResult<ServerTarget> {
+        resolve_profile(&self.config, name, |name| std::env::var(name).ok())
+    }
+
+    pub fn activate(&mut self, name: String) -> DesktopResult<()> {
+        self.active = name;
+        if self.is_overridden {
+            return Ok(());
+        }
+        let mut saved = if self.path.exists() {
+            DesktopConfig::load(Some(&self.path))?
+        } else {
+            self.config.clone()
+        };
+        saved.active_profile.clone_from(&self.active);
+        saved.save(&self.path)?;
+        Ok(())
+    }
+}
+
 pub fn resolve_profile(
-    mut config: DesktopConfig,
-    requested: Option<&str>,
+    config: &DesktopConfig,
+    name: &str,
     env: impl Fn(&str) -> Option<String>,
-) -> DesktopResult<ActiveProfile> {
-    let name = requested.map_or_else(|| config.active_profile.clone(), str::to_string);
-    let Some(profile) = config.profiles.remove(&name) else {
+) -> DesktopResult<ServerTarget> {
+    let Some(profile) = config.profiles.get(name) else {
         return Err(DesktopError::UnknownProfile {
-            name,
-            available: Vec::from_iter(config.profiles.into_keys()).join(", "),
+            name: name.to_string(),
+            available: Vec::from_iter(config.profiles.keys().map(String::as_str)).join(", "),
         });
     };
-
-    let target = match profile {
-        ProfileConfig::LocalManaged(local) => ServerTarget::Managed(local),
+    Ok(match profile {
+        ProfileConfig::LocalManaged(local) => ServerTarget::Managed(local.clone()),
         ProfileConfig::Remote(remote) => {
             let auth = client_auth(&remote.auth, env)?;
             ServerTarget::Remote(SinusClient::new(
-                ClientConfig::new(remote.base_url).with_auth(auth),
+                ClientConfig::new(&remote.base_url).with_auth(auth),
             )?)
         }
-    };
-    Ok(ActiveProfile { name, target })
+    })
 }
 
 pub fn client_auth(
@@ -103,7 +166,7 @@ mod tests {
     }
 
     #[test]
-    fn requested_profile_must_exist_and_overrides_the_active_one() {
+    fn profile_must_exist_and_have_its_secrets() {
         let config = DesktopConfig::from_toml_str(
             r#"
             [profiles.local]
@@ -117,13 +180,15 @@ mod tests {
         )
         .unwrap();
 
-        let default = resolve_profile(config.clone(), None, env).unwrap();
-        assert!(matches!(default.target, ServerTarget::Managed(_)));
         assert!(matches!(
-            resolve_profile(config.clone(), Some("vps"), env),
+            resolve_profile(&config, "local", env),
+            Ok(ServerTarget::Managed(_))
+        ));
+        assert!(matches!(
+            resolve_profile(&config, "vps", env),
             Err(DesktopError::MissingAuthEnv(_))
         ));
-        let unknown = resolve_profile(config, Some("nope"), env).unwrap_err();
+        let unknown = resolve_profile(&config, "nope", env).unwrap_err();
         assert!(unknown.to_string().contains("local, vps"), "{unknown}");
     }
 }

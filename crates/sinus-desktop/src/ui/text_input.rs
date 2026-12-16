@@ -1,23 +1,24 @@
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, InspectorElementId,
-    KeyBinding, LayoutId, MouseButton, MouseDownEvent, PaintQuad, Pixels, Point, ShapedLine,
-    SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div,
-    fill, point, prelude::*, px, relative, rgb, rgba, size,
+    App, Bounds, ClipboardEntry, Context, CursorStyle, Element, ElementId, ElementInputHandler,
+    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, ImageFormat,
+    InspectorElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, Pixels, Point, Rgba,
+    SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
+    actions, div, fill, point, prelude::*, px, relative, rgb, rgba, size,
 };
 
 use super::text_buffer::TextBuffer;
 use super::theme;
 
-const KEY_CONTEXT: &str = "SearchInput";
-const PLACEHOLDER: &str = "Search vault... (e.g. kind:screenshot tag:rust)";
+const KEY_CONTEXT: &str = "TextInput";
+const MULTILINE_KEY_CONTEXT: &str = "TextInput multiline";
 const CURSOR_WIDTH: Pixels = px(2.);
 const SELECTION_COLOR: u32 = 0x7aa2_f74d;
 
 actions!(
-    search_input,
+    text_input,
     [
         Backspace,
         Delete,
@@ -25,15 +26,19 @@ actions!(
         DeleteWord,
         End,
         Home,
+        InsertNewline,
         Left,
+        MoveDown,
+        MoveUp,
         Paste,
         Right,
         SelectAll,
     ]
 );
 
-pub fn key_bindings() -> [KeyBinding; 10] {
+pub fn key_bindings() -> [KeyBinding; 13] {
     let context = Some(KEY_CONTEXT);
+    let multiline = Some("multiline");
     [
         KeyBinding::new("backspace", Backspace, context),
         KeyBinding::new("delete", Delete, context),
@@ -45,32 +50,134 @@ pub fn key_bindings() -> [KeyBinding; 10] {
         KeyBinding::new("ctrl-v", Paste, context),
         KeyBinding::new("right", Right, context),
         KeyBinding::new("ctrl-a", SelectAll, context),
+        KeyBinding::new("shift-enter", InsertNewline, multiline),
+        KeyBinding::new("down", MoveDown, multiline),
+        KeyBinding::new("up", MoveUp, multiline),
     ]
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QueryEdited(pub String);
+pub enum InputEvent {
+    Edited(String),
+    ImagePasted,
+}
 
-pub struct SearchInput {
+pub struct TextInput {
     focus: FocusHandle,
+    placeholder: &'static str,
+    rows: u8,
     buffer: TextBuffer,
-    layout: Option<LineLayout>,
+    layout: Option<Rc<TextLayout>>,
 }
 
-struct LineLayout {
-    line: ShapedLine,
+struct TextLayout {
+    lines: Vec<(usize, WrappedLine)>,
+    line_height: Pixels,
     origin: Point<Pixels>,
+    scroll: Point<Pixels>,
 }
 
-impl EventEmitter<QueryEdited> for SearchInput {}
+impl TextLayout {
+    fn position(&self, offset: usize) -> Point<Pixels> {
+        let mut top = px(0.);
+        for (start, line) in &self.lines {
+            if offset <= start + line.len() {
+                let within = line
+                    .position_for_index(offset.saturating_sub(*start), self.line_height)
+                    .unwrap_or_default();
+                return point(within.x, top + within.y);
+            }
+            top += line.size(self.line_height).height;
+        }
+        point(px(0.), top)
+    }
 
-impl SearchInput {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    fn offset_at(&self, position: Point<Pixels>) -> usize {
+        if position.y < px(0.) {
+            return 0;
+        }
+        let mut top = px(0.);
+        for (start, line) in &self.lines {
+            let bottom = top + line.size(self.line_height).height;
+            if position.y < bottom {
+                let within = point(position.x, position.y - top);
+                let (Ok(index) | Err(index)) =
+                    line.closest_index_for_position(within, self.line_height);
+                return start + index;
+            }
+            top = bottom;
+        }
+        self.lines
+            .last()
+            .map_or(0, |(start, line)| start + line.len())
+    }
+
+    fn row_below(&self, offset: usize, rows: f32) -> usize {
+        let position = self.position(offset);
+        let middle = self.line_height * (rows + 0.5);
+        self.offset_at(point(position.x, position.y + middle))
+    }
+
+    fn selected_rows(&self, selection: &Range<usize>, width: Pixels) -> Vec<Bounds<Pixels>> {
+        let start = self.position(selection.start);
+        let end = self.position(selection.end);
+        let half_row = self.line_height * 0.5;
+        let mut rows = Vec::new();
+        let mut top = start.y;
+        while top < end.y + half_row {
+            let left = if rows.is_empty() { start.x } else { px(0.) };
+            let right = if top + half_row < end.y { width } else { end.x };
+            rows.push(Bounds::from_corners(
+                self.origin + point(left, top),
+                self.origin + point(right, top + self.line_height),
+            ));
+            top += self.line_height;
+        }
+        rows
+    }
+}
+
+impl EventEmitter<InputEvent> for TextInput {}
+
+impl TextInput {
+    pub fn single_line(placeholder: &'static str, text: &str, cx: &mut Context<Self>) -> Self {
         Self {
             focus: cx.focus_handle(),
-            buffer: TextBuffer::default(),
+            placeholder,
+            rows: 1,
+            buffer: TextBuffer::new(text, false),
             layout: None,
         }
+    }
+
+    pub fn multiline(
+        placeholder: &'static str,
+        text: &str,
+        rows: u8,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut buffer = TextBuffer::new(text, true);
+        if text.contains('\n') {
+            buffer.move_to(0);
+        }
+        Self {
+            focus: cx.focus_handle(),
+            placeholder,
+            rows,
+            buffer,
+            layout: None,
+        }
+    }
+
+    pub fn text(&self) -> &str {
+        self.buffer.text()
+    }
+
+    pub fn reset(&mut self, cx: &mut Context<Self>) {
+        self.buffer = TextBuffer::new("", self.buffer.is_multiline());
+        self.layout = None;
+        cx.emit(InputEvent::Edited(String::new()));
+        cx.notify();
     }
 
     pub fn is_empty(&self) -> bool {
@@ -100,14 +207,26 @@ impl SearchInput {
             window.notify_text_selection_changed(&self.focus);
         } else {
             window.notify_text_input_changed(&self.focus);
-            cx.emit(QueryEdited(self.buffer.text().to_string()));
+            cx.emit(InputEvent::Edited(self.buffer.text().to_string()));
         }
         cx.notify();
     }
 
     fn paste(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        if let Some(text) = item.text() {
             self.edit(window, cx, |buffer| buffer.insert(None, &text));
+        } else if item.entries().iter().any(is_png) {
+            cx.emit(InputEvent::ImagePasted);
+        }
+    }
+
+    fn move_rows(&mut self, rows: f32, window: &Window, cx: &mut Context<Self>) {
+        if let Some(layout) = self.layout.as_ref().filter(|_| !self.is_empty()) {
+            let offset = layout.row_below(self.buffer.cursor(), rows);
+            self.edit(window, cx, |buffer| buffer.move_to(offset));
         }
     }
 
@@ -124,11 +243,7 @@ impl SearchInput {
 
     fn offset_at(&self, position: Point<Pixels>) -> Option<usize> {
         let layout = self.layout.as_ref().filter(|_| !self.is_empty())?;
-        Some(
-            layout
-                .line
-                .closest_index_for_x(position.x - layout.origin.x),
-        )
+        Some(layout.offset_at(position - layout.origin))
     }
 
     fn text_runs(&self, base: &TextRun) -> Vec<TextRun> {
@@ -154,13 +269,13 @@ impl SearchInput {
     }
 }
 
-impl Focusable for SearchInput {
+impl Focusable for TextInput {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
     }
 }
 
-impl EntityInputHandler for SearchInput {
+impl EntityInputHandler for TextInput {
     fn text_for_range(
         &mut self,
         range_utf16: Range<usize>,
@@ -237,12 +352,12 @@ impl EntityInputHandler for SearchInput {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let LineLayout { line, origin } = self.layout.as_ref()?;
+        let layout = self.layout.as_ref()?;
         let range = self.buffer.utf8_range(&range_utf16);
-        Some(Bounds::from_corners(
-            point(origin.x + line.x_for_index(range.start), bounds.top()),
-            point(origin.x + line.x_for_index(range.end), bounds.bottom()),
-        ))
+        layout
+            .selected_rows(&range, bounds.size.width)
+            .into_iter()
+            .next()
     }
 
     fn character_index_for_point(
@@ -256,10 +371,14 @@ impl EntityInputHandler for SearchInput {
     }
 }
 
-impl Render for SearchInput {
+impl Render for TextInput {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .key_context(KEY_CONTEXT)
+            .key_context(if self.buffer.is_multiline() {
+                MULTILINE_KEY_CONTEXT
+            } else {
+                KEY_CONTEXT
+            })
             .track_focus(&self.focus)
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(|this, _: &Backspace, window, cx| {
@@ -280,6 +399,15 @@ impl Render for SearchInput {
             .on_action(cx.listener(|this, _: &Home, window, cx| {
                 this.edit(window, cx, TextBuffer::home);
             }))
+            .on_action(cx.listener(|this, _: &InsertNewline, window, cx| {
+                this.edit(window, cx, |buffer| buffer.insert(None, "\n"));
+            }))
+            .on_action(cx.listener(|this, _: &MoveDown, window, cx| {
+                this.move_rows(1., window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &MoveUp, window, cx| {
+                this.move_rows(-1., window, cx);
+            }))
             .on_action(cx.listener(|this, _: &Left, window, cx| {
                 this.edit(window, cx, TextBuffer::left);
             }))
@@ -293,22 +421,23 @@ impl Render for SearchInput {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::place_cursor))
             .w_full()
             .py(px(4.))
-            .child(InputLine { input: cx.entity() })
+            .child(InputText { input: cx.entity() })
     }
 }
 
-struct InputLine {
-    input: Entity<SearchInput>,
+struct InputText {
+    input: Entity<TextInput>,
 }
 
-struct InputLinePrepaint {
-    layout: LineLayout,
-    highlight: PaintQuad,
+struct InputTextPrepaint {
+    layout: Rc<TextLayout>,
+    highlights: Vec<Bounds<Pixels>>,
+    highlight_color: Rgba,
 }
 
-impl Element for InputLine {
+impl Element for InputText {
     type RequestLayoutState = ();
-    type PrepaintState = InputLinePrepaint;
+    type PrepaintState = InputTextPrepaint;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -327,7 +456,7 @@ impl Element for InputLine {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut style = Style::default();
         style.size.width = relative(1.).into();
-        style.size.height = window.line_height().into();
+        style.size.height = (window.line_height() * f32::from(self.input.read(cx).rows)).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -345,7 +474,7 @@ impl Element for InputLine {
         let style = window.text_style();
         let (text, color) = if input.is_empty() {
             (
-                SharedString::from(PLACEHOLDER),
+                SharedString::from(input.placeholder),
                 rgb(theme::TEXT_FAINT).into(),
             )
         } else {
@@ -360,34 +489,60 @@ impl Element for InputLine {
             strikethrough: None,
         });
         let font_size = style.font_size.to_pixels(window.rem_size());
-        let line = window
+        let line_height = window.line_height();
+        let wrap_width = buffer.is_multiline().then_some(bounds.size.width);
+        let shaped = window
             .text_system()
-            .shape_line(text, font_size, &runs, None);
+            .shape_text(text, font_size, &runs, wrap_width, None)
+            .inspect_err(|err| tracing::warn!(error = %err, "failed to shape the input text"))
+            .unwrap_or_default();
+        let mut start = 0;
+        let lines = shaped
+            .into_iter()
+            .map(|line| {
+                let line_start = start;
+                start += line.len() + 1;
+                (line_start, line)
+            })
+            .collect();
+        let mut layout = TextLayout {
+            lines,
+            line_height,
+            origin: bounds.origin,
+            scroll: point(px(0.), px(0.)),
+        };
 
-        let cursor_x = line.x_for_index(buffer.cursor());
-        let overflow = (cursor_x + CURSOR_WIDTH - bounds.size.width).max(px(0.));
-        let origin = point(bounds.left() - overflow, bounds.top());
+        let cursor = layout.position(buffer.cursor());
+        let previous = input.layout.as_ref().map(|layout| layout.scroll);
+        let previous = previous.unwrap_or_default();
+        layout.scroll = point(
+            reveal(
+                previous.x,
+                cursor.x..cursor.x + CURSOR_WIDTH,
+                bounds.size.width,
+            ),
+            reveal(
+                previous.y,
+                cursor.y..cursor.y + line_height,
+                bounds.size.height,
+            ),
+        );
+        layout.origin = bounds.origin - layout.scroll;
+
         let selection = buffer.selection();
-        let highlight = if selection.is_empty() {
-            fill(
-                Bounds::new(
-                    point(origin.x + cursor_x, bounds.top()),
-                    size(CURSOR_WIDTH, bounds.size.height),
-                ),
-                rgb(theme::ACCENT),
-            )
+        let (highlights, highlight_color) = if selection.is_empty() {
+            let caret = Bounds::new(layout.origin + cursor, size(CURSOR_WIDTH, line_height));
+            (vec![caret], rgb(theme::ACCENT))
         } else {
-            fill(
-                Bounds::from_corners(
-                    point(origin.x + line.x_for_index(selection.start), bounds.top()),
-                    point(origin.x + line.x_for_index(selection.end), bounds.bottom()),
-                ),
+            (
+                layout.selected_rows(selection, bounds.size.width),
                 rgba(SELECTION_COLOR),
             )
         };
-        InputLinePrepaint {
-            layout: LineLayout { line, origin },
-            highlight,
+        InputTextPrepaint {
+            layout: Rc::new(layout),
+            highlights,
+            highlight_color,
         }
     }
 
@@ -408,29 +563,46 @@ impl Element for InputLine {
             cx,
         );
 
-        let LineLayout { line, origin } = &prepaint.layout;
+        let layout = &prepaint.layout;
         window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
             if focus.is_focused(window) {
-                window.paint_quad(prepaint.highlight.clone());
+                for highlight in &prepaint.highlights {
+                    window.paint_quad(fill(*highlight, prepaint.highlight_color));
+                }
             }
-            let painted = line.paint(
-                *origin,
-                window.line_height(),
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
-            if let Err(err) = painted {
-                tracing::warn!(error = %err, "failed to paint the search text");
+            let mut top = layout.origin.y;
+            for (_, line) in &layout.lines {
+                let bottom = top + line.size(layout.line_height).height;
+                if bottom > bounds.top() && top < bounds.bottom() {
+                    let painted = line.paint(
+                        point(layout.origin.x, top),
+                        layout.line_height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                    if let Err(err) = painted {
+                        tracing::warn!(error = %err, "failed to paint the input text");
+                    }
+                }
+                top = bottom;
             }
         });
 
-        let layout = LineLayout {
-            line: line.clone(),
-            origin: *origin,
-        };
+        let layout = Rc::clone(layout);
         self.input
             .update(cx, |input, _| input.layout = Some(layout));
     }
+}
+
+fn reveal(scroll: Pixels, target: Range<Pixels>, viewport: Pixels) -> Pixels {
+    scroll
+        .min(target.start)
+        .max(target.end - viewport)
+        .max(px(0.))
+}
+
+fn is_png(entry: &ClipboardEntry) -> bool {
+    matches!(entry, ClipboardEntry::Image(image) if image.format == ImageFormat::Png)
 }

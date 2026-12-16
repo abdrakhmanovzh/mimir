@@ -55,12 +55,7 @@ pub fn age(created_at: i64, now: i64) -> String {
 
 pub fn body(detail: &ItemDetail) -> Option<String> {
     let raw = present(detail.summary.raw_text.as_deref());
-    let extracted = detail
-        .enrichments
-        .iter()
-        .filter(|record| record.error.is_none())
-        .find_map(|record| present(record.extracted_text.as_deref()))
-        .filter(|text| raw != Some(*text));
+    let extracted = extracted_text(detail).filter(|text| raw != Some(*text));
     let body = match (raw, extracted) {
         (Some(raw), Some(extracted)) => format!("{raw}\n\n{extracted}"),
         (text, None) | (None, text) => text?.to_string(),
@@ -69,6 +64,24 @@ pub fn body(detail: &ItemDetail) -> Option<String> {
         Some((end, _)) => format!("{}…", &body[..end]),
         None => body,
     })
+}
+
+pub fn extracted_text(detail: &ItemDetail) -> Option<&str> {
+    detail
+        .enrichments
+        .iter()
+        .filter(|record| record.error.is_none())
+        .find_map(|record| present(record.extracted_text.as_deref()))
+}
+
+pub fn byte_size(bytes: usize) -> String {
+    const KIB: usize = 1024;
+    const MIB: usize = KIB * KIB;
+    match bytes {
+        MIB.. => format!("{}.{} MiB", bytes / MIB, bytes % MIB * 10 / MIB),
+        KIB.. => format!("{} KiB", bytes / KIB),
+        _ => format!("{bytes} B"),
+    }
 }
 
 pub fn enrichment_errors(detail: &ItemDetail) -> Vec<String> {

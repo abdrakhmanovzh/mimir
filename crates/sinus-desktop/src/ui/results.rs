@@ -81,6 +81,7 @@ fn empty_message(state: &RecallState) -> Div {
     let message = match state.results_query.as_deref().map(str::trim) {
         None if problem(state).is_some() => "",
         None => "Loading your vault...",
+        Some("") if state.results_collection.is_some() => "This collection is empty",
         Some("") => "Your vault is empty",
         Some(_) => "No matching items",
     };

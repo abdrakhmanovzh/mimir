@@ -1,39 +1,43 @@
+use std::fmt;
 use std::future::Future;
 use std::io;
 use std::path::Path;
-use std::pin::pin;
+use std::sync::Arc;
 
-use std::time::Duration;
-
-use sinus_client_sdk::SinusClient;
-use sinus_platform::{IpcCommand, IpcResponse, IpcServer, LocalServerConfig, ManagedServer};
-use tokio::runtime::{Builder, Runtime};
+use sinus_platform::{Clipboard, IpcCommand, IpcResponse, IpcServer, ScreenshotCapturer};
+use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, sleep};
 
+use crate::capture::CaptureDraft;
 use crate::error::{DesktopError, DesktopResult};
-use crate::profile::ServerTarget;
-use crate::recall::{ConnectionStatus, RecallDriver, reconnect_delay};
+use crate::profile::ProfileStore;
+use crate::recall::RecallDriver;
 
-const HEALTHY_UPTIME_RESET: Duration = Duration::from_secs(30);
+mod session;
+mod switcher;
+
+pub use switcher::{ProfileSwitcher, SwitchOutcome};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowCommand {
     Toggle,
     Show,
     Hide,
+    Capture,
+    CaptureScreenshot,
     Quit,
 }
 
-impl WindowCommand {
-    const fn from_ipc(command: IpcCommand) -> Option<Self> {
+impl From<IpcCommand> for WindowCommand {
+    fn from(command: IpcCommand) -> Self {
         match command {
-            IpcCommand::Toggle => Some(Self::Toggle),
-            IpcCommand::Show => Some(Self::Show),
-            IpcCommand::Hide => Some(Self::Hide),
-            IpcCommand::Quit => Some(Self::Quit),
-            IpcCommand::Capture | IpcCommand::CaptureScreenshot => None,
+            IpcCommand::Toggle => Self::Toggle,
+            IpcCommand::Show => Self::Show,
+            IpcCommand::Hide => Self::Hide,
+            IpcCommand::Capture => Self::Capture,
+            IpcCommand::CaptureScreenshot => Self::CaptureScreenshot,
+            IpcCommand::Quit => Self::Quit,
         }
     }
 }
@@ -86,9 +90,42 @@ impl WindowRequests {
     }
 }
 
+#[derive(Clone)]
+pub struct CaptureSources {
+    runtime: Handle,
+    clipboard: Arc<dyn Clipboard>,
+    screenshots: Arc<dyn ScreenshotCapturer>,
+}
+
+impl fmt::Debug for CaptureSources {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CaptureSources").finish_non_exhaustive()
+    }
+}
+
+impl CaptureSources {
+    #[must_use]
+    pub fn stage_clipboard(&self) -> JoinHandle<DesktopResult<Option<CaptureDraft>>> {
+        let clipboard = Arc::clone(&self.clipboard);
+        self.runtime.spawn(async move {
+            CaptureDraft::from_clipboard(clipboard.as_ref())
+                .await
+                .map(Some)
+        })
+    }
+
+    #[must_use]
+    pub fn stage_screenshot(&self) -> JoinHandle<DesktopResult<Option<CaptureDraft>>> {
+        let screenshots = Arc::clone(&self.screenshots);
+        self.runtime
+            .spawn(async move { CaptureDraft::from_screenshot(screenshots.as_ref()).await })
+    }
+}
+
 #[derive(Debug)]
 pub struct Services {
     runtime: Runtime,
+    profiles: ProfileSwitcher,
     shutdown: ShutdownHandle,
     supervisor: JoinHandle<()>,
 }
@@ -115,10 +152,11 @@ impl ShutdownHandle {
 impl Services {
     pub fn start(
         socket: &Path,
-        target: ServerTarget,
-        recall: RecallDriver,
+        profiles: ProfileStore,
+        mut recall: RecallDriver,
         window: WindowRequests,
     ) -> DesktopResult<Self> {
+        let target = profiles.resolve(profiles.active())?;
         let runtime = Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -126,11 +164,19 @@ impl Services {
             .map_err(DesktopError::Runtime)?;
         let ipc = runtime.block_on(IpcServer::bind(socket))?;
 
+        recall.reset(profiles.active());
+        let (switcher, switch_requests) = ProfileSwitcher::channel(profiles.summaries());
         let (requested, stop) = watch::channel(false);
         let (finished_sender, finished) = watch::channel(false);
         let supervisor = runtime.spawn(async move {
             let signals = tokio::spawn(quit_on_signal(window.clone()));
-            let recall = tokio::spawn(run_recall(target, recall, stop.clone()));
+            let recall = tokio::spawn(switcher::run_profiles(
+                profiles,
+                target,
+                recall,
+                switch_requests,
+                stop.clone(),
+            ));
             let drained = async {
                 stopped(stop).await;
                 if let Err(err) = recall.await {
@@ -144,6 +190,7 @@ impl Services {
 
         Ok(Self {
             runtime,
+            profiles: switcher,
             shutdown: ShutdownHandle {
                 requested,
                 finished,
@@ -155,6 +202,24 @@ impl Services {
     #[must_use]
     pub fn shutdown_handle(&self) -> ShutdownHandle {
         self.shutdown.clone()
+    }
+
+    #[must_use]
+    pub fn profiles(&self) -> ProfileSwitcher {
+        self.profiles.clone()
+    }
+
+    #[must_use]
+    pub fn capture_sources(
+        &self,
+        clipboard: Arc<dyn Clipboard>,
+        screenshots: Arc<dyn ScreenshotCapturer>,
+    ) -> CaptureSources {
+        CaptureSources {
+            runtime: self.runtime.handle().clone(),
+            clipboard,
+            screenshots,
+        }
     }
 
     pub fn join(self) {
@@ -172,145 +237,16 @@ async fn stopped(mut stop: watch::Receiver<bool>) {
 }
 
 async fn serve_ipc(ipc: IpcServer, window: WindowRequests, stop: impl Future<Output = ()>) {
-    let handler = move |command| {
+    let handler = move |command: IpcCommand| {
         let window = window.clone();
         async move {
-            let outcome = match WindowCommand::from_ipc(command) {
-                Some(command) => window.request(command).await,
-                None => Err("capture is not supported by this launcher yet".to_string()),
-            };
-            match outcome {
+            match window.request(command.into()).await {
                 Ok(()) => IpcResponse::Ok,
                 Err(message) => IpcResponse::Error { message },
             }
         }
     };
     ipc.serve(handler, stop).await;
-}
-
-async fn run_recall(target: ServerTarget, recall: RecallDriver, stop: watch::Receiver<bool>) {
-    match target {
-        ServerTarget::Remote(client) => {
-            until_stopped(stopped(stop), recall.run(client)).await;
-        }
-        ServerTarget::Managed(config) => {
-            let mut stop_start = pin!(stopped(stop.clone()));
-            let Some((client, server)) =
-                until_stopped(stop_start.as_mut(), start_server(&config, &recall)).await
-            else {
-                return;
-            };
-            let recall_task = tokio::spawn(recall.run(client));
-            supervise_managed_server(config, server, stop).await;
-            recall_task.abort();
-            if let Err(err) = recall_task.await
-                && !err.is_cancelled()
-            {
-                tracing::error!(error = %err, "recall driver failed");
-            }
-        }
-    }
-}
-
-async fn supervise_managed_server(
-    config: LocalServerConfig,
-    mut server: ManagedServer,
-    stop: watch::Receiver<bool>,
-) {
-    let mut stop = pin!(stopped(stop));
-    let mut started_at = Instant::now();
-    let mut restarts = 0usize;
-
-    loop {
-        if !server.is_owned() {
-            stop.await;
-            return;
-        }
-
-        let exited = tokio::select! {
-            () = stop.as_mut() => {
-                if let Err(err) = server.shutdown().await {
-                    tracing::error!(error = %err, "failed to stop the managed server");
-                }
-                return;
-            }
-            exited = server.wait_exited() => exited,
-        };
-
-        let Some(status) = exited else {
-            continue;
-        };
-        tracing::warn!(
-            ?status,
-            "managed sinus-server exited unexpectedly, restarting"
-        );
-
-        if started_at.elapsed() >= HEALTHY_UPTIME_RESET {
-            restarts = 0;
-        }
-        if until_stopped(stop.as_mut(), sleep(reconnect_delay(restarts)))
-            .await
-            .is_none()
-        {
-            return;
-        }
-        restarts += 1;
-
-        let Some(restarted) = until_stopped(stop.as_mut(), restart_server(&config)).await else {
-            return;
-        };
-        server = restarted;
-        started_at = Instant::now();
-    }
-}
-
-async fn restart_server(config: &LocalServerConfig) -> ManagedServer {
-    let mut failures = 0usize;
-    loop {
-        match ManagedServer::ensure_running(config).await {
-            Ok(server) => return server,
-            Err(err) => {
-                tracing::error!(error = %err, "failed to restart managed sinus-server");
-                sleep(reconnect_delay(failures)).await;
-                failures += 1;
-            }
-        }
-    }
-}
-
-async fn until_stopped<T>(
-    stop: impl Future<Output = ()>,
-    work: impl Future<Output = T>,
-) -> Option<T> {
-    tokio::select! {
-        () = stop => None,
-        output = work => Some(output),
-    }
-}
-
-async fn start_server(
-    config: &LocalServerConfig,
-    recall: &RecallDriver,
-) -> (SinusClient, ManagedServer) {
-    let mut failures = 0;
-    loop {
-        let message = match connect_to_server(config).await {
-            Ok(connected) => return connected,
-            Err(err) => err.to_string(),
-        };
-        tracing::error!("{message}");
-        recall.report_connection(ConnectionStatus::Error(message));
-        sleep(reconnect_delay(failures)).await;
-        failures += 1;
-    }
-}
-
-async fn connect_to_server(
-    config: &LocalServerConfig,
-) -> DesktopResult<(SinusClient, ManagedServer)> {
-    let server = ManagedServer::ensure_running(config).await?;
-    let client = SinusClient::from_url(server.base_url())?;
-    Ok((client, server))
 }
 
 async fn quit_on_signal(window: WindowRequests) {

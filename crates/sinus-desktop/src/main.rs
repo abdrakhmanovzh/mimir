@@ -1,13 +1,14 @@
 use std::process::ExitCode;
+use std::sync::Arc;
 
-use sinus_desktop::cli::{Invocation, LaunchOptions, USAGE, parse_args};
+use sinus_desktop::cli::{Action, Invocation, LaunchOptions, USAGE, parse_args};
 use sinus_desktop::error::{DesktopError, DesktopResult};
 use sinus_desktop::instance::{Wake, wake};
-use sinus_desktop::profile::resolve_profile;
+use sinus_desktop::profile::ProfileStore;
 use sinus_desktop::recall::recall;
-use sinus_desktop::services::{Services, WindowRequests};
+use sinus_desktop::services::{Services, WindowCommand, WindowRequests};
 use sinus_desktop::ui::{self, LauncherSession};
-use sinus_platform::{DesktopConfig, paths};
+use sinus_platform::{Clipboard, SystemClipboard, SystemScreenshot, paths};
 use tokio::runtime::Builder;
 use tracing_subscriber::EnvFilter;
 
@@ -55,13 +56,11 @@ fn run(options: LaunchOptions) -> DesktopResult<()> {
         return Ok(());
     }
 
-    let config = DesktopConfig::load(options.config.as_deref())?;
-    let profile = resolve_profile(config, options.profile.as_deref(), |name| {
-        std::env::var(name).ok()
-    })?;
-    let (handle, driver) = recall();
+    let profiles = ProfileStore::load(options.config, options.profile)?;
+    let clipboard: Arc<dyn Clipboard> = Arc::new(SystemClipboard);
+    let (handle, driver) = recall(Arc::clone(&clipboard));
     let (requests, inbox) = WindowRequests::channel();
-    let services = match Services::start(&socket, profile.target, driver, requests.clone()) {
+    let services = match Services::start(&socket, profiles, driver, requests.clone()) {
         Ok(services) => services,
         Err(err) => {
             let woken = wake_runtime.block_on(wake(&socket, options.action));
@@ -73,8 +72,14 @@ fn run(options: LaunchOptions) -> DesktopResult<()> {
     };
 
     let outcome = ui::run(LauncherSession {
-        profile: profile.name,
+        initial: match options.action {
+            Action::Capture => WindowCommand::Capture,
+            Action::CaptureScreenshot => WindowCommand::CaptureScreenshot,
+            Action::Toggle | Action::Show | Action::Hide | Action::Quit => WindowCommand::Show,
+        },
         recall: handle,
+        profiles: services.profiles(),
+        sources: services.capture_sources(clipboard, Arc::new(SystemScreenshot)),
         requests,
         inbox,
         shutdown: services.shutdown_handle(),

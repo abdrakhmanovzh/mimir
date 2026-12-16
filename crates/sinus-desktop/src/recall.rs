@@ -1,9 +1,15 @@
 use std::sync::Arc;
+use std::time::Instant;
 
 use gpui::Image;
-use sinus_protocol::{ItemDetail, ItemSummary};
-use tokio::sync::{mpsc, watch};
+use sinus_platform::Clipboard;
+use sinus_protocol::{CollectionSummary, ItemDetail, ItemSummary, UpdateItemRequest};
+use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::capture::Capture;
+use crate::error::{DesktopError, DesktopResult};
+
+mod actions;
 pub mod blob_cache;
 mod controller;
 mod live;
@@ -38,10 +44,39 @@ impl<T> Loadable<T> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Success,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Toast {
+    pub tone: Tone,
+    pub message: String,
+    shown_at: Instant,
+}
+
+impl Toast {
+    #[must_use]
+    pub fn new(tone: Tone, message: impl Into<String>) -> Self {
+        Self {
+            tone,
+            message: message.into(),
+            shown_at: Instant::now(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RecallState {
+    pub profile: String,
     pub query: String,
+    pub collections: Arc<Vec<CollectionSummary>>,
+    pub active_collection: Option<String>,
     pub results_query: Option<String>,
+    pub results_collection: Option<String>,
     pub items: Arc<Vec<ItemSummary>>,
     pub next_cursor: Option<String>,
     pub searching: bool,
@@ -50,9 +85,16 @@ pub struct RecallState {
     pub detail: Loadable<Arc<ItemDetail>>,
     pub preview: Loadable<Arc<Image>>,
     pub connection: ConnectionStatus,
+    pub pending_delete: Option<String>,
+    pub toast: Option<Toast>,
 }
 
 impl RecallState {
+    fn is_showing_current_results(&self) -> bool {
+        self.results_query.as_ref() == Some(&self.query)
+            && self.results_collection == self.active_collection
+    }
+
     #[must_use]
     pub fn selected_item(&self) -> Option<&ItemSummary> {
         self.selected.and_then(|index| self.items.get(index))
@@ -62,24 +104,69 @@ impl RecallState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecallCommand {
     SetQuery(String),
+    SetCollection(Option<String>),
+    NextCollection,
+    PreviousCollection,
     SelectNext,
     SelectPrevious,
     Select(String),
     LoadMore,
     Refresh,
+    Copy,
+    OpenUrl,
+    Reprocess,
+    Delete,
+    CancelDelete,
+}
+
+type Reply = oneshot::Sender<DesktopResult<()>>;
+
+#[derive(Debug)]
+enum Message {
+    Command(RecallCommand),
+    Capture {
+        capture: Capture,
+        reply: Reply,
+    },
+    Update {
+        item_id: String,
+        request: UpdateItemRequest,
+        reply: Reply,
+    },
 }
 
 #[derive(Debug, Clone)]
 pub struct RecallHandle {
-    commands: mpsc::UnboundedSender<RecallCommand>,
+    messages: mpsc::UnboundedSender<Message>,
     state: watch::Receiver<RecallState>,
 }
 
 impl RecallHandle {
     pub fn send(&self, command: RecallCommand) {
-        if self.commands.send(command).is_err() {
-            tracing::debug!("recall controller already stopped");
-        }
+        self.post(Message::Command(command));
+    }
+
+    pub fn capture(
+        &self,
+        capture: Capture,
+    ) -> impl Future<Output = DesktopResult<()>> + Send + use<> {
+        let (reply, outcome) = oneshot::channel();
+        self.post(Message::Capture { capture, reply });
+        confirmed(outcome)
+    }
+
+    pub fn update_item(
+        &self,
+        item_id: String,
+        request: UpdateItemRequest,
+    ) -> impl Future<Output = DesktopResult<()>> + Send + use<> {
+        let (reply, outcome) = oneshot::channel();
+        self.post(Message::Update {
+            item_id,
+            request,
+            reply,
+        });
+        confirmed(outcome)
     }
 
     #[must_use]
@@ -91,14 +178,24 @@ impl RecallHandle {
     pub fn subscribe(&self) -> watch::Receiver<RecallState> {
         self.state.clone()
     }
+
+    fn post(&self, message: Message) {
+        if self.messages.send(message).is_err() {
+            tracing::debug!("recall controller already stopped");
+        }
+    }
+}
+
+async fn confirmed(outcome: oneshot::Receiver<DesktopResult<()>>) -> DesktopResult<()> {
+    outcome.await.unwrap_or(Err(DesktopError::Interrupted))
 }
 
 #[must_use]
-pub fn recall() -> (RecallHandle, RecallDriver) {
-    let (commands, inbox) = mpsc::unbounded_channel();
+pub fn recall(clipboard: Arc<dyn Clipboard>) -> (RecallHandle, RecallDriver) {
+    let (messages, inbox) = mpsc::unbounded_channel();
     let (publisher, state) = watch::channel(RecallState::default());
     (
-        RecallHandle { commands, state },
-        RecallDriver::new(inbox, publisher),
+        RecallHandle { messages, state },
+        RecallDriver::new(inbox, publisher, clipboard),
     )
 }

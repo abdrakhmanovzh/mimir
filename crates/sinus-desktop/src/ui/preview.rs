@@ -25,7 +25,15 @@ impl RecentImages {
         }
         self.0.retain(|kept| kept.id != image.id);
         self.0.push_back(Arc::clone(image));
-        while self.0.len() > MAX_DECODED_IMAGES
+        self.shrink_to(MAX_DECODED_IMAGES, window, cx);
+    }
+
+    pub fn clear(&mut self, window: &mut Window, cx: &mut App) {
+        self.shrink_to(0, window, cx);
+    }
+
+    fn shrink_to(&mut self, limit: usize, window: &mut Window, cx: &mut App) {
+        while self.0.len() > limit
             && let Some(oldest) = self.0.pop_front()
         {
             if let Some(decoded) = Arc::clone(&oldest).get_render_image(window, cx) {
@@ -119,32 +127,39 @@ fn header(item: &ItemSummary) -> Div {
 }
 
 fn image(preview: &Loadable<Arc<Image>>) -> Option<AnyElement> {
-    let frame = div()
+    let message = match preview {
+        Loadable::Empty => return None,
+        Loadable::Ready(image) => return Some(thumbnail(image, IMAGE_HEIGHT).into_any_element()),
+        Loadable::Loading => "Loading image...".to_string(),
+        Loadable::Failed(error) => format!("Image unavailable: {error}"),
+    };
+    Some(
+        image_frame(IMAGE_HEIGHT)
+            .child(centered(message))
+            .into_any_element(),
+    )
+}
+
+pub fn thumbnail(image: &Arc<Image>, height: f32) -> Div {
+    image_frame(height).child(
+        img(Arc::clone(image))
+            .id("preview-image")
+            .size_full()
+            .object_fit(ObjectFit::Contain)
+            .with_loading(|| centered("Loading image...").into_any_element())
+            .with_fallback(|| centered("Image could not be decoded").into_any_element()),
+    )
+}
+
+fn image_frame(height: f32) -> Div {
+    div()
         .flex()
         .flex_none()
         .w_full()
-        .h(px(IMAGE_HEIGHT))
+        .h(px(height))
         .rounded(px(8.))
         .overflow_hidden()
-        .bg(rgb(theme::SURFACE));
-    let element = match preview {
-        Loadable::Empty => return None,
-        Loadable::Loading => frame.child(centered("Loading image...")).into_any_element(),
-        Loadable::Failed(error) => frame
-            .child(centered(format!("Image unavailable: {error}")))
-            .into_any_element(),
-        Loadable::Ready(image) => frame
-            .child(
-                img(Arc::clone(image))
-                    .id("preview-image")
-                    .size_full()
-                    .object_fit(ObjectFit::Contain)
-                    .with_loading(|| centered("Loading image...").into_any_element())
-                    .with_fallback(|| centered("Image could not be decoded").into_any_element()),
-            )
-            .into_any_element(),
-    };
-    Some(element)
+        .bg(rgb(theme::SURFACE))
 }
 
 fn text_section(label: &'static str, text: Option<&str>) -> Option<Div> {
