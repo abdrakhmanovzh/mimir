@@ -1,0 +1,27 @@
+[package]
+name = "mimir-client-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+futures-core = { workspace = true }
+mimir-protocol = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+mimir-core = { workspace = true }
+mimir-plugin-rt = { workspace = true }
+mimir-server = { workspace = true }
+mimir-storage = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["net"] }

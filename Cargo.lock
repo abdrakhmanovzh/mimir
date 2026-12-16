@@ -3495,6 +3495,165 @@ dependencies = [
 ]
 
 [[package]]
+name = "mimir-client-sdk"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "futures-core",
+ "mimir-core",
+ "mimir-plugin-rt",
+ "mimir-protocol",
+ "mimir-server",
+ "mimir-storage",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "mimir-core"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "mimir-protocol",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "ulid",
+]
+
+[[package]]
+name = "mimir-desktop"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "gpui",
+ "gpui_platform",
+ "image",
+ "mimir-client-sdk",
+ "mimir-core",
+ "mimir-platform",
+ "mimir-plugin-rt",
+ "mimir-protocol",
+ "mimir-server",
+ "mimir-storage",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "unicode-segmentation",
+ "url",
+]
+
+[[package]]
+name = "mimir-platform"
+version = "0.1.0"
+dependencies = [
+ "ashpd 0.14.3",
+ "async-trait",
+ "axum",
+ "bytes",
+ "ksni",
+ "reqwest",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml 0.8.23",
+ "tracing",
+ "url",
+ "wl-clipboard-rs",
+]
+
+[[package]]
+name = "mimir-plugin-rt"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "html5ever",
+ "image",
+ "mimir-protocol",
+ "mlua",
+ "reqwest",
+ "scraper",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "mimir-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "mimir-server"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "image",
+ "mimir-core",
+ "mimir-plugin-rt",
+ "mimir-protocol",
+ "mimir-storage",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "toml 0.8.23",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+]
+
+[[package]]
+name = "mimir-storage"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "chrono",
+ "mimir-core",
+ "mimir-protocol",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "miniz_oxide"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5577,165 +5736,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a9c6883ca9c3c7c90e888de77b7a5c849c779d25d74a1269b0218b14e8b136c"
 dependencies = [
  "log",
-]
-
-[[package]]
-name = "sinus-client-sdk"
-version = "0.1.0"
-dependencies = [
- "axum",
- "bytes",
- "futures-core",
- "reqwest",
- "serde",
- "serde_json",
- "sinus-core",
- "sinus-plugin-rt",
- "sinus-protocol",
- "sinus-server",
- "sinus-storage",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "url",
-]
-
-[[package]]
-name = "sinus-core"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "bytes",
- "serde",
- "serde_json",
- "sinus-protocol",
- "thiserror 2.0.21",
- "ulid",
-]
-
-[[package]]
-name = "sinus-desktop"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "chrono",
- "gpui",
- "gpui_platform",
- "image",
- "serde_json",
- "sinus-client-sdk",
- "sinus-core",
- "sinus-platform",
- "sinus-plugin-rt",
- "sinus-protocol",
- "sinus-server",
- "sinus-storage",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "unicode-segmentation",
- "url",
-]
-
-[[package]]
-name = "sinus-platform"
-version = "0.1.0"
-dependencies = [
- "ashpd 0.14.3",
- "async-trait",
- "axum",
- "bytes",
- "ksni",
- "reqwest",
- "rustix",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "toml 0.8.23",
- "tracing",
- "url",
- "wl-clipboard-rs",
-]
-
-[[package]]
-name = "sinus-plugin-rt"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "bytes",
- "html5ever",
- "image",
- "mlua",
- "reqwest",
- "scraper",
- "serde",
- "serde_json",
- "sinus-protocol",
- "subtle",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "url",
-]
-
-[[package]]
-name = "sinus-protocol"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "sinus-server"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "base64 0.22.1",
- "bytes",
- "image",
- "serde",
- "serde_json",
- "sinus-core",
- "sinus-plugin-rt",
- "sinus-protocol",
- "sinus-storage",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-stream",
- "toml 0.8.23",
- "tower",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "url",
-]
-
-[[package]]
-name = "sinus-storage"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "bytes",
- "chrono",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "sinus-core",
- "sinus-protocol",
- "sqlx",
- "tempfile",
- "tokio",
- "url",
 ]
 
 [[package]]

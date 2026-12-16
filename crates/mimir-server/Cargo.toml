@@ -1,0 +1,40 @@
+[package]
+name = "mimir-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "mimir-server"
+path = "src/main.rs"
+
+[dependencies]
+async-trait = { workspace = true }
+axum = { workspace = true }
+bytes = { workspace = true }
+mimir-core = { workspace = true }
+mimir-plugin-rt = { workspace = true }
+mimir-protocol = { workspace = true }
+mimir-storage = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["net", "signal"] }
+tokio-stream = { workspace = true }
+toml = { workspace = true }
+tower-http = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+base64 = { workspace = true }
+image = { workspace = true }
+tempfile = { workspace = true }
+tower = { workspace = true }

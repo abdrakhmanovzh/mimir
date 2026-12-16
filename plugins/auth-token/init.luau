@@ -1,6 +1,6 @@
 return {
 	["auth.resolve"] = function(req)
-		local expected = sinus.env.get(sinus.config.token_env)
+		local expected = mimir.env.get(mimir.config.token_env)
 		if expected == nil or expected == "" then
 			return nil
 		end
@@ -16,9 +16,9 @@ return {
 		end
 
 		local token = string.sub(header, #prefix + 1)
-		if sinus.crypto.constant_time_eq(token, expected) then
+		if mimir.crypto.constant_time_eq(token, expected) then
 			return {
-				id = sinus.config.owner_id,
+				id = mimir.config.owner_id,
 				role = "owner",
 			}
 		end
