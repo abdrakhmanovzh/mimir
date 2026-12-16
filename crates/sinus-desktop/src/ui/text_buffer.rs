@@ -160,6 +160,20 @@ impl TextBuffer {
             .sum()
     }
 
+    pub fn graphemes_before(&self, offset: usize) -> usize {
+        self.text
+            .grapheme_indices(true)
+            .take_while(|(index, _)| *index < offset)
+            .count()
+    }
+
+    pub fn grapheme_offset(&self, count: usize) -> usize {
+        self.text
+            .grapheme_indices(true)
+            .nth(count)
+            .map_or(self.text.len(), |(index, _)| index)
+    }
+
     fn to_utf8(&self, offset: usize) -> usize {
         let mut utf16 = 0;
         self.text
@@ -270,6 +284,17 @@ mod tests {
                 "{before:?} at {cursor}"
             );
         }
+    }
+
+    #[test]
+    fn masked_positions_round_trip_through_grapheme_counts() {
+        let buffer = TextBuffer::new("aé👩\u{200d}👧e\u{301}z", false);
+        let boundaries = [0, 1, 3, 14, 17, 18];
+        for (count, offset) in boundaries.into_iter().enumerate() {
+            assert_eq!(buffer.graphemes_before(offset), count, "{offset}");
+            assert_eq!(buffer.grapheme_offset(count), offset, "{count}");
+        }
+        assert_eq!(buffer.grapheme_offset(99), 18);
     }
 
     #[test]

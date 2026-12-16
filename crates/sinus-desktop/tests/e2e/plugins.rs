@@ -13,10 +13,11 @@ use tempfile::TempDir;
 
 use crate::common::{FakeClipboard, LiveServer, select, start_recall_with_plugins, wait_for};
 
-const BUILTINS: [&str; 5] = [
+const BUILTINS: [&str; 6] = [
     "Capture Clipboard",
     "Capture Screenshot",
     "Switch Profile",
+    "Manage Profiles",
     "Refresh Vault",
     "Quit Sinus",
 ];
@@ -111,9 +112,9 @@ async fn command_mode_lists_filters_and_navigates_despite_broken_plugins() {
 
     palette.open("", None);
     let all = settled(&palette, "").await;
-    assert_eq!(titles(&all)[..5], BUILTINS);
+    assert_eq!(titles(&all)[..BUILTINS.len()], BUILTINS);
     assert_eq!(
-        titles(&all)[5..],
+        titles(&all)[BUILTINS.len()..],
         [
             "Copy Reference",
             "Find Quokkas",
@@ -124,7 +125,7 @@ async fn command_mode_lists_filters_and_navigates_despite_broken_plugins() {
             "Save"
         ]
     );
-    let copy = &all.entries[5];
+    let copy = &all.entries[BUILTINS.len()];
     assert_eq!(copy.plugin_id.as_deref(), Some("toolbox"));
     assert_eq!(copy.subtitle.as_deref(), Some("As Markdown"));
 

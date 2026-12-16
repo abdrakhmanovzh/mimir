@@ -15,15 +15,16 @@ use crate::recall::{ConnectionStatus, RecallDriver, reconnect_delay};
 const HEALTHY_UPTIME_RESET: Duration = Duration::from_secs(30);
 
 pub async fn run_session(
-    target: ServerTarget,
+    target: DesktopResult<ServerTarget>,
     recall: &mut RecallDriver,
     stop: watch::Receiver<bool>,
 ) {
     match target {
-        ServerTarget::Remote(client) => {
+        Err(err) => recall.report_connection(ConnectionStatus::Error(err.to_string())),
+        Ok(ServerTarget::Remote(client)) => {
             until_stopped(stopped(stop.clone()), recall.run(client)).await;
         }
-        ServerTarget::Managed(config) => {
+        Ok(ServerTarget::Managed(config)) => {
             let connected =
                 until_stopped(stopped(stop.clone()), start_server(&config, recall)).await;
             if let Some((client, server)) = connected {

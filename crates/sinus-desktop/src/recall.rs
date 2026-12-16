@@ -73,6 +73,7 @@ impl Toast {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RecallState {
+    pub session: u64,
     pub profile: String,
     pub query: String,
     pub collections: Arc<Vec<CollectionSummary>>,

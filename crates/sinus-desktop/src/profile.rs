@@ -1,12 +1,29 @@
+use std::collections::BTreeMap;
+use std::error::Error;
 use std::path::PathBuf;
+use std::time::Duration;
 
-use sinus_client_sdk::{ClientAuth, ClientConfig, SinusClient};
+use sinus_client_sdk::{ClientAuth, ClientConfig, ClientError, SinusClient};
 use sinus_platform::{
     DesktopConfig, DesktopPluginsConfig, LocalServerConfig, ProfileConfig, RemoteAuth,
-    paths::default_desktop_config_path,
+    RemoteProfileConfig, paths::default_desktop_config_path,
 };
+use url::Url;
 
 use crate::error::{DesktopError, DesktopResult};
+use crate::presentation::{single_line, truncate_chars};
+
+pub mod commands;
+pub mod draft;
+
+const TEST_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const TEST_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const HIDDEN_PASSWORD: &str = "***";
+const MAX_REASON_CHARS: usize = 200;
+const HTTP_UNAUTHORIZED: u16 = 401;
+const HTTP_FORBIDDEN: u16 = 403;
+
+pub type Profiles = BTreeMap<String, ProfileConfig>;
 
 #[derive(Debug, Clone)]
 pub enum ServerTarget {
@@ -14,11 +31,34 @@ pub enum ServerTarget {
     Remote(SinusClient),
 }
 
+impl ServerTarget {
+    pub fn new(
+        profile: &ProfileConfig,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> DesktopResult<Self> {
+        Ok(match profile {
+            ProfileConfig::LocalManaged(local) => Self::Managed(local.clone()),
+            ProfileConfig::Remote(remote) => {
+                Self::Remote(SinusClient::new(client_config(remote, env)?)?)
+            }
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileSummary {
     pub name: String,
     pub mode: &'static str,
     pub url: String,
+    pub auth: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionCheck {
+    pub base_url: String,
+    pub server_version: String,
+    pub auth_plugin: String,
+    pub actor_id: String,
 }
 
 #[derive(Debug)]
@@ -41,6 +81,21 @@ impl ProfileStore {
         })
     }
 
+    pub fn load_or_default(path: Option<PathBuf>) -> DesktopResult<Self> {
+        match path {
+            Some(path) if !path.exists() => {
+                let config = DesktopConfig::default();
+                Ok(Self {
+                    path,
+                    active: config.active_profile.clone(),
+                    config,
+                    is_overridden: false,
+                })
+            }
+            path => Self::load(path, None),
+        }
+    }
+
     #[must_use]
     pub fn active(&self) -> &str {
         &self.active
@@ -52,39 +107,205 @@ impl ProfileStore {
     }
 
     #[must_use]
-    pub fn summaries(&self) -> Vec<ProfileSummary> {
-        self.config
-            .profiles
-            .iter()
-            .map(|(name, profile)| ProfileSummary {
-                name: name.clone(),
-                mode: match profile {
-                    ProfileConfig::LocalManaged(_) => "local",
-                    ProfileConfig::Remote(_) => "remote",
-                },
-                url: profile.base_url(),
-            })
-            .collect()
+    pub const fn profiles(&self) -> &Profiles {
+        &self.config.profiles
+    }
+
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&ProfileConfig> {
+        self.config.profiles.get(name)
+    }
+
+    pub fn require(&self, name: &str) -> DesktopResult<&ProfileConfig> {
+        require(&self.config, name)
     }
 
     pub fn resolve(&self, name: &str) -> DesktopResult<ServerTarget> {
-        resolve_profile(&self.config, name, |name| std::env::var(name).ok())
+        resolve_profile(&self.config, name, env_var)
     }
 
     pub fn activate(&mut self, name: String) -> DesktopResult<()> {
-        self.active = name;
+        self.active.clone_from(&name);
         if self.is_overridden {
             return Ok(());
         }
-        let mut saved = if self.path.exists() {
-            DesktopConfig::load(Some(&self.path))?
-        } else {
-            self.config.clone()
+        let mut next = self.latest()?;
+        next.active_profile.clone_from(&name);
+        self.commit(&next, Some(name))
+    }
+
+    pub fn upsert(
+        &mut self,
+        name: String,
+        profile: ProfileConfig,
+        activate: bool,
+    ) -> DesktopResult<()> {
+        let next = self.latest()?;
+        self.store(next, name, profile, activate, false)
+    }
+
+    pub fn add(
+        &mut self,
+        name: String,
+        profile: ProfileConfig,
+        activate: bool,
+    ) -> DesktopResult<()> {
+        let next = self.latest()?;
+        if next.profiles.contains_key(&name) {
+            return Err(DesktopError::DuplicateProfile(name));
+        }
+        self.store(next, name, profile, activate, false)
+    }
+
+    pub fn replace(
+        &mut self,
+        original: &str,
+        name: String,
+        profile: ProfileConfig,
+        activate: bool,
+    ) -> DesktopResult<()> {
+        let mut next = self.latest()?;
+        require(&next, original)?;
+        if original == name {
+            return self.store(next, name, profile, activate, false);
+        }
+        if next.profiles.contains_key(&name) {
+            return Err(DesktopError::DuplicateProfile(name));
+        }
+        next.profiles.remove(original);
+        if next.active_profile == original {
+            next.active_profile.clone_from(&name);
+        }
+        let is_running = self.active == original;
+        self.store(next, name, profile, activate, is_running)
+    }
+
+    pub fn remove(&mut self, name: &str) -> DesktopResult<String> {
+        let mut next = self.latest()?;
+        require(&next, name)?;
+        next.profiles.remove(name);
+        let Some(first) = next.profiles.keys().next() else {
+            return Err(DesktopError::LastProfile(name.to_string()));
         };
-        saved.active_profile.clone_from(&self.active);
-        saved.save(&self.path)?;
+        if next.active_profile == name {
+            next.active_profile.clone_from(first);
+        }
+        self.commit(&next, None)?;
+        Ok(self.active.clone())
+    }
+
+    pub fn reload(&mut self) -> DesktopResult<bool> {
+        let previous = self.running_profile();
+        let latest = self.latest()?;
+        self.adopt(latest);
+        Ok(self.running_profile() != previous)
+    }
+
+    #[must_use]
+    pub fn running_profile(&self) -> (String, Option<ProfileConfig>) {
+        (self.active.clone(), self.get(&self.active).cloned())
+    }
+
+    fn latest(&self) -> DesktopResult<DesktopConfig> {
+        if self.path.exists() {
+            Ok(DesktopConfig::load(Some(&self.path))?)
+        } else {
+            Ok(self.config.clone())
+        }
+    }
+
+    fn store(
+        &mut self,
+        mut next: DesktopConfig,
+        name: String,
+        profile: ProfileConfig,
+        activate: bool,
+        is_running: bool,
+    ) -> DesktopResult<()> {
+        if name.is_empty() || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(DesktopError::InvalidProfileName(name));
+        }
+        ServerTarget::new(&profile, |_| Some("placeholder".to_string()))?;
+        next.profiles.insert(name.clone(), profile);
+        if activate && !self.is_overridden {
+            next.active_profile.clone_from(&name);
+        }
+        self.commit(&next, (activate || is_running).then_some(name))
+    }
+
+    fn commit(&mut self, next: &DesktopConfig, running: Option<String>) -> DesktopResult<()> {
+        next.save(&self.path)?;
+        let saved = DesktopConfig::load(Some(&self.path))?;
+        if let Some(running) = running {
+            self.active = running;
+        }
+        self.adopt(saved);
         Ok(())
     }
+
+    fn adopt(&mut self, config: DesktopConfig) {
+        self.is_overridden &= config.profiles.contains_key(&self.active);
+        if !self.is_overridden {
+            self.active.clone_from(&config.active_profile);
+        }
+        self.config = config;
+    }
+}
+
+#[must_use]
+pub fn env_var(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+#[must_use]
+pub fn summarize(profiles: &Profiles) -> Vec<ProfileSummary> {
+    profiles
+        .iter()
+        .map(|(name, profile)| {
+            let (mode, auth) = match profile {
+                ProfileConfig::LocalManaged(_) => ("local", "no auth".to_string()),
+                ProfileConfig::Remote(remote) => ("remote", auth_summary(&remote.auth)),
+            };
+            ProfileSummary {
+                name: name.clone(),
+                mode,
+                url: display_url(profile),
+                auth,
+            }
+        })
+        .collect()
+}
+
+fn auth_summary(auth: &RemoteAuth) -> String {
+    match auth {
+        RemoteAuth::None => "no auth".to_string(),
+        RemoteAuth::Bearer { .. } => "saved token".to_string(),
+        RemoteAuth::BearerEnv { env } => format!("token from ${env}"),
+        RemoteAuth::HeaderEnv { name, env } => format!("{name} from ${env}"),
+    }
+}
+
+fn display_url(profile: &ProfileConfig) -> String {
+    let base_url = profile.base_url();
+    match Url::parse(&base_url) {
+        Ok(mut url) if url.password().is_some() => {
+            if url.set_password(Some(HIDDEN_PASSWORD)).is_err() {
+                return String::new();
+            }
+            url.to_string()
+        }
+        _ => base_url,
+    }
+}
+
+fn require<'a>(config: &'a DesktopConfig, name: &str) -> DesktopResult<&'a ProfileConfig> {
+    config
+        .profiles
+        .get(name)
+        .ok_or_else(|| DesktopError::UnknownProfile {
+            name: name.to_string(),
+            available: Vec::from_iter(config.profiles.keys().map(String::as_str)).join(", "),
+        })
 }
 
 pub fn resolve_profile(
@@ -92,21 +313,78 @@ pub fn resolve_profile(
     name: &str,
     env: impl Fn(&str) -> Option<String>,
 ) -> DesktopResult<ServerTarget> {
-    let Some(profile) = config.profiles.get(name) else {
-        return Err(DesktopError::UnknownProfile {
-            name: name.to_string(),
-            available: Vec::from_iter(config.profiles.keys().map(String::as_str)).join(", "),
-        });
+    ServerTarget::new(require(config, name)?, env)
+}
+
+pub async fn test_connection(
+    profile: &ProfileConfig,
+    env: impl Fn(&str) -> Option<String>,
+) -> DesktopResult<ConnectionCheck> {
+    let config = match profile {
+        ProfileConfig::LocalManaged(local) => ClientConfig::new(local.base_url()),
+        ProfileConfig::Remote(remote) => client_config(remote, env)?,
     };
-    Ok(match profile {
-        ProfileConfig::LocalManaged(local) => ServerTarget::Managed(local.clone()),
-        ProfileConfig::Remote(remote) => {
-            let auth = client_auth(&remote.auth, env)?;
-            ServerTarget::Remote(SinusClient::new(
-                ClientConfig::new(&remote.base_url).with_auth(auth),
-            )?)
-        }
+    let client = SinusClient::new(
+        config
+            .with_connect_timeout(TEST_CONNECT_TIMEOUT)
+            .with_request_timeout(TEST_REQUEST_TIMEOUT),
+    )?;
+    let failure = |err: ClientError| connection_failure(profile, &err);
+    let health = client.health().await.map_err(failure)?;
+    let actor = client.me().await.map_err(failure)?;
+    Ok(ConnectionCheck {
+        base_url: display_url(profile),
+        server_version: health.version,
+        auth_plugin: health.auth_plugin,
+        actor_id: actor.id,
     })
+}
+
+fn connection_failure(profile: &ProfileConfig, err: &ClientError) -> DesktopError {
+    let url = display_url(profile);
+    let reason = |text: &str| {
+        let mut reason = single_line(text);
+        truncate_chars(&mut reason, MAX_REASON_CHARS);
+        reason
+    };
+    match (err, err.status_code()) {
+        (_, Some(HTTP_UNAUTHORIZED | HTTP_FORBIDDEN)) => DesktopError::Unauthorized {
+            url,
+            reason: reason(&err.to_string()),
+        },
+        (ClientError::Http(_), None) => {
+            let hint = match profile {
+                ProfileConfig::LocalManaged(_) => {
+                    " (a local server only runs while its profile is active)"
+                }
+                ProfileConfig::Remote(_) => "",
+            };
+            DesktopError::Unreachable {
+                url,
+                reason: format!("{}{hint}", reason(&root_cause(err))),
+            }
+        }
+        _ => DesktopError::UnexpectedAnswer {
+            url,
+            reason: reason(&err.to_string()),
+        },
+    }
+}
+
+fn root_cause(err: &ClientError) -> String {
+    let mut cause: &dyn Error = err;
+    while let Some(source) = cause.source() {
+        cause = source;
+    }
+    cause.to_string()
+}
+
+fn client_config(
+    remote: &RemoteProfileConfig,
+    env: impl Fn(&str) -> Option<String>,
+) -> DesktopResult<ClientConfig> {
+    let auth = client_auth(&remote.auth, env)?;
+    Ok(ClientConfig::new(&remote.base_url).with_auth(auth))
 }
 
 pub fn client_auth(

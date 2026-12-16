@@ -20,7 +20,7 @@ use crate::recall::RecallDriver;
 mod session;
 mod switcher;
 
-pub use switcher::{ProfileSwitcher, SwitchOutcome};
+pub use switcher::{ProfileSwitcher, SaveOutcome, SwitchOutcome};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowCommand {
@@ -32,16 +32,17 @@ pub enum WindowCommand {
     Quit,
 }
 
-impl From<IpcCommand> for WindowCommand {
-    fn from(command: IpcCommand) -> Self {
-        match command {
+impl WindowCommand {
+    const fn from_ipc(command: IpcCommand) -> Option<Self> {
+        Some(match command {
             IpcCommand::Toggle => Self::Toggle,
             IpcCommand::Show => Self::Show,
             IpcCommand::Hide => Self::Hide,
             IpcCommand::Capture => Self::Capture,
             IpcCommand::CaptureScreenshot => Self::CaptureScreenshot,
             IpcCommand::Quit => Self::Quit,
-        }
+            IpcCommand::ReloadProfiles => return None,
+        })
     }
 }
 
@@ -192,7 +193,8 @@ impl Services {
         window: WindowRequests,
         enable_tray: bool,
     ) -> DesktopResult<Self> {
-        let target = profiles.resolve(profiles.active())?;
+        profiles.require(profiles.active())?;
+        let target = profiles.resolve(profiles.active());
         let runtime = Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -201,27 +203,23 @@ impl Services {
         let ipc = runtime.block_on(IpcServer::bind(socket))?;
 
         recall.reset(profiles.active());
-        let (switcher, switch_requests) = ProfileSwitcher::channel(profiles.summaries());
+        let (switcher, profile_driver) =
+            ProfileSwitcher::channel(profiles, runtime.handle().clone());
         let (requested, stop) = watch::channel(false);
         let (finished_sender, finished) = watch::channel(false);
+        let reloader = switcher.clone();
         let supervisor = runtime.spawn(async move {
             let signals = tokio::spawn(quit_on_signal(window.clone()));
             let tray = enable_tray.then(|| tokio::spawn(serve_tray(window.clone(), stop.clone())));
             let palette = tokio::spawn(palette.run());
-            let recall = tokio::spawn(switcher::run_profiles(
-                profiles,
-                target,
-                recall,
-                switch_requests,
-                stop.clone(),
-            ));
+            let recall = tokio::spawn(profile_driver.run(target, recall, stop.clone()));
             let drained = async {
                 stopped(stop).await;
                 if let Err(err) = recall.await {
                     tracing::error!(error = %err, "recall service failed");
                 }
             };
-            serve_ipc(ipc, window, drained).await;
+            serve_ipc(ipc, window, reloader, drained).await;
             signals.abort();
             palette.abort();
             if let Some(tray) = tray
@@ -280,11 +278,25 @@ async fn stopped(mut stop: watch::Receiver<bool>) {
     }
 }
 
-async fn serve_ipc(ipc: IpcServer, window: WindowRequests, stop: impl Future<Output = ()>) {
+async fn serve_ipc(
+    ipc: IpcServer,
+    window: WindowRequests,
+    profiles: ProfileSwitcher,
+    stop: impl Future<Output = ()>,
+) {
     let handler = move |command: IpcCommand| {
         let window = window.clone();
+        let profiles = profiles.clone();
         async move {
-            match window.request(command.into()).await {
+            let outcome = match WindowCommand::from_ipc(command) {
+                Some(command) => window.request(command).await,
+                None => profiles
+                    .reload()
+                    .await
+                    .map(drop)
+                    .map_err(|err| err.to_string()),
+            };
+            match outcome {
                 Ok(()) => IpcResponse::Ok,
                 Err(message) => IpcResponse::Error { message },
             }

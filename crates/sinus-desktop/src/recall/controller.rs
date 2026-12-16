@@ -60,9 +60,12 @@ impl RecallDriver {
 
     pub fn reset(&mut self, profile: &str) {
         while self.messages.try_recv().is_ok() {}
-        self.state.send_replace(RecallState {
-            profile: profile.to_string(),
-            ..RecallState::default()
+        self.state.send_modify(|state| {
+            *state = RecallState {
+                session: state.session + 1,
+                profile: profile.to_string(),
+                ..RecallState::default()
+            };
         });
     }
 

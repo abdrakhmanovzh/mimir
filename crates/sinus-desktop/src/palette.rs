@@ -81,7 +81,7 @@ impl From<PluginCommand> for PaletteEntry {
     }
 }
 
-fn builtins() -> [PaletteEntry; 5] {
+fn builtins() -> [PaletteEntry; 6] {
     [
         PaletteEntry::builtin(
             "capture-clipboard",
@@ -96,6 +96,11 @@ fn builtins() -> [PaletteEntry; 5] {
         PaletteEntry::builtin(
             "switch-profile",
             "Switch Profile",
+            PaletteAction::PickProfile,
+        ),
+        PaletteEntry::builtin(
+            "manage-profiles",
+            "Manage Profiles",
             PaletteAction::PickProfile,
         ),
         PaletteEntry::builtin(
