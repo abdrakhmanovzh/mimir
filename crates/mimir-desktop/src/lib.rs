@@ -2,6 +2,7 @@ pub mod ai;
 pub mod capture;
 pub mod cli;
 pub mod error;
+pub mod gpu;
 pub mod instance;
 pub mod palette;
 pub mod plugins;
