@@ -33,6 +33,7 @@ pub struct ListItemsParams {
     pub collection: Option<String>,
     pub cursor: Option<String>,
     pub limit: Option<u32>,
+    pub deleted: Option<bool>,
 }
 
 impl ListItemsParams {
@@ -87,6 +88,12 @@ impl ListItemsParams {
         self
     }
 
+    #[must_use]
+    pub const fn with_deleted(mut self, deleted: bool) -> Self {
+        self.deleted = Some(deleted);
+        self
+    }
+
     const fn is_empty(&self) -> bool {
         self.q.is_none()
             && self.kind.is_none()
@@ -94,6 +101,7 @@ impl ListItemsParams {
             && self.collection.is_none()
             && self.cursor.is_none()
             && self.limit.is_none()
+            && !matches!(self.deleted, Some(true))
     }
 
     pub(crate) fn append_to(&self, url: &mut Url) {
@@ -119,6 +127,9 @@ impl ListItemsParams {
         }
         if let Some(limit) = self.limit {
             pairs.append_pair("limit", &limit.to_string());
+        }
+        if self.deleted == Some(true) {
+            pairs.append_pair("deleted", "true");
         }
     }
 }
@@ -186,7 +197,9 @@ mod tests {
         fn empty_params_leave_url_without_query() {
             let mut url = base_url();
 
-            ListItemsParams::new().append_to(&mut url);
+            ListItemsParams::new()
+                .with_deleted(false)
+                .append_to(&mut url);
 
             assert_eq!(url.as_str(), "http://localhost/v1/items");
         }
@@ -213,12 +226,13 @@ mod tests {
                 .with_collection("col 1")
                 .with_cursor("abc=")
                 .with_limit(25)
+                .with_deleted(true)
                 .append_to(&mut url);
 
             assert_eq!(
                 url.query(),
                 Some(
-                    "q=kind%3Aimage+cats+%26+dogs&kind=image&tag=pets&collection=col+1&cursor=abc%3D&limit=25"
+                    "q=kind%3Aimage+cats+%26+dogs&kind=image&tag=pets&collection=col+1&cursor=abc%3D&limit=25&deleted=true"
                 )
             );
         }

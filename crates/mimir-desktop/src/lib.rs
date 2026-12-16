@@ -1,6 +1,7 @@
 pub mod ai;
 pub mod capture;
 pub mod cli;
+mod connection;
 pub mod error;
 pub mod garden;
 pub mod gpu;
@@ -12,3 +13,4 @@ pub mod profile;
 pub mod recall;
 pub mod services;
 pub mod ui;
+pub mod vault;

@@ -33,6 +33,7 @@ pub fn build_router(state: AppState) -> Router {
                 .delete(items::remove),
         )
         .route("/v1/items/{id}/reprocess", post(items::reprocess))
+        .route("/v1/items/{id}/restore", post(items::restore))
         .route("/v1/blobs/{id}", get(blobs::download))
         .route(
             "/v1/collections",

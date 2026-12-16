@@ -1,14 +1,10 @@
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use mimir_client_sdk::MimirClient;
 use mimir_platform::paths::default_ipc_socket_path;
 use mimir_platform::{
-    GardenerSettings, LocalServerConfig, ManagedServer, load_ai_settings, load_gardener_settings,
-    save_gardener_settings,
+    GardenerSettings, load_ai_settings, load_gardener_settings, save_gardener_settings,
 };
-use tokio::time::{Instant, sleep};
 
 use super::{
     GardenProposal, GardenTarget, NOTHING_TO_SUGGEST, apply_proposal, counted, create_collections,
@@ -17,11 +13,10 @@ use super::{
 use crate::ai::SavedKey;
 use crate::ai::commands::changed_key;
 use crate::cli::{GardenChange, GardenCommand, GardenOptions};
+use crate::connection::ServerConnection;
 use crate::error::{DesktopError, DesktopResult};
 use crate::instance::{Wake, reload_profiles};
-use crate::profile::{ProfileStore, ServerTarget, hide_password, local_server_config};
-
-const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(100);
+use crate::profile::{ProfileStore, hide_password, local_server_config};
 
 pub async fn run_garden_command(
     options: GardenOptions,
@@ -51,9 +46,12 @@ pub async fn run_garden_command(
                         .to_string(),
                 ));
             }
-            let mut garden = LiveGarden::connect(store.resolve(store.active())?, socket).await?;
+            let mut garden = LiveGarden {
+                connection: ServerConnection::open(store.resolve(store.active())?).await?,
+                socket,
+            };
             let outcome = run(&mut garden, &path, applies, reprocesses).await;
-            garden.close().await;
+            garden.connection.close().await;
             outcome
         }
     }
@@ -116,7 +114,7 @@ async fn run(
     reprocesses: bool,
 ) -> DesktopResult<String> {
     let taxonomy = load_ai_settings(server_config)?;
-    let proposal = propose(&garden.client, &taxonomy).await?;
+    let proposal = propose(garden.connection.client(), &taxonomy).await?;
     let mut report = describe(&proposal);
     if proposal.is_empty() {
         return Ok(report);
@@ -130,7 +128,7 @@ async fn run(
     let outcome = apply_proposal(&proposal, server_config, reprocesses, garden).await?;
     report.push_str("\n\n");
     report.push_str(&outcome.summary());
-    let waits_for_server = outcome.reprocessed > 0 && garden.owns_server();
+    let waits_for_server = outcome.reprocessed > 0 && garden.connection.owns_server();
     let waiting = waits_for_server
         .then(|| "The items are classified the next time the local server runs".to_string());
     for notice in outcome.notices.into_iter().chain(waiting) {
@@ -185,80 +183,30 @@ fn describe(proposal: &GardenProposal) -> String {
 }
 
 struct LiveGarden {
-    client: MimirClient,
-    local: Option<LocalServerConfig>,
-    server: Option<ManagedServer>,
+    connection: ServerConnection,
     socket: PathBuf,
-}
-
-impl LiveGarden {
-    async fn connect(target: ServerTarget, socket: PathBuf) -> DesktopResult<Self> {
-        Ok(match target {
-            ServerTarget::Remote(client) => Self {
-                client,
-                local: None,
-                server: None,
-                socket,
-            },
-            ServerTarget::Managed(config) => {
-                let server = ManagedServer::ensure_running(&config).await?;
-                Self {
-                    client: MimirClient::from_url(server.base_url())?,
-                    local: Some(config),
-                    server: Some(server).filter(ManagedServer::is_owned),
-                    socket,
-                }
-            }
-        })
-    }
-
-    const fn owns_server(&self) -> bool {
-        self.server.is_some()
-    }
-
-    async fn close(self) {
-        if let Some(server) = self.server
-            && let Err(err) = server.shutdown().await
-        {
-            tracing::warn!("failed to stop the local server: {err}");
-        }
-    }
-
-    async fn wait_until_healthy(&self, timeout: Duration) -> DesktopResult<()> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            match self.client.health().await {
-                Ok(_) => return Ok(()),
-                Err(err) if Instant::now() >= deadline => return Err(err.into()),
-                Err(_) => sleep(HEALTH_POLL_INTERVAL).await,
-            }
-        }
-    }
 }
 
 impl GardenTarget for LiveGarden {
     async fn reload_taxonomy(&mut self) -> DesktopResult<bool> {
-        let Some(config) = &self.local else {
+        let Some(startup_timeout) = self.connection.local_startup_timeout() else {
             return Ok(false);
         };
-        if let Some(server) = self.server.take() {
-            server.shutdown().await?;
-            self.server =
-                Some(ManagedServer::ensure_running(config).await?).filter(ManagedServer::is_owned);
+        if self.connection.restart_owned_server().await? {
             return Ok(true);
         }
         if reload_profiles(&self.socket).await? != Wake::Delivered {
             return Err(DesktopError::UnmanagedServer);
         }
-        self.wait_until_healthy(config.startup_timeout()).await?;
+        self.connection.wait_until_healthy(startup_timeout).await?;
         Ok(true)
     }
 
     async fn create_collections(&mut self, names: Vec<String>) -> DesktopResult<usize> {
-        Ok(create_collections(&self.client, &names).await?)
+        Ok(create_collections(self.connection.client(), &names).await?)
     }
 
     async fn reprocess(&mut self, item_ids: Vec<String>) -> DesktopResult<usize> {
-        Ok(reprocess_items(&self.client, &item_ids).await?)
+        Ok(reprocess_items(self.connection.client(), &item_ids).await?)
     }
 }

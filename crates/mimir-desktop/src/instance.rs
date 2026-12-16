@@ -39,6 +39,7 @@ pub async fn reload_profiles(socket: &Path) -> DesktopResult<Wake> {
 
 const fn ipc_command(action: Action) -> IpcCommand {
     match action {
+        Action::Start => IpcCommand::Ping,
         Action::Toggle => IpcCommand::Toggle,
         Action::Show => IpcCommand::Show,
         Action::Hide => IpcCommand::Hide,

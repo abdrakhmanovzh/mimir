@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate};
 use mimir_core::{
     CoreError, CoreResult, DeleteMode, EnrichmentInput, ItemPatch, ItemStore, NewBlob, NewItem,
-    StoredBlob, normalize_tags, resolve_enrichments,
+    StoredBlob, UserOverrides, normalize_tags, resolve_enrichments,
 };
 use mimir_protocol::{
     BlobRole, BlobSummary, CollectionKind, EnrichmentRecord, FilterTerm, ItemDetail, ItemStatus,
@@ -17,17 +17,26 @@ use crate::sqlite::{SqliteStorage, decode_json, encode_json, map_sqlx_err};
 const DEFAULT_LIMIT: u32 = 50;
 const MAX_LIMIT: u32 = 200;
 
-const SELECT_ITEM_BY_ID_AND_OWNER: &str =
-    "SELECT id, owner_id, source_url, raw_text, user_note, user_tags_json,
-            visibility, status, resolved_kind, resolved_title, resolved_summary,
-            resolved_category, resolved_tags_json, preview_blob_id, created_at, updated_at
-     FROM items WHERE id = ? AND owner_id = ? AND deleted_at IS NULL";
+macro_rules! select_active_item {
+    ($condition:literal) => {
+        concat!(
+            "SELECT id, owner_id, source_url, raw_text, user_note, user_title, user_category,
+                    user_tags_json, removed_tags_json, visibility, status, resolved_kind,
+                    resolved_title, resolved_summary, resolved_category, resolved_tags_json,
+                    preview_blob_id, created_at, updated_at
+             FROM items WHERE deleted_at IS NULL AND ",
+            $condition
+        )
+    };
+}
 
-const SELECT_ITEM_BY_ID: &str =
-    "SELECT id, owner_id, source_url, raw_text, user_note, user_tags_json,
-            visibility, status, resolved_kind, resolved_title, resolved_summary,
-            resolved_category, resolved_tags_json, preview_blob_id, created_at, updated_at
-     FROM items WHERE id = ? AND deleted_at IS NULL";
+const SELECT_ITEM_BY_ID_AND_OWNER: &str = select_active_item!("id = ? AND owner_id = ?");
+
+const SELECT_ITEM_BY_ID: &str = select_active_item!("id = ?");
+
+const SELECT_LATEST_ITEM_BY_URL: &str = select_active_item!(
+    "owner_id = ? AND source_url = ? ORDER BY created_at DESC, id DESC LIMIT 1"
+);
 
 const SELECT_BLOBS_BY_ITEM: &str =
     "SELECT id, owner_id, item_id, role, mime_type, byte_size, sha256,
@@ -84,7 +93,10 @@ impl ItemStore for SqliteStorage {
             source_url: item.source_url,
             raw_text: item.raw_text,
             user_note: item.user_note,
+            user_title: None,
+            user_category: None,
             user_tags: user_tags.clone(),
+            removed_tags: Vec::new(),
             visibility: item.visibility,
             status: ItemStatus::Pending,
             resolved_kind: "unknown".to_string(),
@@ -174,15 +186,22 @@ impl ItemStore for SqliteStorage {
 
         let mut summary = row_to_item_summary(&existing_row)?;
         let note_changed = !patch.user_note.is_missing();
-        let tags_changed = patch.user_tags.is_some();
+        let title_changed = !patch.user_title.is_missing();
+        let category_changed = !patch.user_category.is_missing();
+        let tags_changed = patch.user_tags.is_some() || patch.removed_tags.is_some();
 
-        match patch.user_note {
-            PatchField::Missing => {}
-            PatchField::Null => summary.user_note = None,
-            PatchField::Value(note) => summary.user_note = Some(note),
-        }
+        apply_patch_field(&mut summary.user_note, patch.user_note);
+        apply_patch_field(&mut summary.user_title, patch.user_title);
+        apply_patch_field(&mut summary.user_category, patch.user_category);
+        apply_patch_field(&mut summary.preview_blob_id, patch.preview_blob_id);
         if let Some(tags) = patch.user_tags {
-            summary.user_tags = normalize_tags(&tags);
+            let previous = std::mem::replace(&mut summary.user_tags, normalize_tags(&tags));
+            summary
+                .removed_tags
+                .retain(|tag| previous.contains(tag) || !summary.user_tags.contains(tag));
+        }
+        if let Some(tags) = patch.removed_tags {
+            summary.removed_tags = normalize_tags(&tags);
         }
         if let Some(visibility) = patch.visibility {
             summary.visibility = visibility;
@@ -190,38 +209,47 @@ impl ItemStore for SqliteStorage {
         if let Some(status) = patch.status {
             summary.status = status;
         }
-        match patch.preview_blob_id {
-            PatchField::Missing => {}
-            PatchField::Null => summary.preview_blob_id = None,
-            PatchField::Value(blob_id) => summary.preview_blob_id = Some(blob_id),
-        }
         summary.updated_at = patch.updated_at;
 
-        let extracted_for_fts = if tags_changed {
+        let extracted_for_fts = if note_changed || title_changed || category_changed || tags_changed
+        {
             let enrichments = fetch_enrichments_tx(&mut tx, id).await?;
-            let resolved = resolve_enrichments(&summary.user_tags, &enrichments, &[]);
-            summary.resolved_tags = resolved.tags;
+            let resolved = resolve_enrichments(&user_overrides(&summary), &enrichments, &[]);
+            if title_changed {
+                summary.resolved_title = resolved.title;
+            }
+            if category_changed {
+                summary.resolved_category = resolved.category;
+            }
+            if tags_changed {
+                summary.resolved_tags = resolved.tags;
+            }
             Some(resolved.extracted_text)
-        } else if note_changed {
-            let enrichments = fetch_enrichments_tx(&mut tx, id).await?;
-            Some(collect_extracted_text(&enrichments))
         } else {
             None
         };
 
         let user_tags_json = encode_json(&summary.user_tags, "user_tags")?;
+        let removed_tags_json = encode_json(&summary.removed_tags, "removed_tags")?;
         let resolved_tags_json = encode_json(&summary.resolved_tags, "resolved_tags")?;
 
         sqlx::query(
             "UPDATE items
-             SET user_note = ?, user_tags_json = ?, visibility = ?, status = ?,
-                 resolved_tags_json = ?, preview_blob_id = ?, updated_at = ?
+             SET user_note = ?, user_title = ?, user_category = ?, user_tags_json = ?,
+                 removed_tags_json = ?, visibility = ?, status = ?, resolved_title = ?,
+                 resolved_category = ?, resolved_tags_json = ?, preview_blob_id = ?,
+                 updated_at = ?
              WHERE id = ? AND owner_id = ?",
         )
         .bind(&summary.user_note)
+        .bind(&summary.user_title)
+        .bind(&summary.user_category)
         .bind(&user_tags_json)
+        .bind(&removed_tags_json)
         .bind(summary.visibility.as_str())
         .bind(summary.status.as_str())
+        .bind(&summary.resolved_title)
+        .bind(&summary.resolved_category)
         .bind(&resolved_tags_json)
         .bind(&summary.preview_blob_id)
         .bind(summary.updated_at)
@@ -292,6 +320,60 @@ impl ItemStore for SqliteStorage {
 
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(affected > 0)
+    }
+
+    async fn restore_item(
+        &self,
+        owner_id: &str,
+        id: &str,
+        now_ms: i64,
+    ) -> CoreResult<Option<ItemSummary>> {
+        let mut tx = self.begin_write().await?;
+
+        let restored = sqlx::query(
+            "UPDATE items SET deleted_at = NULL, updated_at = ?
+             WHERE id = ? AND owner_id = ? AND deleted_at IS NOT NULL",
+        )
+        .bind(now_ms)
+        .bind(id)
+        .bind(owner_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?
+        .rows_affected();
+
+        if restored == 0 {
+            return Ok(None);
+        }
+
+        let row = sqlx::query(SELECT_ITEM_BY_ID_AND_OWNER)
+            .bind(id)
+            .bind(owner_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        let summary = row_to_item_summary(&row)?;
+        let enrichments = fetch_enrichments_tx(&mut tx, id).await?;
+        sync_fts(&mut tx, &summary, &collect_extracted_text(&enrichments)).await?;
+        tx.commit().await.map_err(map_sqlx_err)?;
+
+        Ok(Some(summary))
+    }
+
+    async fn find_active_by_source_url(
+        &self,
+        owner_id: &str,
+        source_url: &str,
+    ) -> CoreResult<Option<ItemSummary>> {
+        sqlx::query(SELECT_LATEST_ITEM_BY_URL)
+            .bind(owner_id)
+            .bind(source_url)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?
+            .as_ref()
+            .map(row_to_item_summary)
+            .transpose()
     }
 
     async fn upsert_enrichment(&self, enrichment: EnrichmentInput) -> CoreResult<()> {
@@ -377,7 +459,8 @@ impl ItemStore for SqliteStorage {
 
         let mut summary = row_to_item_summary(&row)?;
         let enrichments = fetch_enrichments_tx(&mut tx, item_id).await?;
-        let resolved = resolve_enrichments(&summary.user_tags, &enrichments, plugin_priority);
+        let resolved =
+            resolve_enrichments(&user_overrides(&summary), &enrichments, plugin_priority);
 
         summary.resolved_kind = resolved.kind;
         summary.resolved_title = resolved.title;
@@ -430,16 +513,23 @@ impl ItemStore for SqliteStorage {
         let limit = query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
         let fetch_limit = i64::from(limit) + 1;
 
+        let (sort_column, deleted_filter) = if query.deleted {
+            ("i.deleted_at", " AND i.deleted_at IS NOT NULL")
+        } else {
+            ("i.created_at", " AND i.deleted_at IS NULL")
+        };
+
         let mut qb = QueryBuilder::<Sqlite>::new(
-            "SELECT i.id, i.owner_id, i.source_url, i.raw_text, i.user_note, i.user_tags_json,
-                    i.visibility, i.status, i.resolved_kind, i.resolved_title, i.resolved_summary,
+            "SELECT i.id, i.owner_id, i.source_url, i.raw_text, i.user_note, i.user_title,
+                    i.user_category, i.user_tags_json, i.removed_tags_json, i.visibility,
+                    i.status, i.resolved_kind, i.resolved_title, i.resolved_summary,
                     i.resolved_category, i.resolved_tags_json, i.preview_blob_id,
-                    i.created_at, i.updated_at
-             FROM items i
-             WHERE i.owner_id = ",
+                    i.created_at, i.updated_at, ",
         );
+        qb.push(sort_column);
+        qb.push(" AS sort_key FROM items i WHERE i.owner_id = ");
         qb.push_bind(owner_id);
-        qb.push(" AND i.deleted_at IS NULL");
+        qb.push(deleted_filter);
 
         if let Some(cid) = manual_collection_id {
             qb.push(" AND EXISTS (SELECT 1 FROM collection_items ci WHERE ci.collection_id = ");
@@ -461,17 +551,19 @@ impl ItemStore for SqliteStorage {
         }
 
         if let Some(cursor) = query.cursor.as_deref() {
-            let (created_at, id) = decode_cursor(cursor)?;
-            qb.push(" AND (i.created_at < ");
-            qb.push_bind(created_at);
-            qb.push(" OR (i.created_at = ");
-            qb.push_bind(created_at);
+            let (sort_key, id) = decode_cursor(cursor)?;
+            qb.push(format_args!(" AND ({sort_column} < "));
+            qb.push_bind(sort_key);
+            qb.push(format_args!(" OR ({sort_column} = "));
+            qb.push_bind(sort_key);
             qb.push(" AND i.id < ");
             qb.push_bind(id);
             qb.push("))");
         }
 
-        qb.push(" ORDER BY i.created_at DESC, i.id DESC LIMIT ");
+        qb.push(format_args!(
+            " ORDER BY {sort_column} DESC, i.id DESC LIMIT "
+        ));
         qb.push_bind(fetch_limit);
 
         let rows = qb
@@ -480,21 +572,23 @@ impl ItemStore for SqliteStorage {
             .await
             .map_err(map_sqlx_err)?;
 
-        let mut items = Vec::with_capacity(rows.len());
-        for row in &rows {
-            items.push(row_to_item_summary(row)?);
-        }
-
         let limit_usize = usize::try_from(limit)
             .map_err(|e| CoreError::Internal(format!("limit overflow: {e}")))?;
+        let has_more = rows.len() > limit_usize;
+        let page_rows = &rows[..rows.len().min(limit_usize)];
 
-        let next_cursor = if items.len() > limit_usize {
-            items.truncate(limit_usize);
-            items
-                .last()
-                .map(|last| format!("{}:{}", last.created_at, last.id))
-        } else {
-            None
+        let items = page_rows
+            .iter()
+            .map(row_to_item_summary)
+            .collect::<CoreResult<Vec<_>>>()?;
+
+        let next_cursor = match page_rows.last() {
+            Some(last) if has_more => {
+                let sort_key: i64 = last.try_get("sort_key").map_err(map_sqlx_err)?;
+                let id: String = last.try_get("id").map_err(map_sqlx_err)?;
+                Some(format!("{sort_key}:{id}"))
+            }
+            _ => None,
         };
 
         Ok(Page { items, next_cursor })
@@ -605,6 +699,23 @@ async fn resolve_collection_scope(
                 smart_q.as_deref().map_or_default(parse_search_query),
             ))
         }
+    }
+}
+
+fn apply_patch_field(target: &mut Option<String>, patch: PatchField<String>) {
+    match patch {
+        PatchField::Missing => {}
+        PatchField::Null => *target = None,
+        PatchField::Value(value) => *target = Some(value),
+    }
+}
+
+fn user_overrides(summary: &ItemSummary) -> UserOverrides<'_> {
+    UserOverrides {
+        title: summary.user_title.as_deref(),
+        category: summary.user_category.as_deref(),
+        tags: &summary.user_tags,
+        removed_tags: &summary.removed_tags,
     }
 }
 
@@ -817,6 +928,7 @@ fn decode_cursor(cursor: &str) -> CoreResult<(i64, String)> {
 
 fn row_to_item_summary(row: &SqliteRow) -> CoreResult<ItemSummary> {
     let user_tags_json: String = row.try_get("user_tags_json").map_err(map_sqlx_err)?;
+    let removed_tags_json: String = row.try_get("removed_tags_json").map_err(map_sqlx_err)?;
     let resolved_tags_json: String = row.try_get("resolved_tags_json").map_err(map_sqlx_err)?;
     let visibility_str: String = row.try_get("visibility").map_err(map_sqlx_err)?;
     let status_str: String = row.try_get("status").map_err(map_sqlx_err)?;
@@ -832,7 +944,10 @@ fn row_to_item_summary(row: &SqliteRow) -> CoreResult<ItemSummary> {
         source_url: row.try_get("source_url").map_err(map_sqlx_err)?,
         raw_text: row.try_get("raw_text").map_err(map_sqlx_err)?,
         user_note: row.try_get("user_note").map_err(map_sqlx_err)?,
+        user_title: row.try_get("user_title").map_err(map_sqlx_err)?,
+        user_category: row.try_get("user_category").map_err(map_sqlx_err)?,
         user_tags: decode_json(&user_tags_json, "user_tags_json")?,
+        removed_tags: decode_json(&removed_tags_json, "removed_tags_json")?,
         visibility,
         status,
         resolved_kind: row.try_get("resolved_kind").map_err(map_sqlx_err)?,

@@ -2,6 +2,8 @@ use chrono::{DateTime, Local};
 use mimir_protocol::{EnrichmentRecord, ItemDetail, ItemStatus, ItemSummary};
 use url::Url;
 
+use crate::capture::{CLIPBOARD_IMAGE_FILENAME, SCREENSHOT_FILENAME};
+
 const MAX_BODY_CHARS: usize = 20_000;
 const MAX_HEADLINE_CHARS: usize = 300;
 const TRACEBACK_MARKER: &str = "stack traceback:";
@@ -10,11 +12,28 @@ const HOUR_MS: i64 = 60 * MINUTE_MS;
 const DAY_MS: i64 = 24 * HOUR_MS;
 
 pub fn title(item: &ItemSummary) -> String {
-    present(item.resolved_title.as_deref())
+    let resolved = present(item.resolved_title.as_deref());
+    present(item.user_title.as_deref())
+        .or_else(|| {
+            resolved
+                .filter(|title| is_capture_filename(title))
+                .and_then(|_| first_line(item.user_note.as_deref()))
+        })
+        .or(resolved)
         .or_else(|| present(item.source_url.as_deref()))
-        .or_else(|| present(item.raw_text.as_deref()).and_then(|text| text.lines().next()))
+        .or_else(|| first_line(item.raw_text.as_deref()))
         .unwrap_or(&item.id)
         .to_string()
+}
+
+fn is_capture_filename(title: &str) -> bool {
+    [SCREENSHOT_FILENAME, CLIPBOARD_IMAGE_FILENAME]
+        .iter()
+        .any(|filename| title.eq_ignore_ascii_case(filename))
+}
+
+fn first_line(text: Option<&str>) -> Option<&str> {
+    present(text)?.lines().next()
 }
 
 pub fn domain(item: &ItemSummary) -> Option<String> {
@@ -124,4 +143,46 @@ pub fn enrichment_errors(detail: &ItemDetail) -> Vec<String> {
 
 pub fn present(text: Option<&str>) -> Option<&str> {
     text.map(str::trim).filter(|text| !text.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(user_title: &str, resolved_title: &str, note: &str) -> ItemSummary {
+        serde_json::from_value(serde_json::json!({
+            "id": "item",
+            "owner_id": "local",
+            "user_title": user_title,
+            "user_note": note,
+            "user_tags": [],
+            "visibility": "private",
+            "status": "ready",
+            "resolved_kind": "screenshot",
+            "resolved_title": resolved_title,
+            "resolved_tags": [],
+            "created_at": 0,
+            "updated_at": 0,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn title_prefers_the_user_and_replaces_generic_capture_filenames() {
+        let cases = [
+            (("Mine", "screenshot.png", "note"), "Mine"),
+            (
+                (" ", "screenshot.png", " bug in bloom\nline two"),
+                "bug in bloom",
+            ),
+            (("", "Clipboard.PNG", "note"), "note"),
+            (("", "screenshot.png", "  "), "screenshot.png"),
+            (("", "diagram.png", "note"), "diagram.png"),
+            (("", "", "note"), "item"),
+        ];
+        for ((user_title, resolved_title, note), expected) in cases {
+            let item = item(user_title, resolved_title, note);
+            assert_eq!(title(&item), expected, "{item:?}");
+        }
+    }
 }

@@ -29,7 +29,10 @@ pub struct NewItem {
 #[derive(Debug, Clone, Default)]
 pub struct ItemPatch {
     pub user_note: PatchField<String>,
+    pub user_title: PatchField<String>,
+    pub user_category: PatchField<String>,
     pub user_tags: Option<Vec<String>>,
+    pub removed_tags: Option<Vec<String>>,
     pub visibility: Option<Visibility>,
     pub status: Option<ItemStatus>,
     pub preview_blob_id: PatchField<String>,
@@ -140,6 +143,17 @@ pub trait ItemStore: Send + Sync {
         mode: DeleteMode,
         now_ms: i64,
     ) -> CoreResult<bool>;
+    async fn restore_item(
+        &self,
+        owner_id: &str,
+        id: &str,
+        now_ms: i64,
+    ) -> CoreResult<Option<ItemSummary>>;
+    async fn find_active_by_source_url(
+        &self,
+        owner_id: &str,
+        source_url: &str,
+    ) -> CoreResult<Option<ItemSummary>>;
     async fn upsert_enrichment(&self, enrichment: EnrichmentInput) -> CoreResult<()>;
     async fn delete_enrichments(&self, item_id: &str, plugin_id: Option<&str>) -> CoreResult<()>;
     async fn recompute_resolved(

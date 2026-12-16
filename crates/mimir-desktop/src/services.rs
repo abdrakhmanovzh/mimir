@@ -270,6 +270,7 @@ struct CommandRouter {
 impl CommandRouter {
     async fn run(&self, command: IpcCommand) -> Result<(), String> {
         let command = match command {
+            IpcCommand::Ping => return Ok(()),
             IpcCommand::Capture => {
                 tokio::spawn(self.instant.clone().run(InstantCapture::Clipboard));
                 return Ok(());

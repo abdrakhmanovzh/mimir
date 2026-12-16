@@ -167,6 +167,11 @@ impl MimirClient {
         send_empty(self.request(Method::DELETE, url)).await
     }
 
+    pub async fn restore_item(&self, id: &str) -> ClientResult<ItemSummary> {
+        let url = self.endpoint(&["v1", "items", id, "restore"])?;
+        send_json(self.request(Method::POST, url)).await
+    }
+
     pub async fn reprocess_item(
         &self,
         id: &str,

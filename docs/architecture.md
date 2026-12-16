@@ -78,6 +78,7 @@ flowchart TD
 Every saved `Item` separates immutable **user capture data** from re-runnable **plugin enrichments**:
 
 - **Raw Capture (user truth)**: `source_url`, `raw_text`, attached `original` blobs, `user_note`, `user_tags`, `owner_id`. Plugins never overwrite user-authored fields.
+- **User Overrides**: `user_title` and `user_category` replace the plugin values in the resolved view, and `removed_tags` hides plugin tags the user deleted. They survive reprocessing. A tag in both `user_tags` and `removed_tags` stays visible.
 - **Per-Plugin Enrichments (`item_enrichments`)**: Each plugin writes its own namespaced record (`detected_kind`, `title`, `summary`, `extracted_text`, `auto_tags`, `category`, `confidence`, arbitrary JSON `data`).
 - **Collection Filing**: A plugin can return `collection_ids` with its enrichment. `mimir-server` adds the item to those of the owner's manual collections. Smart, missing, and other owners' collections are ignored, and an item is never removed automatically.
 - **Resolved View**: `mimir-core` projects the active enrichments (ordered by plugin priority) onto the `Item` response and full-text search index. Swapping or disabling a classifier plugin and triggering reprocess cleanly replaces only that plugin's output.
@@ -86,7 +87,7 @@ Every saved `Item` separates immutable **user capture data** from re-runnable **
 
 | Entity | Purpose |
 |---|---|
-| `Item` | Universal saved unit with raw primitives (`source_url`, `raw_text`, blobs), user metadata (`user_note`, `user_tags`, `visibility`), processing status, and merged enrichment fields. |
+| `Item` | Universal saved unit with raw primitives (`source_url`, `raw_text`, blobs), user metadata (`user_note`, `user_title`, `user_category`, `user_tags`, `removed_tags`, `visibility`), processing status, and merged enrichment fields. |
 | `Blob` | Binary object metadata (`sha256`, `mime_type`, `byte_size`, `role`: `original \| preview \| archive \| attachment`, optional `width`/`height`). Deduplicated per owner by SHA-256. |
 | `ItemEnrichment` | Output from one plugin for one item, including structured fields, `data` JSON, execution timestamp, and error state. |
 | `Collection` | Either a manual set of items (`kind = "manual"`) or a dynamic smart view backed by a saved search query (`kind = "smart"`). |
@@ -104,7 +105,10 @@ CREATE TABLE items (
     source_url      TEXT,
     raw_text        TEXT,
     user_note       TEXT,
+    user_title      TEXT,
+    user_category   TEXT,
     user_tags_json  TEXT NOT NULL DEFAULT '[]',
+    removed_tags_json TEXT NOT NULL DEFAULT '[]',
     visibility      TEXT NOT NULL DEFAULT 'private',
     status          TEXT NOT NULL DEFAULT 'pending',
     resolved_kind   TEXT NOT NULL DEFAULT 'unknown',
@@ -120,6 +124,7 @@ CREATE TABLE items (
 
 CREATE INDEX idx_items_owner_created ON items (owner_id, created_at DESC) WHERE deleted_at IS NULL;
 CREATE INDEX idx_items_owner_kind ON items (owner_id, resolved_kind) WHERE deleted_at IS NULL;
+CREATE INDEX idx_items_owner_url ON items (owner_id, source_url) WHERE deleted_at IS NULL AND source_url IS NOT NULL;
 
 CREATE TABLE blobs (
     id          TEXT PRIMARY KEY,
@@ -227,6 +232,8 @@ pub trait ItemStore: Send + Sync {
     async fn get_item(&self, owner_id: &str, id: &str) -> CoreResult<Option<ItemDetail>>;
     async fn update_item(&self, owner_id: &str, id: &str, patch: ItemPatch) -> CoreResult<ItemRecord>;
     async fn delete_item(&self, owner_id: &str, id: &str) -> CoreResult<bool>;
+    async fn restore_item(&self, owner_id: &str, id: &str, now_ms: i64) -> CoreResult<Option<ItemSummary>>;
+    async fn find_active_by_source_url(&self, owner_id: &str, source_url: &str) -> CoreResult<Option<ItemSummary>>;
     async fn upsert_enrichment(&self, enrichment: EnrichmentInput) -> CoreResult<()>;
     async fn delete_enrichments(&self, item_id: &str, plugin_id: Option<&str>) -> CoreResult<()>;
     async fn recompute_resolved(&self, item_id: &str, plugin_priority: &[String]) -> CoreResult<ItemRecord>;
@@ -463,11 +470,12 @@ All endpoints are mounted under `/v1` and speak JSON (with multipart/binary stre
 |---|---|
 | `GET /v1/health` | Server health, version, active auth mode, enabled plugins |
 | `GET /v1/me` | Current resolved `Actor` from the active auth plugin |
-| `POST /v1/items` | Create item (JSON or `multipart/form-data` with one or more files/screenshots); returns immediately with `status = "pending"` |
-| `GET /v1/items` | List/filter items with cursor pagination (`q`, `kind`, `tag`, `collection`, `cursor`, `limit`) |
+| `POST /v1/items` | Create item (JSON or `multipart/form-data` with one or more files/screenshots); returns immediately with `201` and `status = "pending"`. A capture without files whose `source_url` is already saved returns `200` with the existing item instead: new tags are added, a new note is appended, and nothing is reprocessed |
+| `GET /v1/items` | List/filter items with cursor pagination (`q`, `kind`, `tag`, `collection`, `cursor`, `limit`). `?deleted=true` lists the trash instead, most recently deleted first; free text in `q` matches nothing there because deleted items leave the search index |
 | `GET /v1/items/:id` | Full item detail including blobs and per-plugin enrichments |
-| `PATCH /v1/items/:id` | Update user fields (`user_note`, `user_tags`, `visibility`) |
+| `PATCH /v1/items/:id` | Update user fields (`user_note`, `user_title`, `user_category`, `user_tags`, `removed_tags`, `visibility`). `null` or a blank `user_title` / `user_category` restores the plugin value |
 | `DELETE /v1/items/:id` | Soft-delete item (optional `?hard=true`) and emit `item.deleted` |
+| `POST /v1/items/:id/restore` | Restore a soft-deleted item and emit `item.updated`; `404` if it is not in the trash. An item deleted before its enrichment finished is queued again |
 | `POST /v1/items/:id/reprocess` | Re-enqueue enrichment pipeline (all plugins or specific `plugin_id`) |
 | `GET /v1/blobs/:id` | Stream raw or preview blob with `ETag`, `Cache-Control`, and `Content-Type` |
 | `GET /v1/collections` / `POST /v1/collections` | List or create manual/smart collections |
@@ -507,6 +515,7 @@ All endpoints are mounted under `/v1` and speak JSON (with multipart/binary stre
 
 ### Launcher UX Flows (GPUI)
 
+- **Start (`mimir start`)**: Starts the launcher in the tray without opening its window, e.g. from the desktop's autostart. It does nothing when the launcher is already running.
 - **Summon (`mimir toggle`)**: Opens centered Raycast-style command/search bar immediately (<30ms wake).
 - **Capture Mode**:
   - Paste URL/text/image directly into the bar → Enter saves immediately and dismisses.
@@ -531,7 +540,7 @@ All built-in plugins use the exact same `mimir-plugin-rt` interface as third-par
 |---|---|---|---|
 | `auth-none` | Server | 1 | Default local owner (`id = "local"`), zero auth friction |
 | `auth-token` | Server | 1 | Constant-time bearer token validation against env/config secret |
-| `extractor-web` | Server | 2 | HEAD/GET content sniffing (direct image/PDF vs HTML), OpenGraph/oEmbed, readability extraction, thumbnail generation |
+| `extractor-web` | Server | 2 | HEAD/GET content sniffing (direct image/PDF vs HTML), OpenGraph, readability extraction, thumbnail generation. X, YouTube, and Reddit links are read through the site's oEmbed endpoint first and fall back to the page when that fails; `oembed_base_urls` (`twitter`, `youtube`, `reddit`) points them at other endpoints |
 | `classifier-system1` | Server | 2 | System 1 classification in one decision call: kind, category, tags above a probability threshold, and filing into matching manual collections. Sends images and screenshots to the model and falls back to text when it rejects them. Generates no text, so titles and summaries come only from extractors |
 | `taxonomy-gardener` | Server | 4 | On-demand System 2 review of recent items: proposes new tags, sharper tag descriptions, and new manual collections for a person to accept |
 | `auth-accounts` | Server | 4 | Multi-user accounts, password/passkey/OAuth sessions, JWT/cookie validation |
@@ -601,6 +610,20 @@ Each phase delivers complete, tested modules rather than shallow prototypes:
   - **No-TOML desktop UX**: manage profiles (add/edit/remove/test connection) and settings directly in the GPUI app and via `mimir profile ...` CLI commands (`desktop.toml` remains internal storage).
   - **No-TOML AI setup**: `mimir ai ...` and the launcher's `AI Classifier Settings` edit the endpoint, key, categories, tags, and tag threshold in the local managed server's `~/.config/mimir/mimir.toml` and restart it. Local profiles without a `config_path` use that file automatically.
   - **Taxonomy gardener**: `mimir garden status|enable|disable|configure|run` and the launcher's `Taxonomy Gardener` set up the System 2 endpoint and apply its suggestions. `mimir garden run` attaches to the local server, or starts one for the duration of the command.
+  - **CLI control**: `mimir collection list|create|rename|delete|add|remove`, `mimir trash list|restore|purge`, and `mimir plugins` work on the active profile, or on the one given with `--profile`. Like `mimir garden run`, they attach to the local server or start one for the duration of the command. `mimir trash purge` only accepts items that are already in the trash.
   - **Single-user personal hosting first**: self-hostable personal VPS with `auth-token` (plus SQLite + LocalFS, and optional `PostgresStorage` / `S3BlobStore`), keeping `owner_id` isolation and composable `auth.resolve` / `Actor` boundaries clean so multi-user `auth-accounts` can be added in a later version without core rewrites.
   - **Web App (phone & browser access)**: mobile-friendly web UI served over the same `/v1` HTTP + SSE API (frontend stack to be chosen before implementation).
   - **Power plugins**: `archiver-web` and `share-links` (`auth-accounts` deferred to a later multi-user iteration).
+
+### Planned Desktop UI Overhaul Checklist
+
+These desktop features are deferred on purpose until the UI overhaul in Phase 4:
+
+- [ ] **Collections manager**: create, rename, and delete manual and smart collections in the app, and add items to or remove them from manual collections.
+- [ ] **Clickable preview pane**: click a URL to open it, a `#tag`, kind, or category pill to filter the search, and an image to zoom or open it in a viewer.
+- [ ] **File recall actions**: open files that are not images with the default app, or save them to disk.
+- [ ] **Quick text capture**: a shortcut for a blank "New Note", and saving text pasted straight into the search bar.
+- [ ] **Unified Settings hub**: the System 1 classifier, System 2 gardener, profiles, and loaded plugins in one place, with a visible button in the main bar.
+- [ ] **Consistent form buttons**: the same Save and Cancel buttons in every modal form (`CaptureForm`, `EditForm`, and the others).
+- [ ] **Trash view**: restore or purge deleted items with one click, backed by `GET /v1/items?deleted=true`, `POST /v1/items/:id/restore`, and `DELETE /v1/items/:id?hard=true`.
+- [ ] **App menu entry**: a `.desktop` file so that app menus and launchers such as Vicinae can find Mimir.

@@ -1,5 +1,6 @@
 local HEAD_TIMEOUT_MS = 4000
 local OG_IMAGE_TIMEOUT_MS = 4000
+local OEMBED_TIMEOUT_MS = 4000
 local MAX_FETCH_BYTES = 10 * 1024 * 1024
 local MAX_BLOB_READ_BYTES = 24 * 1024 * 1024
 local MAX_TITLE_CHARS = 80
@@ -162,6 +163,12 @@ local function percent_decode(value)
 	end))
 end
 
+local function percent_encode(value)
+	return (string.gsub(value, "[^%w%-._~]", function(byte)
+		return string.format("%%%02X", string.byte(byte))
+	end))
+end
+
 local function title_from_url(url)
 	local location = string.match(url, "^[^?#]*")
 	local host, path = string.match(location, "^%a[%w+.-]*://([^/]*)(.*)$")
@@ -305,6 +312,10 @@ local function fetch_og_preview(og_image)
 	return write_preview(response.body, title_from_url(response.url))
 end
 
+local function page_kind(text)
+	return if #text >= ARTICLE_MIN_LENGTH then "article" else "webpage"
+end
+
 local function extract_html(response, body, mime)
 	local page = mimir.html.extract(body, response.url)
 	local preview_blob_id = nil
@@ -313,7 +324,7 @@ local function extract_html(response, body, mime)
 	end
 
 	return {
-		detected_kind = if #page.text >= ARTICLE_MIN_LENGTH then "article" else "webpage",
+		detected_kind = page_kind(page.text),
 		title = page.title or title_from_url(response.url),
 		summary = page.description,
 		extracted_text = bounded_text(page.text),
@@ -329,7 +340,141 @@ local function extract_html(response, body, mime)
 	}
 end
 
+local function embed_field(embed, key)
+	local value = embed[key]
+	if type(value) == "string" and string.find(value, "%S") then
+		return value
+	end
+	return nil
+end
+
+local function require_embed_field(embed, key)
+	return embed_field(embed, key) or error(`oEmbed answer has no {key}`, 0)
+end
+
+local function describe_tweet(embed)
+	local html = require_embed_field(embed, "html")
+	local text = mimir.html.extract(string.match(html, "<p[^>]*>(.-)</p>") or html).text
+	local author = embed_field(embed, "author_name")
+	local headline = first_line(text)
+	if author then
+		headline = first_line(if headline then `{author} on X: {headline}` else `{author} on X`)
+	end
+	return {
+		detected_kind = page_kind(text),
+		title = headline or error("oEmbed answer has no text", 0),
+		extracted_text = bounded_text(text),
+	}
+end
+
+local function describe_video(embed)
+	local author = embed_field(embed, "author_name")
+	return {
+		detected_kind = "video",
+		title = require_embed_field(embed, "title"),
+		summary = author and `Video by {author} on YouTube`,
+	}
+end
+
+local function describe_reddit_post(embed)
+	local html = embed_field(embed, "html")
+	local text = html and mimir.html.extract(html).text or ""
+	return {
+		detected_kind = page_kind(text),
+		title = require_embed_field(embed, "title"),
+		extracted_text = bounded_text(text),
+	}
+end
+
+local TWEET_PATHS = { "/status/%d+" }
+local VIDEO_PATHS = { "^/watch$", "^/shorts/[%w_-]+", "^/live/[%w_-]+" }
+local REDDIT_PATHS = { "^/r/[^/]+/comments/%w+" }
+
+local OEMBED_PROVIDERS = {
+	{
+		id = "twitter",
+		site_name = "X",
+		base_url = "https://publish.x.com/oembed",
+		parameters = "&omit_script=true",
+		describe = describe_tweet,
+		paths_by_host = {
+			["x.com"] = TWEET_PATHS,
+			["mobile.x.com"] = TWEET_PATHS,
+			["twitter.com"] = TWEET_PATHS,
+			["mobile.twitter.com"] = TWEET_PATHS,
+		},
+	},
+	{
+		id = "youtube",
+		site_name = "YouTube",
+		base_url = "https://www.youtube.com/oembed",
+		parameters = "&format=json",
+		describe = describe_video,
+		paths_by_host = {
+			["youtube.com"] = VIDEO_PATHS,
+			["m.youtube.com"] = VIDEO_PATHS,
+			["music.youtube.com"] = VIDEO_PATHS,
+			["youtu.be"] = { "^/[%w_-]+" },
+		},
+	},
+	{
+		id = "reddit",
+		site_name = "Reddit",
+		base_url = "https://www.reddit.com/oembed",
+		parameters = "",
+		describe = describe_reddit_post,
+		paths_by_host = {
+			["reddit.com"] = REDDIT_PATHS,
+			["old.reddit.com"] = REDDIT_PATHS,
+			["new.reddit.com"] = REDDIT_PATHS,
+		},
+	},
+}
+
+local function oembed_provider_for(url)
+	local authority, path = string.match(url, "^[Hh][Tt][Tt][Pp][Ss]?://([^/?#]+)([^?#]*)")
+	if authority == nil then
+		return nil
+	end
+	local host = string.gsub(string.lower(authority), "^www%.", "")
+	for _, provider in OEMBED_PROVIDERS do
+		for _, pattern in provider.paths_by_host[host] or {} do
+			if string.find(path, pattern) then
+				return provider
+			end
+		end
+	end
+	return nil
+end
+
+local function extract_oembed(provider, url)
+	local base_url = mimir.config.oembed_base_urls[provider.id] or provider.base_url
+	local response = fetch(`{base_url}?url={percent_encode(url)}{provider.parameters}`, OEMBED_TIMEOUT_MS)
+	local embed = mimir.json.decode(response.body)
+	local extracted = provider.describe(embed)
+
+	local thumbnail_url = embed_field(embed, "thumbnail_url")
+	local preview_blob_id = nil
+	if mimir.config.fetch_og_image and thumbnail_url then
+		preview_blob_id = best_effort("oEmbed thumbnail failed", fetch_og_preview, thumbnail_url)
+	end
+	extracted.data = {
+		final_url = url,
+		site_name = provider.site_name,
+		author = embed_field(embed, "author_name"),
+		og_image = thumbnail_url,
+		preview_blob_id = preview_blob_id,
+	}
+	return extracted
+end
+
 local function extract_url(url)
+	local provider = oembed_provider_for(url)
+	local embedded = provider and best_effort(`{provider.id} oEmbed failed`, extract_oembed, provider, url)
+	if embedded then
+		return embedded
+	end
+
 	local response, body = probe(url)
 	local mime = normalize_mime(response.headers["content-type"])
 	if is_html(mime) then

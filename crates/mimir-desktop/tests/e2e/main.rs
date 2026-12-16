@@ -11,3 +11,5 @@ mod instant;
 mod plugins;
 mod profiles;
 mod recall;
+#[cfg(unix)]
+mod vault;

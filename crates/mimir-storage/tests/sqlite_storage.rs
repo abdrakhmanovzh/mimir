@@ -8,6 +8,7 @@ use mimir_protocol::{
 };
 use mimir_storage::SqliteStorage;
 use serde_json::json;
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePool};
 
 fn item(owner_id: &str, url: Option<&str>, text: Option<&str>, tags: &[&str], ts: i64) -> NewItem {
     NewItem {
@@ -835,4 +836,213 @@ async fn concurrent_wal_write_transactions_do_not_hit_busy_snapshot() {
     while let Some(result) = tasks.join_next().await {
         result.unwrap();
     }
+}
+
+fn classification(item_id: &str, updated_at: i64) -> EnrichmentInput {
+    EnrichmentInput {
+        item_id: item_id.to_string(),
+        plugin_id: "classifier".into(),
+        stage: JobStage::Classify,
+        detected_kind: Some("article".into()),
+        title: Some("Plugin headline".into()),
+        summary: None,
+        extracted_text: Some("thylacine habitat".into()),
+        category: Some("research".into()),
+        auto_tags: vec!["rust".into(), "web".into()],
+        confidence: None,
+        data: json!({}),
+        error: None,
+        updated_at,
+    }
+}
+
+#[tokio::test]
+async fn user_overrides_beat_enrichments_and_survive_recompute() {
+    let db = SqliteStorage::connect_in_memory().await.unwrap();
+    let id = db
+        .create_item(item("local", None, Some("raw"), &["mine"], 1_000))
+        .await
+        .unwrap()
+        .id;
+    db.upsert_enrichment(classification(&id, 1_100))
+        .await
+        .unwrap();
+    db.recompute_resolved(&id, &[], 1_200).await.unwrap();
+
+    let patched = db
+        .update_item(
+            "local",
+            &id,
+            ItemPatch {
+                user_title: PatchField::Value("Handwritten name".into()),
+                user_category: PatchField::Value("Design".into()),
+                removed_tags: Some(vec![" WEB ".into()]),
+                updated_at: 1_300,
+                ..ItemPatch::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(patched.resolved_title.as_deref(), Some("Handwritten name"));
+    assert_eq!(patched.resolved_category.as_deref(), Some("design"));
+    assert_eq!(patched.resolved_tags, ["mine", "rust"]);
+    assert_eq!(patched.removed_tags, ["web"]);
+
+    db.upsert_enrichment(classification(&id, 1_400))
+        .await
+        .unwrap();
+    let recomputed = db.recompute_resolved(&id, &[], 1_300).await.unwrap();
+    assert_eq!(recomputed, patched);
+    let found = async |query: &str| {
+        let page = db.search("local", parse_search_query(query)).await.unwrap();
+        page.items.len()
+    };
+    assert_eq!(found("handwritten thylacine category:design").await, 1);
+    assert_eq!(found("headline").await, 0);
+    assert_eq!(found("web").await, 0);
+
+    let reverted = db
+        .update_item(
+            "local",
+            &id,
+            ItemPatch {
+                user_title: PatchField::Null,
+                user_category: PatchField::Null,
+                user_tags: Some(vec!["web".into()]),
+                updated_at: 1_500,
+                ..ItemPatch::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(reverted.resolved_title.as_deref(), Some("Plugin headline"));
+    assert_eq!(reverted.resolved_category.as_deref(), Some("research"));
+    assert_eq!(reverted.resolved_tags, ["web", "rust"]);
+    assert_eq!(reverted.removed_tags, Vec::<String>::new());
+    assert_eq!(found("headline tag:web").await, 1);
+    assert_eq!(found("handwritten").await, 0);
+}
+
+#[tokio::test]
+async fn trash_is_paged_by_deletion_time_and_restore_reindexes_the_item() {
+    let db = SqliteStorage::connect_in_memory().await.unwrap();
+    let mut ids = Vec::new();
+    for (text, created_at) in [("first", 1_000), ("second", 2_000), ("third", 3_000)] {
+        let created = db
+            .create_item(item("local", None, Some(text), &[], created_at))
+            .await
+            .unwrap();
+        db.upsert_enrichment(classification(&created.id, created_at))
+            .await
+            .unwrap();
+        ids.push(created.id);
+    }
+    for (id, deleted_at) in [(&ids[2], 4_000), (&ids[0], 5_000), (&ids[1], 6_000)] {
+        db.delete_item("local", id, DeleteMode::Soft, deleted_at)
+            .await
+            .unwrap();
+    }
+    let trash = async |owner: &str, cursor: Option<String>| {
+        let query = SearchQuery {
+            deleted: true,
+            limit: Some(2),
+            cursor,
+            ..SearchQuery::default()
+        };
+        let page = db.search(owner, query).await.unwrap();
+        let ids: Vec<String> = page.items.into_iter().map(|item| item.id).collect();
+        (ids, page.next_cursor)
+    };
+
+    let (newest, cursor) = trash("local", None).await;
+    assert_eq!(newest, [ids[1].clone(), ids[0].clone()]);
+    assert!(cursor.is_some());
+    assert_eq!(trash("local", cursor).await, (vec![ids[2].clone()], None));
+    assert_eq!(trash("other", None).await, (Vec::new(), None));
+
+    assert_eq!(
+        db.restore_item("other", &ids[0], 7_000).await.unwrap(),
+        None
+    );
+    let restored = db.restore_item("local", &ids[0], 7_000).await.unwrap();
+    assert_eq!(restored.map(|item| item.updated_at), Some(7_000));
+    assert_eq!(
+        db.restore_item("local", &ids[0], 8_000).await.unwrap(),
+        None
+    );
+
+    let found = db
+        .search("local", parse_search_query("first thylacine"))
+        .await
+        .unwrap();
+    assert_eq!(found.items.len(), 1);
+    assert_eq!(
+        trash("local", None).await.0,
+        [ids[1].clone(), ids[2].clone()]
+    );
+}
+
+#[tokio::test]
+async fn find_active_by_source_url_returns_the_latest_undeleted_item_of_the_owner() {
+    let db = SqliteStorage::connect_in_memory().await.unwrap();
+    let url = "https://example.com/a";
+    let mut ids = Vec::new();
+    for (owner, url, created_at) in [
+        ("local", url, 1_000),
+        ("local", url, 2_000),
+        ("local", url, 3_000),
+        ("other", url, 4_000),
+        ("local", "https://example.com/a?b", 5_000),
+    ] {
+        let created = db
+            .create_item(item(owner, Some(url), None, &[], created_at))
+            .await
+            .unwrap();
+        ids.push(created.id);
+    }
+    db.delete_item("local", &ids[2], DeleteMode::Soft, 6_000)
+        .await
+        .unwrap();
+
+    let found = db.find_active_by_source_url("local", url).await.unwrap();
+    assert_eq!(found.map(|item| item.id), Some(ids[1].clone()));
+    let unknown = db
+        .find_active_by_source_url("local", "https://example.com")
+        .await;
+    assert_eq!(unknown.unwrap(), None);
+}
+
+#[tokio::test]
+async fn databases_created_before_user_overrides_are_upgraded_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mimir.db");
+    let options = SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true);
+    let pool = SqlitePool::connect_with(options).await.unwrap();
+    let mut migrator = sqlx::migrate!("./migrations");
+    migrator.migrations.to_mut().truncate(1);
+    migrator.run(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO items (id, owner_id, source_url, user_tags_json, created_at, updated_at)
+         VALUES ('old', 'local', 'https://example.com', '[\"kept\"]', 1, 1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    let db = SqliteStorage::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    let upgraded = db.get_item("local", "old").await.unwrap().unwrap().summary;
+    assert_eq!(upgraded.user_tags, ["kept"]);
+    assert_eq!(
+        (
+            upgraded.user_title,
+            upgraded.user_category,
+            upgraded.removed_tags
+        ),
+        (None, None, Vec::new())
+    );
 }

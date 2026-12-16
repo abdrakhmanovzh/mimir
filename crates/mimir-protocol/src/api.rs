@@ -51,8 +51,14 @@ pub struct CreateItemRequest {
 pub struct UpdateItemRequest {
     #[serde(default, skip_serializing_if = "PatchField::is_missing")]
     pub user_note: PatchField<String>,
+    #[serde(default, skip_serializing_if = "PatchField::is_missing")]
+    pub user_title: PatchField<String>,
+    #[serde(default, skip_serializing_if = "PatchField::is_missing")]
+    pub user_category: PatchField<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_tags: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_tags: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visibility: Option<Visibility>,
 }

@@ -1,4 +1,6 @@
-use crate::common::{Part, TestApp, multi_user_auth};
+use crate::common::{
+    Part, TestApp, classify_plugin, detail, extract_plugin, id_of, ingest_plugin, multi_user_auth,
+};
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use mimir_protocol::{ErrorResponse, ItemDetail, ItemStatus, ItemSummary, Page, Visibility};
@@ -640,4 +642,151 @@ async fn json_capture_with_wrong_content_type_is_rejected() {
         (response.status, error["code"].as_str()),
         (StatusCode::BAD_REQUEST, Some("bad_request"))
     );
+}
+
+#[tokio::test]
+async fn patch_overrides_plugin_fields_until_they_are_cleared() {
+    let app = TestApp::builder()
+        .plugin(extract_plugin())
+        .plugin(classify_plugin())
+        .build()
+        .await;
+    let id = id_of(&app.create_text("quoll", &["mine"]).await);
+    app.run_jobs().await;
+    let path = item_path(&id);
+    let edit = async |body: Value| -> ItemSummary {
+        let response = app.patch(&path, body).await;
+        assert_eq!(response.status, StatusCode::OK);
+        response.json()
+    };
+
+    let overridden = edit(json!({
+        "user_title": "  My quoll ",
+        "user_category": " Animals ",
+        "removed_tags": ["Classified"],
+    }))
+    .await;
+    assert_eq!(overridden.user_title.as_deref(), Some("My quoll"));
+    assert_eq!(overridden.resolved_title.as_deref(), Some("My quoll"));
+    assert_eq!(overridden.resolved_category.as_deref(), Some("animals"));
+    assert_eq!(overridden.resolved_tags, ["mine", "extracted"]);
+
+    app.post(&format!("{path}/reprocess"), json!({})).await;
+    app.run_jobs().await;
+    let reprocessed = detail(&app, &id).await.summary;
+    assert_eq!(reprocessed.resolved_title, overridden.resolved_title);
+    assert_eq!(reprocessed.resolved_category, overridden.resolved_category);
+    assert_eq!(reprocessed.resolved_tags, overridden.resolved_tags);
+
+    let cleared = edit(json!({ "user_title": " ", "user_category": null })).await;
+    assert_eq!((cleared.user_title, cleared.user_category), (None, None));
+    assert_eq!(cleared.resolved_title.as_deref(), Some("Extracted quoll"));
+    assert_eq!(cleared.resolved_category.as_deref(), Some("research"));
+    assert_eq!(cleared.removed_tags, ["classified"]);
+
+    let unsuppressed = edit(json!({ "removed_tags": [] })).await;
+    assert_eq!(
+        unsuppressed.resolved_tags,
+        ["mine", "classified", "extracted"]
+    );
+
+    edit(json!({ "removed_tags": ["classified"] })).await;
+    let retyped = edit(json!({ "user_tags": ["mine", "classified"] })).await;
+    assert_eq!(retyped.removed_tags, Vec::<String>::new());
+    assert_eq!(retyped.resolved_tags, ["mine", "classified", "extracted"]);
+}
+
+#[tokio::test]
+async fn deleted_items_are_listed_in_the_trash_and_can_be_restored() {
+    let app = TestApp::builder()
+        .auth("test-auth-multi")
+        .plugin(multi_user_auth())
+        .plugin(extract_plugin())
+        .build()
+        .await;
+    let alice = app.as_user("alice");
+    let bob = app.as_user("bob");
+    let id = id_of(&alice.create_text("numbat", &[]).await);
+    let list = async |path: &str| ids(&alice.get(path).await.json());
+    let restore = format!("{}/restore", item_path(&id));
+    let restore_as = async |user: &TestApp| user.request(Method::POST, &restore, None).await;
+
+    assert_eq!(restore_as(&alice).await.status, StatusCode::NOT_FOUND);
+    alice.delete(&item_path(&id)).await;
+    assert_eq!(list("/v1/items").await, Vec::<String>::new());
+    assert_eq!(list("/v1/items?deleted=false").await, Vec::<String>::new());
+    assert_eq!(list("/v1/items?deleted=true").await, [id.as_str()]);
+    let bobs: Page<ItemSummary> = bob.get("/v1/items?deleted=true").await.json();
+    assert_eq!(bobs.items, []);
+    let invalid = alice.get("/v1/items?deleted=maybe").await;
+    assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
+
+    assert_eq!(restore_as(&bob).await.status, StatusCode::NOT_FOUND);
+    let restored = restore_as(&alice).await;
+    assert_eq!(restored.status, StatusCode::OK);
+    assert_eq!(restored.json::<ItemSummary>().id, id);
+    assert_eq!(list("/v1/items?q=numbat").await, [id.as_str()]);
+    assert_eq!(list("/v1/items?deleted=true").await, Vec::<String>::new());
+
+    assert_eq!(app.run_jobs().await, 1);
+    let finished = detail(&alice, &id).await.summary;
+    assert_eq!(finished.status, ItemStatus::Ready);
+    assert_eq!(finished.resolved_title.as_deref(), Some("Extracted numbat"));
+}
+
+#[tokio::test]
+async fn saving_a_known_url_again_merges_into_the_existing_item() {
+    let app = TestApp::builder()
+        .plugin(ingest_plugin())
+        .plugin(extract_plugin())
+        .build()
+        .await;
+    let url = "https://example.com/a";
+    let save = async |body: Value| {
+        let response = app.post("/v1/items", body).await;
+        (response.status, response.json::<ItemDetail>())
+    };
+
+    let (status, first) = save(json!({ "source_url": url, "user_tags": ["one"] })).await;
+    assert_eq!(status, StatusCode::CREATED);
+    app.run_jobs().await;
+
+    let again = json!({
+        "source_url": format!("{url}?utm_source=feed"),
+        "user_note": "why",
+        "user_tags": ["Two", "one"],
+    });
+    for _ in 0..2 {
+        let (status, merged) = save(again.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(merged.summary.id, first.summary.id);
+        assert_eq!(merged.summary.user_note.as_deref(), Some("why"));
+        assert_eq!(merged.summary.user_tags, ["one", "ingested", "two"]);
+        assert_eq!(
+            merged.summary.resolved_tags,
+            ["one", "ingested", "two", "extracted"]
+        );
+        assert_eq!(merged.summary.status, ItemStatus::Ready);
+        assert_eq!(merged.enrichments.len(), 1);
+    }
+    let (_, annotated) = save(json!({ "source_url": url, "user_note": "also" })).await;
+    assert_eq!(annotated.summary.user_note.as_deref(), Some("why\n\nalso"));
+    assert_eq!(app.run_jobs().await, 0);
+
+    let file = Part::File {
+        name: "file",
+        filename: "page.png",
+        content_type: "image/png",
+        bytes: b"png",
+    };
+    let with_file = app
+        .multipart("/v1/items", &[Part::Text("source_url", url), file])
+        .await;
+    assert_eq!(with_file.status, StatusCode::CREATED);
+
+    for id in [&first.summary.id, &id_of(&with_file.value())] {
+        app.delete(&item_path(id)).await;
+    }
+    let (status, _) = save(json!({ "source_url": url })).await;
+    assert_eq!(status, StatusCode::CREATED);
 }

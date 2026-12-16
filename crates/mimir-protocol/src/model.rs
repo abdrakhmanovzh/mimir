@@ -234,7 +234,13 @@ pub struct ItemSummary {
     pub source_url: Option<String>,
     pub raw_text: Option<String>,
     pub user_note: Option<String>,
+    #[serde(default)]
+    pub user_title: Option<String>,
+    #[serde(default)]
+    pub user_category: Option<String>,
     pub user_tags: Vec<String>,
+    #[serde(default)]
+    pub removed_tags: Vec<String>,
     pub visibility: Visibility,
     pub status: ItemStatus,
     pub resolved_kind: String,
