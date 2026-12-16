@@ -4,18 +4,22 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mlua::chunk::ChunkMode;
-use mlua::serde::SerializeOptions;
+use mlua::serde::{DeserializeOptions, SerializeOptions};
 use mlua::{Function, Lua, LuaOptions, LuaSerdeExt, StdLib, Table, Value as LuaValue, VmState};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
-use sinus_protocol::{Actor, JobStage, PluginInfo};
+use sinus_protocol::{Actor, ItemDetail, JobStage, PluginInfo};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 
 use crate::bindings::{
     HookScope, build_ai_table, build_blobs_table, build_html_table, build_http_table,
     build_image_table,
+};
+use crate::client_ui::{
+    ClientCommand, ClientCommandsContext, ClientPreviewOutput, PluginCommand, PluginPreview,
+    validate_commands,
 };
 use crate::error::{PluginError, PluginResult};
 use crate::host::{AuthRequest, EnrichmentOutput, HookContext, HostBridge, IngestDraft};
@@ -32,6 +36,11 @@ const DEFAULT_HTTP_MAX_REDIRECTS: usize = 5;
 
 pub(crate) const fn lua_serialize_options() -> SerializeOptions {
     SerializeOptions::new().serialize_none_to_null(false)
+}
+
+const fn lua_deserialize_options(hook: HookName) -> DeserializeOptions {
+    let is_client_ui = matches!(hook, HookName::UiCommands | HookName::UiPreview);
+    DeserializeOptions::new().encode_empty_tables_as_array(is_client_ui)
 }
 
 #[derive(Debug, Error)]
@@ -94,27 +103,19 @@ pub struct PluginRegistry {
 
 impl PluginRegistry {
     pub fn load(config: RuntimeConfig, host: Arc<dyn HostBridge>) -> PluginResult<Self> {
-        let mut discovered: HashMap<String, LoadedManifest> = HashMap::new();
-
-        for plugin in &config.embedded_plugins {
-            let loaded = LoadedManifest::from_embedded(plugin)?;
-            if target_matches(loaded.manifest.target, config.target) {
-                discovered.insert(loaded.manifest.id.clone(), loaded);
-            }
+        let (registry, failures) = Self::load_available(config, host);
+        match failures.into_iter().next() {
+            Some((_, err)) => Err(err),
+            None => Ok(registry),
         }
+    }
 
-        for dir in &config.plugin_dirs {
-            if !dir.is_dir() {
-                continue;
-            }
-            for plugin_dir in discover_plugin_dirs(dir)? {
-                let loaded = LoadedManifest::load_from_dir(&plugin_dir)?;
-                if !target_matches(loaded.manifest.target, config.target) {
-                    continue;
-                }
-                discovered.insert(loaded.manifest.id.clone(), loaded);
-            }
-        }
+    #[must_use]
+    pub fn load_available(
+        config: RuntimeConfig,
+        host: Arc<dyn HostBridge>,
+    ) -> (Self, Vec<(String, PluginError)>) {
+        let (discovered, mut failures) = discover_manifests(&config);
 
         let enabled_filter: Option<HashSet<&str>> = config
             .enabled
@@ -122,50 +123,50 @@ impl PluginRegistry {
             .map(|list| list.iter().map(String::as_str).collect());
 
         let mut plugins = HashMap::with_capacity(discovered.len());
-        let mut enabled_entries: Vec<(i32, String)> = Vec::new();
-
         for (id, loaded) in discovered {
             let is_enabled = enabled_filter
                 .as_ref()
                 .is_none_or(|set| set.contains(id.as_str()));
 
-            let resolved_config = if is_enabled {
-                let overrides = config.plugin_configs.get(&id);
-                loaded.resolve_config(overrides)?
+            let plugin = if is_enabled {
+                match prepare_plugin(loaded, &host, &config) {
+                    Ok(plugin) => plugin,
+                    Err(err) => {
+                        failures.push((id, err));
+                        continue;
+                    }
+                }
             } else {
-                Value::Object(Map::new())
+                LoadedPlugin {
+                    loaded,
+                    source: Arc::default(),
+                    config: Arc::new(Value::Object(Map::new())),
+                    enabled: false,
+                }
             };
-
-            let source = if is_enabled {
-                loaded.source.read()?
-            } else {
-                String::new()
-            };
-
-            let plugin = LoadedPlugin {
-                loaded,
-                source: Arc::new(source),
-                config: Arc::new(resolved_config),
-                enabled: is_enabled,
-            };
-
-            if is_enabled {
-                verify_plugin_loads(&plugin, &host, &config)?;
-                enabled_entries.push((plugin.loaded.manifest.priority, id.clone()));
-            }
 
             plugins.insert(id, plugin);
         }
+        failures.sort_by(|a, b| a.0.cmp(&b.0));
 
-        enabled_entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut enabled_entries: Vec<(i32, String)> = plugins
+            .values()
+            .filter(|plugin| plugin.enabled)
+            .map(|plugin| {
+                let manifest = &plugin.loaded.manifest;
+                (manifest.priority, manifest.id.clone())
+            })
+            .collect();
+        enabled_entries.sort();
         let ordered_enabled = enabled_entries.into_iter().map(|(_, id)| id).collect();
 
-        Ok(Self {
+        let registry = Self {
             config,
             host,
             plugins,
             ordered_enabled,
-        })
+        };
+        (registry, failures)
     }
 
     pub fn reload(&mut self) -> PluginResult<()> {
@@ -331,6 +332,114 @@ impl PluginRegistry {
         errors
     }
 
+    pub async fn run_ui_commands(
+        &self,
+        ctx: &ClientCommandsContext,
+    ) -> (Vec<PluginCommand>, Vec<(String, PluginError)>) {
+        let mut commands = Vec::new();
+        let mut errors = Vec::new();
+
+        for plugin_id in self.plugins_for_hook(HookName::UiCommands) {
+            match self.ui_commands_of(&plugin_id, ctx).await {
+                Ok(provided) => {
+                    commands.extend(provided.into_iter().map(|command| PluginCommand {
+                        plugin_id: plugin_id.clone(),
+                        command,
+                    }));
+                }
+                Err(err) => errors.push((plugin_id, err)),
+            }
+        }
+
+        (commands, errors)
+    }
+
+    pub async fn run_ui_preview(
+        &self,
+        item: &ItemDetail,
+    ) -> (Option<PluginPreview>, Vec<(String, PluginError)>) {
+        let mut errors = Vec::new();
+
+        for plugin_id in self.plugins_for_hook(HookName::UiPreview) {
+            let output: PluginResult<Option<ClientPreviewOutput>> = self
+                .invoke_ui_hook(
+                    &plugin_id,
+                    HookName::UiPreview,
+                    Permission::UiPreview,
+                    Some(item),
+                    item,
+                )
+                .await;
+            match output {
+                Ok(Some(preview)) if !preview.blocks.is_empty() => {
+                    return (Some(PluginPreview { plugin_id, preview }), errors);
+                }
+                Ok(_) => {}
+                Err(err) => errors.push((plugin_id, err)),
+            }
+        }
+
+        (None, errors)
+    }
+
+    async fn ui_commands_of(
+        &self,
+        plugin_id: &str,
+        ctx: &ClientCommandsContext,
+    ) -> PluginResult<Vec<ClientCommand>> {
+        let commands: Vec<ClientCommand> = self
+            .invoke_ui_hook(
+                plugin_id,
+                HookName::UiCommands,
+                Permission::UiCommands,
+                ctx.selected_item.as_ref(),
+                ctx,
+            )
+            .await?
+            .unwrap_or_default();
+        validate_commands(&commands).map_err(|message| PluginError::InvalidOutput {
+            plugin: plugin_id.to_string(),
+            hook: HookName::UiCommands.as_str().to_string(),
+            message,
+        })?;
+        Ok(commands)
+    }
+
+    async fn invoke_ui_hook<A, R>(
+        &self,
+        plugin_id: &str,
+        hook: HookName,
+        permission: Permission,
+        item: Option<&ItemDetail>,
+        arg: &A,
+    ) -> PluginResult<Option<R>>
+    where
+        A: Serialize + Sync,
+        R: DeserializeOwned,
+    {
+        let plugin = self.get_enabled_plugin(plugin_id)?;
+        if !plugin.loaded.has_permission(permission) {
+            return Err(PluginError::PermissionDenied {
+                plugin: plugin_id.to_string(),
+                permission: permission.as_str().to_string(),
+            });
+        }
+        let scope = HookScope {
+            owner_id: item.map(|item| item.summary.owner_id.as_str()),
+            item_id: item.map(|item| item.summary.id.as_str()),
+            deadline: Instant::now() + self.config.sync_timeout,
+        };
+        let output: Option<Value> = self.invoke_hook(plugin, hook, scope, arg).await?;
+        output
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| PluginError::InvalidOutput {
+                plugin: plugin_id.to_string(),
+                hook: hook.as_str().to_string(),
+                message: e.to_string(),
+            })
+    }
+
     fn get_enabled_plugin(&self, plugin_id: &str) -> PluginResult<&LoadedPlugin> {
         let Some(plugin) = self.plugins.get(plugin_id) else {
             return Err(PluginError::NotFound(plugin_id.to_string()));
@@ -383,7 +492,7 @@ impl PluginRegistry {
         }
 
         let decoded: R = lua
-            .from_value(raw_result)
+            .from_value_with(raw_result, lua_deserialize_options(hook))
             .map_err(|e| PluginError::InvalidOutput {
                 plugin: plugin_id.clone(),
                 hook: hook_name.to_string(),
@@ -392,6 +501,43 @@ impl PluginRegistry {
 
         Ok(Some(decoded))
     }
+}
+
+fn discover_manifests(
+    config: &RuntimeConfig,
+) -> (HashMap<String, LoadedManifest>, Vec<(String, PluginError)>) {
+    let mut discovered = HashMap::new();
+    let mut failures = Vec::new();
+    let mut register = |origin: String, loaded: PluginResult<LoadedManifest>| match loaded {
+        Ok(loaded) if target_matches(loaded.manifest.target, config.target) => {
+            discovered.insert(loaded.manifest.id.clone(), loaded);
+        }
+        Ok(_) => {}
+        Err(err) => failures.push((origin, err)),
+    };
+
+    for plugin in &config.embedded_plugins {
+        register(
+            "embedded".to_string(),
+            LoadedManifest::from_embedded(plugin),
+        );
+    }
+    for root in config.plugin_dirs.iter().filter(|root| root.is_dir()) {
+        match discover_plugin_dirs(root) {
+            Ok(dirs) => {
+                for dir in dirs {
+                    let origin = dir.file_name().unwrap_or(dir.as_os_str());
+                    register(
+                        origin.to_string_lossy().into_owned(),
+                        LoadedManifest::load_from_dir(&dir),
+                    );
+                }
+            }
+            Err(err) => register(root.display().to_string(), Err(err)),
+        }
+    }
+
+    (discovered, failures)
 }
 
 fn discover_plugin_dirs(root: &Path) -> PluginResult<Vec<PathBuf>> {
@@ -419,6 +565,24 @@ const fn target_matches(plugin_target: PluginTarget, host_target: PluginTarget) 
             | (PluginTarget::Server, PluginTarget::Server)
             | (PluginTarget::Client, PluginTarget::Client)
     )
+}
+
+fn prepare_plugin(
+    loaded: LoadedManifest,
+    host: &Arc<dyn HostBridge>,
+    config: &RuntimeConfig,
+) -> PluginResult<LoadedPlugin> {
+    let overrides = config.plugin_configs.get(&loaded.manifest.id);
+    let resolved_config = loaded.resolve_config(overrides)?;
+    let source = loaded.source.read()?;
+    let plugin = LoadedPlugin {
+        loaded,
+        source: Arc::new(source),
+        config: Arc::new(resolved_config),
+        enabled: true,
+    };
+    verify_plugin_loads(&plugin, host, config)?;
+    Ok(plugin)
 }
 
 fn verify_plugin_loads(

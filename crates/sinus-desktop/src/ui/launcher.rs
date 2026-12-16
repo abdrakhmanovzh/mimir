@@ -1,4 +1,5 @@
 use std::mem;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
@@ -15,14 +16,15 @@ use super::preview::{self, RecentImages};
 use super::profiles::ProfilePicker;
 use super::text_input::{InputEvent, TextInput};
 use super::theme::{self, Fonts};
-use super::{collections, results};
-use crate::capture::CaptureDraft;
+use super::{collections, commands, results};
+use crate::capture::{CaptureDraft, CaptureSeed};
 use crate::error::DesktopResult;
+use crate::palette::{CommandEffect, PaletteHandle, PaletteState, command_input};
 use crate::recall::{RecallCommand, RecallHandle, RecallState, Toast, Tone};
 use crate::services::{ProfileSwitcher, SwitchOutcome, WindowCommand, WindowRequests};
 
 const KEY_CONTEXT: &str = "Launcher";
-const SEARCH_PLACEHOLDER: &str = "Search vault... (e.g. kind:screenshot tag:rust)";
+const SEARCH_PLACEHOLDER: &str = "Search vault... (e.g. kind:screenshot tag:rust, > for commands)";
 const TOAST_DURATION: Duration = Duration::from_secs(4);
 const ERROR_TOAST_DURATION: Duration = Duration::from_secs(8);
 const SAVED_FEEDBACK: Duration = Duration::from_millis(700);
@@ -86,6 +88,8 @@ pub struct Launcher {
     resets_on_open: bool,
     recall: RecallHandle,
     state: RecallState,
+    palette: PaletteHandle,
+    palette_state: PaletteState,
     profiles: ProfileSwitcher,
     switching_to: Option<String>,
     window_requests: WindowRequests,
@@ -93,6 +97,7 @@ pub struct Launcher {
     toast_expiry: Task<()>,
     search: Entity<TextInput>,
     list_scroll: UniformListScrollHandle,
+    commands_scroll: UniformListScrollHandle,
     preview_scroll: ScrollHandle,
     collections_scroll: ScrollHandle,
     images: RecentImages,
@@ -103,13 +108,14 @@ pub struct Launcher {
 impl Launcher {
     pub fn new(
         recall: RecallHandle,
+        palette: PaletteHandle,
         profiles: ProfileSwitcher,
         window_requests: WindowRequests,
         cx: &mut Context<Self>,
     ) -> Self {
         let search = cx.new(|cx| TextInput::single_line(SEARCH_PLACEHOLDER, "", cx));
         cx.subscribe(&search, |this, _, event, _| match event {
-            InputEvent::Edited(query) => this.recall.send(RecallCommand::SetQuery(query.clone())),
+            InputEvent::Edited(text) => this.search_edited(text),
             InputEvent::ImagePasted => this.window_requests.send(WindowCommand::Capture),
         })
         .detach();
@@ -125,6 +131,18 @@ impl Launcher {
         })
         .detach();
 
+        let mut palette_updates = palette.subscribe();
+        cx.spawn(async move |this, cx| {
+            while palette_updates.changed().await.is_ok() {
+                let state = palette_updates.borrow_and_update().clone();
+                let applied = this.update(cx, |this, cx| this.apply_palette(state, cx));
+                if applied.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         Self {
             mode: Mode::Recall,
             mode_serial: 0,
@@ -132,6 +150,8 @@ impl Launcher {
             resets_on_open: false,
             state: recall.state(),
             recall,
+            palette_state: palette.state(),
+            palette,
             profiles,
             switching_to: None,
             window_requests,
@@ -139,6 +159,7 @@ impl Launcher {
             toast_expiry: Task::ready(()),
             search,
             list_scroll: UniformListScrollHandle::new(),
+            commands_scroll: UniformListScrollHandle::new(),
             preview_scroll: ScrollHandle::new(),
             collections_scroll: ScrollHandle::new(),
             images: RecentImages::default(),
@@ -157,15 +178,10 @@ impl Launcher {
         window.focus(&self.focus_handle(cx), cx);
     }
 
-    pub fn begin_capture(
-        &mut self,
-        draft: CaptureDraft,
-        hides_window: bool,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn begin_capture(&mut self, seed: CaptureSeed, hides_window: bool, cx: &mut Context<Self>) {
         self.recall.send(RecallCommand::CancelDelete);
         let replaces_summoned = matches!(&self.mode, Mode::Capture(form) if form.hides_window);
-        let form = CaptureForm::new(draft, hides_window || replaces_summoned, cx);
+        let form = CaptureForm::new(seed, hides_window || replaces_summoned, cx);
         self.set_mode(Mode::Capture(form), cx);
     }
 
@@ -189,23 +205,105 @@ impl Launcher {
     }
 
     pub fn toggle_profiles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next = match self.mode {
-            Mode::Recall => {
-                self.recall.send(RecallCommand::CancelDelete);
-                let active = self
-                    .profiles
-                    .profiles()
-                    .iter()
-                    .position(|profile| profile.name == self.state.profile);
-                Mode::Profiles(ProfilePicker {
-                    focus: cx.focus_handle(),
-                    selected: active.unwrap_or_default(),
-                })
-            }
-            Mode::Profiles(_) => Mode::Recall,
+        match self.mode {
+            Mode::Recall => self.pick_profile(cx),
+            Mode::Profiles(_) => self.set_mode(Mode::Recall, cx),
             Mode::Capture(_) | Mode::Edit(_) => return,
+        }
+        window.focus(&self.focus_handle(cx), cx);
+    }
+
+    fn pick_profile(&mut self, cx: &mut Context<Self>) {
+        self.recall.send(RecallCommand::CancelDelete);
+        let active = self
+            .profiles
+            .profiles()
+            .iter()
+            .position(|profile| profile.name == self.state.profile);
+        let picker = ProfilePicker {
+            focus: cx.focus_handle(),
+            selected: active.unwrap_or_default(),
         };
-        self.enter_mode(next, window, cx);
+        self.set_mode(Mode::Profiles(picker), cx);
+    }
+
+    pub fn click_command(&mut self, id: String, cx: &mut Context<Self>) {
+        self.palette.select(id);
+        self.run_command(cx);
+    }
+
+    fn run_command(&mut self, cx: &mut Context<Self>) {
+        let outcome = self.palette.run();
+        let serial = self.mode_serial;
+        let typed = self.search.read(cx).text().to_string();
+        cx.spawn(async move |this, cx| {
+            let Some(outcome) = outcome.await else {
+                return;
+            };
+            let finished = this.update(cx, |this, cx| {
+                let is_current = this.mode_serial == serial && this.search.read(cx).text() == typed;
+                match outcome {
+                    Ok(effect) => this.apply_effect(effect, is_current, cx),
+                    Err(err) => this.show_toast(Toast::new(Tone::Error, err.to_string()), cx),
+                }
+            });
+            if finished.is_err() {
+                tracing::debug!("launcher closed before the command finished");
+            }
+        })
+        .detach();
+    }
+
+    fn apply_effect(&mut self, effect: CommandEffect, is_current: bool, cx: &mut Context<Self>) {
+        if is_current {
+            let next_search = match &effect {
+                CommandEffect::Search(query) => query.as_str(),
+                _ => "",
+            };
+            self.set_search(next_search, cx);
+        }
+        match effect {
+            CommandEffect::Notify(message) => {
+                self.show_toast(Toast::new(Tone::Success, message), cx);
+            }
+            CommandEffect::Search(_) => {}
+            _ if !is_current => {}
+            CommandEffect::Window(command) => self.window_requests.send(command),
+            CommandEffect::Recall(command) => self.recall.send(command),
+            CommandEffect::PickProfile => self.pick_profile(cx),
+            CommandEffect::Capture(seed) => self.begin_capture(seed, false, cx),
+        }
+    }
+
+    fn set_search(&self, text: &str, cx: &mut Context<Self>) {
+        self.search
+            .update(cx, |search, cx| search.set_text(text, cx));
+    }
+
+    fn search_edited(&self, text: &str) {
+        if let Some(input) = command_input(text) {
+            self.recall.send(RecallCommand::CancelDelete);
+            let selected_item = self.state.detail.ready().map(Arc::clone);
+            self.palette.open(input, selected_item);
+        } else {
+            self.palette.close();
+            self.recall.send(RecallCommand::SetQuery(text.to_string()));
+        }
+    }
+
+    fn shows_commands(&self, cx: &App) -> bool {
+        command_input(self.search.read(cx).text()).is_some()
+    }
+
+    fn apply_palette(&mut self, state: PaletteState, cx: &mut Context<Self>) {
+        if state.selected != self.palette_state.selected
+            || state.entries != self.palette_state.entries
+        {
+            self.commands_scroll
+                .scroll_to_item(state.selected, ScrollStrategy::Nearest);
+        }
+        self.palette_state = state;
+        cx.notify();
     }
 
     pub fn switch_profile(&mut self, name: String, cx: &mut Context<Self>) {
@@ -259,7 +357,7 @@ impl Launcher {
     fn apply(&mut self, state: RecallState, cx: &mut Context<Self>) {
         if state.profile != self.state.profile {
             self.has_stale_images = true;
-            self.search.update(cx, TextInput::reset);
+            self.set_search("", cx);
             if matches!(self.mode, Mode::Edit(_)) {
                 self.set_mode(Mode::Recall, cx);
             }
@@ -284,12 +382,16 @@ impl Launcher {
             self.list_scroll
                 .scroll_to_item(index, ScrollStrategy::Nearest);
         }
+        let has_new_context = self.shows_commands(cx) && state.detail != self.state.detail;
         self.state = state;
+        if has_new_context {
+            self.search_edited(self.search.read(cx).text());
+        }
         cx.notify();
     }
 
-    fn recall_action(&self, command: RecallCommand) {
-        if matches!(self.mode, Mode::Recall) {
+    fn recall_action(&self, command: RecallCommand, cx: &App) {
+        if matches!(self.mode, Mode::Recall) && !self.shows_commands(cx) {
             self.recall.send(command);
         }
     }
@@ -314,6 +416,7 @@ impl Launcher {
 
     fn confirm(&mut self, _: &Confirm, _: &mut Window, cx: &mut Context<Self>) {
         match &self.mode {
+            Mode::Recall if self.shows_commands(cx) => self.run_command(cx),
             Mode::Recall => self.recall.send(RecallCommand::Copy),
             Mode::Capture(_) => self.save_capture(cx),
             Mode::Edit(_) => self.save_edit(cx),
@@ -327,7 +430,7 @@ impl Launcher {
     }
 
     fn edit(&mut self, _: &Edit, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.mode, Mode::Recall) {
+        if !matches!(self.mode, Mode::Recall) || self.shows_commands(cx) {
             return;
         }
         if let Some(item) = self.state.selected_item().cloned() {
@@ -338,7 +441,10 @@ impl Launcher {
     }
 
     fn move_selection(&mut self, step: isize, command: RecallCommand, cx: &mut Context<Self>) {
+        let shows_commands = self.shows_commands(cx);
         match &mut self.mode {
+            Mode::Recall if shows_commands && step < 0 => self.palette.select_previous(),
+            Mode::Recall if shows_commands => self.palette.select_next(),
             Mode::Recall => self.recall.send(command),
             Mode::Profiles(picker) => {
                 let last = self.profiles.profiles().len().saturating_sub(1);
@@ -351,6 +457,7 @@ impl Launcher {
 
     fn cycle(&mut self, is_forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let inputs = match &self.mode {
+            Mode::Recall if self.shows_commands(cx) => return,
             Mode::Recall => {
                 self.recall.send(if is_forward {
                     RecallCommand::NextCollection
@@ -489,7 +596,7 @@ impl Launcher {
         cx.spawn(async move |this, cx| {
             let staged = staged.await;
             let shown = this.update(cx, |this, cx| match staged {
-                Ok(draft) => this.begin_capture(draft, false, cx),
+                Ok(draft) => this.begin_capture(draft.into(), false, cx),
                 Err(err) => this.show_toast(Toast::new(Tone::Error, err.to_string()), cx),
             });
             if shown.is_err() {
@@ -499,8 +606,9 @@ impl Launcher {
         .detach();
     }
 
-    const fn hints(&self) -> &'static str {
+    fn hints(&self, cx: &App) -> &'static str {
         match self.mode {
+            Mode::Recall if self.shows_commands(cx) => "↑↓ Navigate · Enter Run · Esc Close",
             Mode::Recall => {
                 "Enter Copy · Ctrl+O Open · Ctrl+E Edit · Ctrl+R Reprocess · Ctrl+D Delete"
             }
@@ -510,23 +618,26 @@ impl Launcher {
         }
     }
 
-    fn render_vault(&self) -> impl IntoElement + use<> {
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .child(
-                div()
-                    .flex_none()
-                    .px_5()
-                    .py_3()
-                    .border_b_1()
-                    .border_color(rgb(theme::BORDER))
-                    .text_size(px(18.))
-                    .line_height(px(26.))
-                    .child(self.search.clone()),
-            )
+    fn render_vault(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let vault = div().flex().flex_col().flex_1().min_h_0().child(
+            div()
+                .flex_none()
+                .px_5()
+                .py_3()
+                .border_b_1()
+                .border_color(rgb(theme::BORDER))
+                .text_size(px(18.))
+                .line_height(px(26.))
+                .child(self.search.clone()),
+        );
+        if self.shows_commands(cx) {
+            return vault.child(commands::render(
+                &self.palette_state,
+                &self.commands_scroll,
+                cx,
+            ));
+        }
+        vault
             .children(collections::render(
                 &self.state,
                 &self.recall,
@@ -588,12 +699,15 @@ impl Render for Launcher {
             state: &self.state,
             toast: self.toast.as_ref(),
             switching_to: self.switching_to.as_deref(),
-            hints: self.hints(),
+            command_count: self
+                .shows_commands(cx)
+                .then(|| self.palette_state.entries.len()),
+            hints: self.hints(cx),
         };
         let content = match &self.mode {
             Mode::Capture(form) => form.render(window, cx).into_any_element(),
             Mode::Recall | Mode::Edit(_) | Mode::Profiles(_) => {
-                self.render_vault().into_any_element()
+                self.render_vault(cx).into_any_element()
             }
         };
         let overlay = match &self.mode {
@@ -624,15 +738,17 @@ impl Render for Launcher {
             .on_action(cx.listener(|this, _: &FocusPrevious, window, cx| {
                 this.cycle(false, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &Copy, _, _| this.recall_action(RecallCommand::Copy)))
-            .on_action(cx.listener(|this, _: &OpenUrl, _, _| {
-                this.recall_action(RecallCommand::OpenUrl);
+            .on_action(
+                cx.listener(|this, _: &Copy, _, cx| this.recall_action(RecallCommand::Copy, cx)),
+            )
+            .on_action(cx.listener(|this, _: &OpenUrl, _, cx| {
+                this.recall_action(RecallCommand::OpenUrl, cx);
             }))
-            .on_action(cx.listener(|this, _: &Reprocess, _, _| {
-                this.recall_action(RecallCommand::Reprocess);
+            .on_action(cx.listener(|this, _: &Reprocess, _, cx| {
+                this.recall_action(RecallCommand::Reprocess, cx);
             }))
-            .on_action(cx.listener(|this, _: &Delete, _, _| {
-                this.recall_action(RecallCommand::Delete);
+            .on_action(cx.listener(|this, _: &Delete, _, cx| {
+                this.recall_action(RecallCommand::Delete, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleProfiles, window, cx| {
                 this.toggle_profiles(window, cx);

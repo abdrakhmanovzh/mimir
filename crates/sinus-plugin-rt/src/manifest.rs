@@ -100,6 +100,10 @@ pub enum HookName {
     ItemPost,
     #[serde(rename = "item.deleted")]
     ItemDeleted,
+    #[serde(rename = "ui.commands")]
+    UiCommands,
+    #[serde(rename = "ui.preview")]
+    UiPreview,
 }
 
 impl HookName {
@@ -112,6 +116,8 @@ impl HookName {
             Self::ItemClassify => "item.classify",
             Self::ItemPost => "item.post",
             Self::ItemDeleted => "item.deleted",
+            Self::UiCommands => "ui.commands",
+            Self::UiPreview => "ui.preview",
         }
     }
 }

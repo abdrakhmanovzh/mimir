@@ -1,8 +1,8 @@
 # Writing Sinus Plugins
 
-Sinus plugins are small Luau programs that authenticate requests, rewrite captures, and enrich saved items. Each plugin is a directory with a JSON manifest and an entry script. The script returns a table of hook functions and talks to the host through one injected global, `sinus`.
+Sinus plugins are small Luau programs that authenticate requests, rewrite captures, enrich saved items, and extend the desktop launcher. Each plugin is a directory with a JSON manifest and an entry script. The script returns a table of hook functions and talks to the host through one injected global, `sinus`.
 
-This guide describes the behavior of the current `sinus-server` build. For the system around it, see [architecture.md](architecture.md).
+Sections 1 to 6 describe server plugins, which run in `sinus-server`. Plugins that run in Sinus Desktop share the same format and sandbox; [section 7](#7-client-plugins-sinus-desktop) lists what differs. For the system around it, see [architecture.md](architecture.md).
 
 ## 1. Directory Layout & Quick Start
 
@@ -84,7 +84,7 @@ words_per_minute = 200
 | `id` | string | required | `^[a-z0-9][a-z0-9-]{1,39}$`: 2–40 lowercase ASCII letters, digits, or dashes, not starting with a dash |
 | `name` | string | required | Not blank |
 | `version` | string | required | Not blank; the format is not checked |
-| `target` | string | required | `server`, `client`, or `both`. `sinus-server` skips `client` plugins |
+| `target` | string | required | `server`, `client`, or `both`. `sinus-server` skips `client` plugins, and Sinus Desktop skips `server` plugins |
 | `entry` | string | `"init.luau"` | Relative path inside the plugin directory. No `./` prefix, `..`, backslashes, absolute paths, or symlinks that leave the directory |
 | `priority` | integer | `100` | **Lower number = higher precedence** |
 | `hooks` | string[] | `[]` | Names from [section 3](#3-hook-lifecycle--contracts). Unknown names are rejected |
@@ -162,6 +162,8 @@ A hook runs only if it is **both** listed in the manifest and present in the tab
 | `item.classify` | Background stage 2 | 30 s | `EnrichmentOutput` or `nil` | Recorded and retried |
 | `item.post` | Background stage 3 | 30 s | `EnrichmentOutput` or `nil` | Recorded and retried |
 | `item.deleted` | After an item is deleted | 30 s | Ignored | Logged only |
+
+The `ui.commands` and `ui.preview` hooks run only in Sinus Desktop. See [section 7](#7-client-plugins-sinus-desktop).
 
 ### Execution model
 
@@ -349,7 +351,8 @@ Runs in the background after a soft or hard delete, once and without retries. Th
 | `blobs.write` | `sinus.blobs.write` |
 | `items.read` | Declarative: states that the plugin reads item context. Not enforced, since pipeline hooks always receive `ctx` |
 | `items.write` | Reserved: no host function uses it yet |
-| `ui.commands`, `ui.preview`, `ui.slot`, `clipboard.read`, `clipboard.write` | Reserved for client plugins. No effect in `sinus-server` |
+| `ui.commands`, `ui.preview` | Required to run the [client hook](#7-client-plugins-sinus-desktop) of the same name. No effect in `sinus-server` |
+| `ui.slot`, `clipboard.read`, `clipboard.write` | Reserved: no hook or host function uses them yet |
 
 `sinus.plugin_id`, `sinus.config`, `sinus.log`, `sinus.crypto`, `sinus.html`, and `sinus.image` need no permission.
 
@@ -360,7 +363,7 @@ Permissions are checked when a function is called. Without `pcall`, a missing pe
 | Limit | Value |
 |---|---|
 | VM memory per invocation | 32 MiB, including HTTP bodies and blob bytes held as strings |
-| Startup load, `auth.resolve`, `item.ingest.before` | 200 ms wall clock |
+| Startup load, `auth.resolve`, `item.ingest.before`, `ui.commands`, `ui.preview` | 200 ms wall clock, including all host calls |
 | `item.extract`, `item.classify`, `item.post`, `item.deleted` | 30 s wall clock, including all host calls |
 
 These are not configurable in `sinus.toml`. Running past a limit fails the hook, and `pcall` cannot be used to keep running after a timeout.
@@ -745,3 +748,120 @@ Once `status` is `ready`, `resolved_tags` contains `long-read`, and `enrichments
 10. Make external side effects idempotent, because stages can be retried.
 11. Keep returned text valid UTF-8, and store binary data with `sinus.blobs.write`.
 12. Add the plugin to `[plugins].enabled` alongside the auth plugin, restart the server, and confirm it in `GET /v1/plugins`.
+
+## 7. Client Plugins (Sinus Desktop)
+
+Client plugins set `"target": "client"` in the manifest. They add commands to the launcher and draw custom previews from declarative blocks.
+
+```json
+{
+  "id": "recipes",
+  "name": "Recipes",
+  "version": "0.1.0",
+  "target": "client",
+  "hooks": ["ui.commands", "ui.preview"],
+  "permissions": ["ui.commands", "ui.preview"],
+  "config_schema": {
+    "servings": { "type": "number", "default": 2 }
+  }
+}
+```
+
+Each hook needs the permission of the same name.
+
+### Install and configure
+
+Sinus Desktop looks in `~/.config/sinus/plugins`. To change that, edit `~/.config/sinus/desktop.toml` and restart the app:
+
+```toml
+[plugins]
+dirs = ["~/.config/sinus/plugins"]
+enabled = ["recipes"]
+
+[plugins.config.recipes]
+servings = 4
+```
+
+- When `enabled` is **omitted**, every `client` and `both` plugin found is enabled. When present, it is the complete list.
+- Keys under `[plugins.config.<id>]` must exist in that plugin's `config_schema`.
+- A plugin that fails to load is logged and named in a notice. The app and the other plugins still start.
+
+### `ui.commands`
+
+Runs each time the text after `>` in the search box changes, and again when the selected item changes. It receives that text as `ctx.query` and the selected item, if any, as `ctx.selected_item`. Return a list of commands, or `nil` for none.
+
+```lua
+return {
+	["ui.commands"] = function(ctx)
+		local commands = {
+			{
+				id = "find",
+				title = "Find Recipes",
+				subtitle = "Search the vault",
+				action = { type = "set_query", query = "tag:recipe" },
+			},
+		}
+		if ctx.query ~= "" then
+			table.insert(commands, {
+				id = "save",
+				title = "Save Recipe: " .. ctx.query,
+				action = { type = "capture", text = ctx.query, tags = { "recipe" } },
+			})
+		end
+		return commands
+	end,
+}
+```
+
+| Action | Fields | Effect |
+|---|---|---|
+| `copy` | `text` | Copies the text |
+| `open_url` | `url` | Opens an `http` or `https` URL in the browser |
+| `set_query` | `query` | Replaces the search text |
+| `capture` | `text?`, `note?`, `tags?` | Opens the capture form with these values. Nothing is saved until the user confirms |
+| `notify` | `message` | Shows a short notice |
+
+- The launcher shows only commands whose `title` or `subtitle` contains the typed text. Include `ctx.query` in the title of a command that uses it as input, as above.
+- Every command needs a non-empty `title` and an `id` that is unique within the plugin. One invalid command discards the plugin's whole list.
+
+### `ui.preview`
+
+Runs when an item is selected and receives its `ItemDetail`. Return `nil` or an empty `blocks` list to pass. The first plugin by priority that returns blocks wins, and the built-in preview is used when none does.
+
+```lua
+return {
+	["ui.preview"] = function(item)
+		local servings = tostring(sinus.config.servings)
+		if not table.find(item.resolved_tags, "recipe") then
+			return nil
+		end
+		return {
+			title = "Recipe",
+			blocks = {
+				{ type = "badge", label = "vegetarian", tone = "success" },
+				{ type = "key_value", pairs = { { key = "Servings", value = servings } } },
+				{ type = "divider" },
+				{ type = "text", text = item.raw_text or "" },
+			},
+		}
+	end,
+}
+```
+
+| Block | Fields |
+|---|---|
+| `heading` | `text` |
+| `text` | `text` |
+| `code` | `text`, `language?` |
+| `key_value` | `pairs`: a list of `{ key, value }` |
+| `badge` | `label`, `tone?`: `neutral`, `accent`, `success`, `warning`, or `danger` |
+| `divider` | None |
+
+- Text fields must be strings, so convert numbers with `tostring`.
+- A preview shows at most 100 blocks, 100 pairs per `key_value` block, and 20,000 characters per text field.
+
+### Differences from server plugins
+
+- Both hooks have a 200 ms limit, including any `sinus.http` or `sinus.ai` call. An error is logged, and the plugin contributes nothing to that view.
+- `sinus.kv` and `sinus.blobs` raise an error, even with the permission.
+- `sinus.env` reads the environment of the desktop app, not the server.

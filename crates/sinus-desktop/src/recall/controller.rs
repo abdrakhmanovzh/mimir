@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use sinus_client_sdk::{ClientError, ClientResult, ListItemsParams, SinusClient};
 use sinus_platform::{Clipboard, open_url};
+use sinus_plugin_rt::{HookName, PluginPreview};
 use sinus_protocol::{
     CollectionSummary, ItemDetail, ItemSummary, Page, ServerEvent, UpdateItemRequest,
 };
@@ -17,6 +18,7 @@ use super::live::{LiveUpdate, follow_events};
 use super::{ConnectionStatus, Loadable, Message, RecallCommand, RecallState, Reply, Toast, Tone};
 use crate::capture::Capture;
 use crate::error::DesktopResult;
+use crate::plugins::ClientPlugins;
 
 const PAGE_SIZE: u32 = 50;
 const PREFETCH_DISTANCE: usize = 10;
@@ -26,6 +28,7 @@ pub struct RecallDriver {
     messages: mpsc::UnboundedReceiver<Message>,
     state: watch::Sender<RecallState>,
     clipboard: Arc<dyn Clipboard>,
+    plugins: ClientPlugins,
 }
 
 impl fmt::Debug for RecallDriver {
@@ -41,11 +44,13 @@ impl RecallDriver {
         messages: mpsc::UnboundedReceiver<Message>,
         state: watch::Sender<RecallState>,
         clipboard: Arc<dyn Clipboard>,
+        plugins: ClientPlugins,
     ) -> Self {
         Self {
             messages,
             state,
             clipboard,
+            plugins,
         }
     }
 
@@ -66,8 +71,12 @@ impl RecallDriver {
         let mut subscription = JoinSet::new();
         subscription.spawn(follow_events(client.clone(), live_sender));
 
-        let mut controller =
-            Controller::new(client, self.state.clone(), Arc::clone(&self.clipboard));
+        let mut controller = Controller::new(
+            client,
+            self.state.clone(),
+            Arc::clone(&self.clipboard),
+            self.plugins.clone(),
+        );
         controller.search();
         controller.load_collections();
         loop {
@@ -108,6 +117,10 @@ enum Outcome {
         blob_id: String,
         result: ClientResult<Arc<CachedBlob>>,
     },
+    CustomPreview {
+        serial: u64,
+        preview: Option<PluginPreview>,
+    },
     Collections(ClientResult<Vec<CollectionSummary>>),
     Captured {
         result: ClientResult<()>,
@@ -128,6 +141,7 @@ struct Controller {
     client: SinusClient,
     state: watch::Sender<RecallState>,
     clipboard: Arc<dyn Clipboard>,
+    plugins: ClientPlugins,
     blobs: Arc<BlobCache>,
     tasks: JoinSet<Outcome>,
     generation: u64,
@@ -138,6 +152,8 @@ struct Controller {
     detail_serial: u64,
     preview_task: Option<AbortHandle>,
     preview_blob: Option<String>,
+    custom_preview_task: Option<AbortHandle>,
+    custom_preview_serial: u64,
     collections_task: Option<AbortHandle>,
     copy_task: Option<AbortHandle>,
 }
@@ -147,11 +163,13 @@ impl Controller {
         client: SinusClient,
         state: watch::Sender<RecallState>,
         clipboard: Arc<dyn Clipboard>,
+        plugins: ClientPlugins,
     ) -> Self {
         Self {
             client,
             state,
             clipboard,
+            plugins,
             blobs: Arc::default(),
             tasks: JoinSet::new(),
             generation: 0,
@@ -162,6 +180,8 @@ impl Controller {
             detail_serial: 0,
             preview_task: None,
             preview_blob: None,
+            custom_preview_task: None,
+            custom_preview_serial: 0,
             collections_task: None,
             copy_task: None,
         }
@@ -371,6 +391,23 @@ impl Controller {
         }));
     }
 
+    fn load_custom_preview(&mut self, detail: Arc<ItemDetail>) {
+        self.cancel_custom_preview();
+        if !self.plugins.provides(HookName::UiPreview) {
+            return;
+        }
+        let (plugins, serial) = (self.plugins.clone(), self.custom_preview_serial);
+        self.custom_preview_task = Some(self.tasks.spawn(async move {
+            let preview = plugins.preview(detail).await;
+            Outcome::CustomPreview { serial, preview }
+        }));
+    }
+
+    fn cancel_custom_preview(&mut self) {
+        self.custom_preview_serial += 1;
+        cancel(&mut self.custom_preview_task);
+    }
+
     fn capture(&mut self, capture: Capture, reply: Reply) {
         let client = self.client.clone();
         self.tasks.spawn(async move {
@@ -511,6 +548,11 @@ impl Controller {
             {
                 self.apply_preview(result);
             }
+            Ok(Outcome::CustomPreview { serial, preview })
+                if serial == self.custom_preview_serial =>
+            {
+                self.apply_custom_preview(preview);
+            }
             Ok(Outcome::Collections(result)) => self.apply_collections(result),
             Ok(Outcome::Captured { result, reply }) => self.apply_capture(result, reply),
             Ok(Outcome::Updated { result, reply }) => self.apply_update(result, reply),
@@ -642,6 +684,7 @@ impl Controller {
                 self.state
                     .send_modify(|state| state.detail = Loadable::Ready(Arc::clone(&detail)));
                 self.load_preview(&detail);
+                self.load_custom_preview(detail);
             }
             Err(err) => {
                 self.state.send_if_modified(|state| {
@@ -671,12 +714,21 @@ impl Controller {
         });
     }
 
+    fn apply_custom_preview(&self, preview: Option<PluginPreview>) {
+        self.state.send_if_modified(|state| {
+            let is_changed = state.custom_preview.as_deref() != preview.as_ref();
+            state.custom_preview = preview.map(Arc::new);
+            is_changed
+        });
+    }
+
     fn sync_detail(&mut self, previous: Option<&str>) {
         let selected = self.selected_id();
         if selected.as_deref() == previous {
             return;
         }
         self.cancel_detail();
+        self.cancel_custom_preview();
         cancel(&mut self.preview_task);
         self.preview_blob = None;
         self.state.send_modify(|state| {
@@ -686,6 +738,7 @@ impl Controller {
                 Loadable::Empty
             };
             state.preview = Loadable::Empty;
+            state.custom_preview = None;
             state.pending_delete = None;
         });
         if let Some(item_id) = selected {

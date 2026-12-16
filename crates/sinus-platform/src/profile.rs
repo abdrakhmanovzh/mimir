@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use tempfile::NamedTempFile;
 
 use crate::error::{PlatformError, PlatformResult};
@@ -21,6 +22,26 @@ pub const DEFAULT_STARTUP_TIMEOUT_MS: u64 = 10_000;
 pub struct DesktopConfig {
     pub active_profile: String,
     pub profiles: BTreeMap<String, ProfileConfig>,
+    #[serde(skip_serializing_if = "DesktopPluginsConfig::is_empty")]
+    pub plugins: DesktopPluginsConfig,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DesktopPluginsConfig {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dirs: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub config: BTreeMap<String, Map<String, Value>>,
+}
+
+impl DesktopPluginsConfig {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.dirs.is_empty() && self.enabled.is_none() && self.config.is_empty()
+    }
 }
 
 impl Default for DesktopConfig {
@@ -31,6 +52,7 @@ impl Default for DesktopConfig {
                 DEFAULT_PROFILE.to_string(),
                 ProfileConfig::LocalManaged(LocalServerConfig::default()),
             )]),
+            plugins: DesktopPluginsConfig::default(),
         }
     }
 }
@@ -165,6 +187,9 @@ impl DesktopConfig {
     }
 
     fn expand_paths(&mut self, home: Option<&Path>) {
+        for dir in &mut self.plugins.dirs {
+            *dir = expand_home(dir, home);
+        }
         for profile in self.profiles.values_mut() {
             if let ProfileConfig::LocalManaged(local) = profile {
                 for path in [

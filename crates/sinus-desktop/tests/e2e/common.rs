@@ -6,7 +6,8 @@ use async_trait::async_trait;
 use image::{ImageFormat, RgbaImage};
 use sinus_client_sdk::{Bytes, SinusClient, UploadFile};
 use sinus_core::BlobStore;
-use sinus_desktop::recall::{RecallHandle, RecallState, recall};
+use sinus_desktop::plugins::ClientPlugins;
+use sinus_desktop::recall::{RecallCommand, RecallHandle, RecallState, recall};
 use sinus_platform::{Clipboard, ClipboardContent, PlatformResult};
 use sinus_plugin_rt::{PluginRegistry, PluginTarget, RuntimeConfig};
 use sinus_protocol::{CreateItemRequest, ItemDetail};
@@ -151,10 +152,30 @@ pub fn start_recall(client: &SinusClient) -> RecallHandle {
 }
 
 pub fn start_recall_with(client: &SinusClient, clipboard: Arc<FakeClipboard>) -> RecallHandle {
-    let (handle, mut driver) = recall(clipboard);
+    start_recall_with_plugins(client, clipboard, ClientPlugins::default())
+}
+
+pub fn start_recall_with_plugins(
+    client: &SinusClient,
+    clipboard: Arc<FakeClipboard>,
+    plugins: ClientPlugins,
+) -> RecallHandle {
+    let (handle, mut driver) = recall(clipboard, plugins);
     let client = client.clone();
     tokio::spawn(async move { driver.run(client).await });
     handle
+}
+
+pub async fn select(recall: &RecallHandle, id: &str) -> RecallState {
+    wait_for(recall, |state| state.items.iter().any(|item| item.id == id)).await;
+    recall.send(RecallCommand::Select(id.to_string()));
+    wait_for(recall, |state| {
+        state
+            .detail
+            .ready()
+            .is_some_and(|detail| detail.summary.id == id)
+    })
+    .await
 }
 
 pub async fn wait_for_toast(recall: &RecallHandle, message: &str) -> RecallState {

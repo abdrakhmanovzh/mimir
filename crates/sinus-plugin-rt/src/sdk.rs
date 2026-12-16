@@ -72,6 +72,11 @@ export type HookContext = {
     enrichments: { EnrichmentRecord },
 }
 
+export type ItemDetail = ItemSummary & {
+    blobs: { BlobSummary },
+    enrichments: { EnrichmentRecord },
+}
+
 export type EnrichmentOutput = {
     detected_kind: string?,
     title: string?,
@@ -161,6 +166,53 @@ export type BlobWriteOptions = {
     filename: string?,
     width: number?,
     height: number?,
+}
+
+export type ClientCommandsContext = {
+    query: string,
+    selected_item: ItemDetail?,
+}
+
+export type ClientCommandAction =
+    { type: "copy", text: string }
+    | { type: "open_url", url: string }
+    | { type: "set_query", query: string }
+    | { type: "capture", text: string?, note: string?, tags: { string }? }
+    | { type: "notify", message: string }
+
+export type ClientCommand = {
+    id: string,
+    title: string,
+    subtitle: string?,
+    action: ClientCommandAction,
+}
+
+export type PreviewTone = "neutral" | "accent" | "success" | "warning" | "danger"
+
+export type PreviewKeyValue = {
+    key: string,
+    value: string,
+}
+
+export type PreviewBlock =
+    { type: "heading", text: string }
+    | { type: "text", text: string }
+    | { type: "code", text: string, language: string? }
+    | { type: "key_value", pairs: { PreviewKeyValue } }
+    | { type: "badge", label: string, tone: PreviewTone? }
+    | { type: "divider" }
+
+export type ClientPreviewOutput = {
+    title: string?,
+    blocks: { PreviewBlock },
+}
+
+export type UiCommandsHook = (ctx: ClientCommandsContext) -> { ClientCommand }?
+export type UiPreviewHook = (item: ItemDetail) -> ClientPreviewOutput?
+
+export type ClientHooks = {
+    ["ui.commands"]: UiCommandsHook?,
+    ["ui.preview"]: UiPreviewHook?,
 }
 
 export type SinusSdk = {

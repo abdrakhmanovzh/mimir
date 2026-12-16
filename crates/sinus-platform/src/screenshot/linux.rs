@@ -1,16 +1,23 @@
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
 
 use ashpd::PortalError;
 use ashpd::desktop::ResponseError;
 use ashpd::desktop::screenshot::Screenshot;
 use bytes::Bytes;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
+use tokio::time::timeout;
 use url::Url;
 
 use crate::command;
 use crate::error::{PlatformError, PlatformResult};
 
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+const NIRI_CAPTURE_TIMEOUT: Duration = Duration::from_secs(300);
+const NIRI_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) async fn capture_region() -> PlatformResult<Bytes> {
     let portal_error = match request_from_portal().await {
@@ -22,7 +29,10 @@ pub(super) async fn capture_region() -> PlatformResult<Bytes> {
         Err(err) => err,
     };
 
-    if is_installed("slurp") && is_installed("grim") {
+    if is_niri_session() {
+        tracing::debug!(error = %portal_error, "screenshot portal failed, using niri screenshot UI");
+        capture_with_niri().await
+    } else if is_installed("slurp") && is_installed("grim") {
         tracing::debug!(error = %portal_error, "screenshot portal failed, using slurp and grim");
         capture_with_grim().await
     } else {
@@ -86,6 +96,108 @@ async fn capture_with_grim() -> PlatformResult<Bytes> {
     into_png(capture.stdout)
 }
 
+fn is_niri_session() -> bool {
+    std::env::var_os("NIRI_SOCKET").is_some_and(|socket| !socket.is_empty()) && is_installed("niri")
+}
+
+async fn capture_with_niri() -> PlatformResult<Bytes> {
+    let dir = tempfile::tempdir().map_err(PlatformError::io("failed to create screenshot dir"))?;
+    let shot_path = dir.path().join("screenshot.png");
+
+    let mut stream_cmd = Command::new("niri");
+    stream_cmd
+        .args(["msg", "--json", "event-stream"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut stream_child = stream_cmd
+        .spawn()
+        .map_err(PlatformError::io("failed to start niri event-stream"))?;
+    let stdout = stream_child
+        .stdout
+        .take()
+        .ok_or_else(|| PlatformError::Screenshot("niri event-stream had no stdout pipe".into()))?;
+    let mut lines = BufReader::new(stdout).lines();
+
+    let first = timeout(NIRI_READY_TIMEOUT, lines.next_line())
+        .await
+        .map_err(|_| PlatformError::Screenshot("timed out waiting for niri event-stream".into()))?
+        .map_err(PlatformError::io("failed to read niri event-stream"))?;
+    if first.is_none() {
+        return Err(PlatformError::Screenshot(
+            "niri event-stream closed before starting screenshot".into(),
+        ));
+    }
+
+    let mut trigger = Command::new("niri");
+    trigger.args(["msg", "action", "screenshot", "--path"]);
+    trigger.arg(&shot_path);
+    let output = command::capture(trigger)
+        .await
+        .map_err(PlatformError::io("failed to run niri screenshot"))?;
+    if !output.status.success() {
+        return Err(PlatformError::Screenshot(format!(
+            "niri screenshot failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+
+    let captured_path = timeout(
+        NIRI_CAPTURE_TIMEOUT,
+        wait_for_niri_screenshot(&mut lines, &shot_path),
+    )
+    .await
+    .map_err(|_| PlatformError::Cancelled)??;
+
+    let data = tokio::fs::read(&captured_path)
+        .await
+        .map_err(PlatformError::io(format!(
+            "failed to read {}",
+            captured_path.display()
+        )))?;
+    into_png(data)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum NiriScreenshotEvent {
+    Saved(std::path::PathBuf),
+    NoFile,
+}
+
+async fn wait_for_niri_screenshot(
+    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    expected: &Path,
+) -> PlatformResult<std::path::PathBuf> {
+    while let Some(line) = lines
+        .next_line()
+        .await
+        .map_err(PlatformError::io("failed to read niri event-stream"))?
+    {
+        match parse_niri_screenshot_event(&line) {
+            Some(NiriScreenshotEvent::Saved(path)) if path == expected => return Ok(path),
+            Some(NiriScreenshotEvent::Saved(_)) | None => {}
+            Some(NiriScreenshotEvent::NoFile) => return Err(PlatformError::Cancelled),
+        }
+    }
+    Err(PlatformError::Screenshot(
+        "niri event-stream ended before a screenshot was captured".into(),
+    ))
+}
+
+fn parse_niri_screenshot_event(line: &str) -> Option<NiriScreenshotEvent> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    let captured = value.get("ScreenshotCaptured")?;
+    Some(
+        captured
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .map_or(NiriScreenshotEvent::NoFile, |path| {
+                NiriScreenshotEvent::Saved(std::path::PathBuf::from(path))
+            }),
+    )
+}
+
 fn into_png(data: Vec<u8>) -> PlatformResult<Bytes> {
     if data.starts_with(PNG_SIGNATURE) {
         Ok(Bytes::from(data))
@@ -104,4 +216,30 @@ fn is_installed(program: &str) -> bool {
                 .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn niri_screenshot_event_parser_extracts_path_or_null() {
+        let cases = [
+            (
+                r#"{"ScreenshotCaptured":{"path":"/tmp/s.png"}}"#,
+                Some(NiriScreenshotEvent::Saved(std::path::PathBuf::from(
+                    "/tmp/s.png",
+                ))),
+            ),
+            (
+                r#"{"ScreenshotCaptured":{"path":null}}"#,
+                Some(NiriScreenshotEvent::NoFile),
+            ),
+            (r#"{"WorkspacesChanged":{"workspaces":[]}}"#, None),
+            ("not json", None),
+        ];
+        for (line, expected) in cases {
+            assert_eq!(parse_niri_screenshot_event(line), expected, "{line}");
+        }
+    }
 }

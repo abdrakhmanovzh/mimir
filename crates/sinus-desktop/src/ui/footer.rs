@@ -2,7 +2,7 @@ use gpui::{Context, Div, SharedString, div, prelude::*, px, rgb};
 
 use super::launcher::Launcher;
 use super::theme;
-use crate::presentation;
+use crate::presentation::{self, single_line, truncate_chars};
 use crate::recall::{ConnectionStatus, RecallState, Toast, Tone};
 
 const MAX_TITLE_CHARS: usize = 50;
@@ -11,6 +11,7 @@ pub struct Footer<'a> {
     pub state: &'a RecallState,
     pub toast: Option<&'a Toast>,
     pub switching_to: Option<&'a str>,
+    pub command_count: Option<usize>,
     pub hints: &'static str,
 }
 
@@ -25,9 +26,11 @@ impl Footer<'_> {
         } else {
             ""
         };
-        let count = match self.state.items.len() {
-            1 => "1 item".to_string(),
-            count => format!("{count}{more} items"),
+        let count = match (self.command_count, self.state.items.len()) {
+            (Some(1), _) => "1 command".to_string(),
+            (Some(count), _) => format!("{count} commands"),
+            (None, 1) => "1 item".to_string(),
+            (None, count) => format!("{count}{more} items"),
         };
 
         div()
@@ -96,9 +99,7 @@ impl Footer<'_> {
             && let Some(item) = self.state.selected_item()
         {
             let mut title = single_line(&presentation::title(item));
-            if let Some((end, _)) = title.char_indices().nth(MAX_TITLE_CHARS) {
-                title.replace_range(end.., "…");
-            }
+            truncate_chars(&mut title, MAX_TITLE_CHARS);
             return Some((
                 theme::DANGER,
                 format!("Press Ctrl+D again to delete {title} · Esc to cancel").into(),
@@ -121,8 +122,4 @@ fn connection(status: &ConnectionStatus) -> (u32, SharedString) {
         ConnectionStatus::Reconnecting => (theme::WARNING, "Reconnecting".into()),
         ConnectionStatus::Error(message) => (theme::DANGER, single_line(message).into()),
     }
-}
-
-fn single_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }

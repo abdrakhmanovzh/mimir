@@ -8,7 +8,7 @@ use super::preview::thumbnail;
 use super::results::pill;
 use super::text_input::TextInput;
 use super::theme;
-use crate::capture::{Capture, CaptureDraft, single_url};
+use crate::capture::{Capture, CaptureDraft, CaptureSeed, single_url};
 use crate::presentation;
 
 const CONTENT_ROWS: u8 = 14;
@@ -32,7 +32,8 @@ pub struct CaptureForm {
 }
 
 impl CaptureForm {
-    pub fn new(draft: CaptureDraft, hides_window: bool, cx: &mut App) -> Self {
+    pub fn new(seed: CaptureSeed, hides_window: bool, cx: &mut App) -> Self {
+        let CaptureSeed { draft, note, tags } = seed;
         let content = match &draft {
             CaptureDraft::Text(text) => Some(cx.new(|cx| {
                 TextInput::multiline("Type or paste a link or a note", text, CONTENT_ROWS, cx)
@@ -42,8 +43,8 @@ impl CaptureForm {
         Self {
             draft,
             content,
-            note: cx.new(|cx| TextInput::single_line("Optional note", "", cx)),
-            tags: cx.new(|cx| TextInput::single_line("Optional tags, e.g. rust gpui", "", cx)),
+            note: cx.new(|cx| TextInput::single_line("Optional note", &note, cx)),
+            tags: cx.new(|cx| TextInput::single_line("Optional tags, e.g. rust gpui", &tags, cx)),
             files_scroll: ScrollHandle::new(),
             phase: Phase::Editing,
             hides_window,

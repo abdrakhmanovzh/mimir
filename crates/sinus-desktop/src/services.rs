@@ -4,13 +4,16 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use sinus_platform::{Clipboard, IpcCommand, IpcResponse, IpcServer, ScreenshotCapturer};
+use sinus_platform::{
+    Clipboard, IpcCommand, IpcResponse, IpcServer, ScreenshotCapturer, TrayEvent, TrayHandle,
+};
 use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::capture::CaptureDraft;
 use crate::error::{DesktopError, DesktopResult};
+use crate::palette::PaletteDriver;
 use crate::profile::ProfileStore;
 use crate::recall::RecallDriver;
 
@@ -38,6 +41,17 @@ impl From<IpcCommand> for WindowCommand {
             IpcCommand::Capture => Self::Capture,
             IpcCommand::CaptureScreenshot => Self::CaptureScreenshot,
             IpcCommand::Quit => Self::Quit,
+        }
+    }
+}
+
+impl From<TrayEvent> for WindowCommand {
+    fn from(event: TrayEvent) -> Self {
+        match event {
+            TrayEvent::Toggle => Self::Toggle,
+            TrayEvent::Capture => Self::Capture,
+            TrayEvent::CaptureScreenshot => Self::CaptureScreenshot,
+            TrayEvent::Quit => Self::Quit,
         }
     }
 }
@@ -153,8 +167,30 @@ impl Services {
     pub fn start(
         socket: &Path,
         profiles: ProfileStore,
-        mut recall: RecallDriver,
+        recall: RecallDriver,
+        palette: PaletteDriver,
         window: WindowRequests,
+    ) -> DesktopResult<Self> {
+        Self::start_with_tray(socket, profiles, recall, palette, window, true)
+    }
+
+    pub fn start_without_tray(
+        socket: &Path,
+        profiles: ProfileStore,
+        recall: RecallDriver,
+        palette: PaletteDriver,
+        window: WindowRequests,
+    ) -> DesktopResult<Self> {
+        Self::start_with_tray(socket, profiles, recall, palette, window, false)
+    }
+
+    fn start_with_tray(
+        socket: &Path,
+        profiles: ProfileStore,
+        mut recall: RecallDriver,
+        palette: PaletteDriver,
+        window: WindowRequests,
+        enable_tray: bool,
     ) -> DesktopResult<Self> {
         let target = profiles.resolve(profiles.active())?;
         let runtime = Builder::new_multi_thread()
@@ -170,6 +206,8 @@ impl Services {
         let (finished_sender, finished) = watch::channel(false);
         let supervisor = runtime.spawn(async move {
             let signals = tokio::spawn(quit_on_signal(window.clone()));
+            let tray = enable_tray.then(|| tokio::spawn(serve_tray(window.clone(), stop.clone())));
+            let palette = tokio::spawn(palette.run());
             let recall = tokio::spawn(switcher::run_profiles(
                 profiles,
                 target,
@@ -185,6 +223,12 @@ impl Services {
             };
             serve_ipc(ipc, window, drained).await;
             signals.abort();
+            palette.abort();
+            if let Some(tray) = tray
+                && let Err(err) = tray.await
+            {
+                tracing::error!(error = %err, "system tray failed");
+            }
             finished_sender.send_replace(true);
         });
 
@@ -247,6 +291,26 @@ async fn serve_ipc(ipc: IpcServer, window: WindowRequests, stop: impl Future<Out
         }
     };
     ipc.serve(handler, stop).await;
+}
+
+async fn serve_tray(window: WindowRequests, stop: watch::Receiver<bool>) {
+    tokio::select! {
+        () = stopped(stop) => {}
+        () = forward_tray_events(window) => {}
+    }
+}
+
+async fn forward_tray_events(window: WindowRequests) {
+    let mut tray = match TrayHandle::spawn().await {
+        Ok(tray) => tray,
+        Err(err) => {
+            tracing::info!(error = %err, "running without a system tray icon");
+            return;
+        }
+    };
+    while let Some(event) = tray.next_event().await {
+        window.send(event.into());
+    }
 }
 
 async fn quit_on_signal(window: WindowRequests) {

@@ -15,6 +15,7 @@ use super::launcher::{self, Launcher};
 use super::text_input;
 use crate::capture::CaptureDraft;
 use crate::error::{DesktopError, DesktopResult};
+use crate::palette::PaletteHandle;
 use crate::recall::{RecallCommand, RecallHandle, Toast, Tone};
 use crate::services::{
     CaptureSources, ProfileSwitcher, ShutdownHandle, WindowCommand, WindowRequest, WindowRequests,
@@ -29,6 +30,8 @@ const UNMAP_DELAY: Duration = Duration::from_millis(150);
 pub struct LauncherSession {
     pub initial: WindowCommand,
     pub recall: RecallHandle,
+    pub palette: PaletteHandle,
+    pub startup_warning: Option<String>,
     pub profiles: ProfileSwitcher,
     pub sources: CaptureSources,
     pub requests: WindowRequests,
@@ -61,6 +64,8 @@ async fn serve_window(session: LauncherSession, cx: &mut AsyncApp) -> DesktopRes
     let LauncherSession {
         initial,
         recall,
+        palette,
+        startup_warning,
         profiles,
         sources,
         requests,
@@ -73,7 +78,14 @@ async fn serve_window(session: LauncherSession, cx: &mut AsyncApp) -> DesktopRes
                 "no Wayland or X11 display is available".to_string(),
             ));
         }
-        Ok(cx.new(|cx| Launcher::new(recall.clone(), profiles, requests.clone(), cx)))
+        Ok(cx.new(|cx| {
+            let mut launcher =
+                Launcher::new(recall.clone(), palette, profiles, requests.clone(), cx);
+            if let Some(warning) = startup_warning {
+                launcher.show_toast(Toast::new(Tone::Warning, warning), cx);
+            }
+            launcher
+        }))
     })?;
     let mut window = LauncherWindow {
         launcher,
@@ -230,7 +242,7 @@ impl LauncherWindow {
         };
         if let Some(draft) = draft {
             self.launcher.update(cx, |launcher, cx| {
-                launcher.begin_capture(draft, !was_open, cx);
+                launcher.begin_capture(draft.into(), !was_open, cx);
             });
         }
         self.show(cx).await

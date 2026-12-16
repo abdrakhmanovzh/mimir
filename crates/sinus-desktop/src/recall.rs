@@ -3,11 +3,13 @@ use std::time::Instant;
 
 use gpui::Image;
 use sinus_platform::Clipboard;
+use sinus_plugin_rt::PluginPreview;
 use sinus_protocol::{CollectionSummary, ItemDetail, ItemSummary, UpdateItemRequest};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::capture::Capture;
 use crate::error::{DesktopError, DesktopResult};
+use crate::plugins::ClientPlugins;
 
 mod actions;
 pub mod blob_cache;
@@ -84,6 +86,7 @@ pub struct RecallState {
     pub selected: Option<usize>,
     pub detail: Loadable<Arc<ItemDetail>>,
     pub preview: Loadable<Arc<Image>>,
+    pub custom_preview: Option<Arc<PluginPreview>>,
     pub connection: ConnectionStatus,
     pub pending_delete: Option<String>,
     pub toast: Option<Toast>,
@@ -191,11 +194,14 @@ async fn confirmed(outcome: oneshot::Receiver<DesktopResult<()>>) -> DesktopResu
 }
 
 #[must_use]
-pub fn recall(clipboard: Arc<dyn Clipboard>) -> (RecallHandle, RecallDriver) {
+pub fn recall(
+    clipboard: Arc<dyn Clipboard>,
+    plugins: ClientPlugins,
+) -> (RecallHandle, RecallDriver) {
     let (messages, inbox) = mpsc::unbounded_channel();
     let (publisher, state) = watch::channel(RecallState::default());
     (
         RecallHandle { messages, state },
-        RecallDriver::new(inbox, publisher, clipboard),
+        RecallDriver::new(inbox, publisher, clipboard, plugins),
     )
 }

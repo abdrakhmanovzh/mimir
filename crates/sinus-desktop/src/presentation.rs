@@ -3,6 +3,7 @@ use sinus_protocol::{EnrichmentRecord, ItemDetail, ItemStatus, ItemSummary};
 use url::Url;
 
 const MAX_BODY_CHARS: usize = 20_000;
+const MAX_HEADLINE_CHARS: usize = 300;
 const TRACEBACK_MARKER: &str = "stack traceback:";
 const MINUTE_MS: i64 = 60_000;
 const HOUR_MS: i64 = 60 * MINUTE_MS;
@@ -56,14 +57,32 @@ pub fn age(created_at: i64, now: i64) -> String {
 pub fn body(detail: &ItemDetail) -> Option<String> {
     let raw = present(detail.summary.raw_text.as_deref());
     let extracted = extracted_text(detail).filter(|text| raw != Some(*text));
-    let body = match (raw, extracted) {
+    let mut body = match (raw, extracted) {
         (Some(raw), Some(extracted)) => format!("{raw}\n\n{extracted}"),
         (text, None) | (None, text) => text?.to_string(),
     };
-    Some(match body.char_indices().nth(MAX_BODY_CHARS) {
-        Some((end, _)) => format!("{}…", &body[..end]),
-        None => body,
-    })
+    clamp_text(&mut body);
+    Some(body)
+}
+
+pub fn clamp_text(text: &mut String) {
+    truncate_chars(text, MAX_BODY_CHARS);
+}
+
+pub fn headline(text: &str) -> String {
+    let mut line = single_line(text);
+    truncate_chars(&mut line, MAX_HEADLINE_CHARS);
+    line
+}
+
+pub fn single_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub fn truncate_chars(text: &mut String, limit: usize) {
+    if let Some((end, _)) = text.char_indices().nth(limit) {
+        text.replace_range(end.., "…");
+    }
 }
 
 pub fn extracted_text(detail: &ItemDetail) -> Option<&str> {
@@ -103,6 +122,6 @@ pub fn enrichment_errors(detail: &ItemDetail) -> Vec<String> {
     errors
 }
 
-fn present(text: Option<&str>) -> Option<&str> {
+pub fn present(text: Option<&str>) -> Option<&str> {
     text.map(str::trim).filter(|text| !text.is_empty())
 }
