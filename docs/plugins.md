@@ -55,7 +55,7 @@ enabled = ["auth-none", "extractor-web", "classifier-system1", "reading-time"]
 words_per_minute = 200
 ```
 
-- When `enabled` is **omitted**, only the configured auth plugin and `extractor-web` are enabled. Everything else, including the bundled `classifier-system1` and your own plugins, is opt-in.
+- When `enabled` is **omitted**, only the configured auth plugin and `extractor-web` are enabled. Everything else, including the bundled `classifier-system1` and `taxonomy-gardener` and your own plugins, is opt-in.
 - When `enabled` is **present**, it is the complete list. Include the auth plugin, or the server refuses to start.
 - An `enabled` entry that matches no discovered plugin is silently ignored. Check `GET /v1/plugins`, which lists every discovered plugin with its `enabled` flag, hooks, and permissions.
 - Keys under `[plugins.config.<id>]` must exist in that plugin's `config_schema`.
@@ -94,7 +94,7 @@ words_per_minute = 200
 
 Unknown top-level fields are ignored, so check spelling: a misspelled `permissions` grants nothing and reports nothing.
 
-Hooks have two permission requirements, checked at load: `auth.resolve` needs `auth.provide`, and `item.extract` or `item.classify` needs `items.enrich`.
+Hooks have two permission requirements, checked at load: `auth.resolve` needs `auth.provide`, and `item.extract` or `item.classify` needs `items.enrich`. A `client` plugin that declares `plugin.action` is rejected.
 
 ### Priority
 
@@ -104,6 +104,7 @@ Priority sets the order in which plugins run within a hook and which plugin wins
 |---|---|
 | `auth-none`, `auth-token` | 10 |
 | `classifier-system1` | 50 |
+| `taxonomy-gardener` | 60 |
 | `extractor-web` | 80 |
 | Unspecified | 100 |
 
@@ -126,19 +127,22 @@ Matching ignores case and port. Patterns are bare hosts, so an entry with a sche
   "endpoint": { "type": "string", "required": true },
   "limit": { "type": "number", "default": 10 },
   "dry_run": { "type": "boolean", "default": false },
-  "labels": { "type": "string_array", "default": ["inbox"] }
+  "labels": { "type": "string_array", "default": ["inbox"] },
+  "aliases": { "type": "object", "default": {} }
 }
 ```
 
 | Property | Meaning |
 |---|---|
-| `type` | `string`, `number`, `boolean`, or `string_array` |
+| `type` | `string`, `number`, `boolean`, `string_array`, or `object` |
 | `default` | Used when `mimir.toml` does not set the key. Must match `type` |
 | `required` | Defaults to `false`. With no configured value and no `default`, loading fails |
 
+An `object` value is a TOML table. Only the outer type is checked, so validate its contents in the plugin.
+
 Resolved values are available as `mimir.config.<key>`. An optional key with neither a value nor a default is `nil`. For an enabled plugin, an unknown key, a wrong type, or a missing required key stops the server from starting. Disabled plugins are not config-checked.
 
-Prefer not to put secrets in config. Store the *name* of an environment variable, as `auth-token` does with `token_env`, and read it with `mimir.env.get`. `classifier-system1` also accepts a literal `api_key`, because `mimir ai configure` and the desktop settings form write it to a `mimir.toml` that only its owner can read.
+Prefer not to put secrets in config. Store the *name* of an environment variable, as `auth-token` does with `token_env`, and read it with `mimir.env.get`. `classifier-system1` and `taxonomy-gardener` also accept a literal `api_key`, because `mimir ai configure`, `mimir garden configure`, and the desktop settings forms write it to a `mimir.toml` that only its owner can read.
 
 ## 3. Hook Lifecycle & Contracts
 
@@ -162,6 +166,7 @@ A hook runs only if it is **both** listed in the manifest and present in the tab
 | `item.classify` | Background stage 2 | 30 s | `EnrichmentOutput` or `nil` | Recorded and retried |
 | `item.post` | Background stage 3 | 30 s | `EnrichmentOutput` or `nil` | Recorded and retried |
 | `item.deleted` | After an item is deleted | 30 s | Ignored | Logged only |
+| `plugin.action` | On `POST /v1/plugins/{id}/actions/{action}` | 90 s | Any JSON value or `nil` | HTTP 500 |
 
 The `ui.commands` and `ui.preview` hooks run only in Mimir Desktop. See [section 7](#7-client-plugins-mimir-desktop).
 
@@ -171,7 +176,7 @@ Every invocation creates a fresh VM and runs the entry script again, and that ti
 
 - Globals and upvalues do not survive between calls. Persist state with `mimir.kv`.
 - Top-level code also runs once at startup to validate the plugin, under the 200 ms limit. Keep it to constants and function definitions.
-- `mimir.kv`, `mimir.http`, `mimir.html`, `mimir.image`, and `mimir.blobs` are asynchronous. Call them like normal functions from inside a hook. They fail at the top level of the script and do not work inside coroutines you create yourself. `pcall` around them works.
+- `mimir.kv`, `mimir.http`, `mimir.html`, `mimir.image`, `mimir.blobs`, and `mimir.items` are asynchronous. Call them like normal functions from inside a hook. They fail at the top level of the script and do not work inside coroutines you create yourself. `pcall` around them works.
 
 Absent optional fields are `nil`, not a null value. The exception is a JSON `null` nested inside `data`, a stored KV value, or the result of `mimir.json.decode`, which arrives as a non-`nil` userdata sentinel. Check `type(value) == "string"` there rather than `value ~= nil`.
 
@@ -194,7 +199,7 @@ type Actor = {
 - Header names are lowercase, repeated headers are joined with `", "`, and headers that are not plain visible text are omitted. `path` has no query string.
 - `Actor.id` becomes the `owner_id` for all data the request touches.
 - `nil` gives HTTP 401. An error, timeout, or malformed actor gives HTTP 500.
-- There is no owner yet, so `mimir.kv` and `mimir.blobs` raise an error here.
+- There is no owner yet, so `mimir.kv`, `mimir.blobs`, and `mimir.items` raise an error here.
 - Compare secrets with `mimir.crypto.constant_time_eq`, never `==`.
 
 ### `item.ingest.before`
@@ -350,6 +355,55 @@ type DeletedPayload = {
 
 Runs in the background after a soft or hard delete, once and without retries. The item is already gone: `mimir.blobs.read` returns `nil` for its blobs and `mimir.blobs.write` raises an error. Use this hook to clean up `mimir.kv` keys or external copies.
 
+### `plugin.action`
+
+```lua
+type PluginActionContext = {
+	action: string,
+	input: any?,
+	collections: { CollectionSummary },
+}
+```
+
+Runs when a client calls `POST /v1/plugins/{id}/actions/{action}`. Use it for work the user starts, such as a report over the whole vault. The client waits for the result.
+
+This example needs `"hooks": ["plugin.action"]` and `"permissions": ["items.read"]` in the manifest of a plugin with the id `librarian`:
+
+```lua
+return {
+	["plugin.action"] = function(ctx)
+		if ctx.action ~= "count" then
+			error(`unknown action {ctx.action}`)
+		end
+		local count = 0
+		local cursor = nil
+		repeat
+			local page = mimir.items.search({ q = ctx.input and ctx.input.q, limit = 100, cursor = cursor })
+			count += #page.items
+			cursor = page.next_cursor
+		until cursor == nil
+		return { count = count }
+	end,
+}
+```
+
+```bash
+curl -s http://127.0.0.1:7420/v1/plugins/librarian/actions/count \
+  -H 'content-type: application/json' \
+  -d '{"input": {"q": "tag:rust"}}'
+```
+
+```json
+{ "plugin_id": "librarian", "action": "count", "result": { "count": 12 } }
+```
+
+- `action` is the decoded path segment. The host does not know which actions a plugin supports, so raise an error for unknown names.
+- `input` is the `input` field of the request body. It is `nil` when the body is empty, or when the field is missing or `null`. Validate it, because it comes from the client.
+- `collections` lists all collections of the calling user.
+- The returned value becomes `result`, and `nil` becomes `null`. An empty table becomes `{}`, so return `mimir.json.decode("[]")` where the client needs an empty array.
+- A blank action or an invalid body gives HTTP 400. A plugin that is unknown, disabled, or does not declare the hook gives HTTP 404. An error, timeout, or missing permission gives HTTP 500 with code `plugin_error` and the error text. Nothing is retried.
+- There is no current item, so `mimir.blobs.write` raises an error.
+
 ## 4. Permissions & Sandbox Model
 
 ### Permissions
@@ -364,7 +418,7 @@ Runs in the background after a soft or hard delete, once and without retries. Th
 | `network.local` | `mimir.http.*` to public, loopback, and private addresses |
 | `blobs.read` | `mimir.blobs.read` |
 | `blobs.write` | `mimir.blobs.write` |
-| `items.read` | Declarative: states that the plugin reads item context. Not enforced, since pipeline hooks always receive `ctx` |
+| `items.read` | `mimir.items.*`. Pipeline hooks receive `ctx` without it |
 | `items.write` | Reserved: no host function uses it yet |
 | `ui.commands`, `ui.preview` | Required to run the [client hook](#7-client-plugins-mimir-desktop) of the same name. No effect in `mimir-server` |
 | `ui.slot`, `clipboard.read`, `clipboard.write` | Reserved: no hook or host function uses them yet |
@@ -380,6 +434,7 @@ Permissions are checked when a function is called. Without `pcall`, a missing pe
 | VM memory per invocation | 32 MiB, including HTTP bodies, blob bytes, and their JSON or base64 copies held as strings |
 | Startup load, `auth.resolve`, `item.ingest.before`, `ui.commands`, `ui.preview` | 200 ms wall clock, including all host calls |
 | `item.extract`, `item.classify`, `item.post`, `item.deleted` | 30 s wall clock, including all host calls |
+| `plugin.action` | 90 s wall clock, including all host calls |
 
 These are not configurable in `mimir.toml`. Running past a limit fails the hook, and `pcall` cannot be used to keep running after a timeout.
 
@@ -410,16 +465,17 @@ Redirects to another origin drop the `Authorization`, `Cookie`, and `Proxy-Autho
 
 ### Host-bound scope
 
-The host fixes `owner_id` and `item_id` for each invocation, and no API accepts them as arguments.
+The host fixes `owner_id` and the current item for each invocation. No API accepts an owner as an argument, and `mimir.blobs.write` always writes to the current item.
 
-| Hook | `mimir.kv` | `mimir.blobs.read` | `mimir.blobs.write` |
-|---|---|---|---|
-| `auth.resolve` | Error | Error | Error |
-| `item.ingest.before` | Owner | Owner | Error |
-| `item.extract`, `item.classify`, `item.post` | Owner | Owner | Current item |
-| `item.deleted` | Owner | Owner | Error |
+| Hook | `mimir.kv` | `mimir.items` | `mimir.blobs.read` | `mimir.blobs.write` |
+|---|---|---|---|---|
+| `auth.resolve` | Error | Error | Error | Error |
+| `item.ingest.before` | Owner | Owner | Owner | Error |
+| `item.extract`, `item.classify`, `item.post` | Owner | Owner | Owner | Current item |
+| `item.deleted` | Owner | Owner | Owner | Error |
+| `plugin.action` | Calling user | Calling user | Calling user | Error |
 
-KV data is separate for each plugin and owner. Blob reads can reach any of the owner's blobs, not only those of the current item, and never another owner's.
+KV data is separate for each plugin and owner. Item and blob reads can reach everything the owner has, not only the current item, and never another owner's data.
 
 ## 5. Host API Reference (`mimir` global)
 
@@ -515,7 +571,7 @@ Requires `network` or `network.local`. See [network access](#network-access).
 
 - **Any HTTP status is a normal return, including 404 and 500.** Check `response.status`. Only transport, policy, and limit failures raise errors.
 - `method` defaults to `GET` and may be `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, or `OPTIONS`.
-- `timeout_ms` defaults to and is capped at 15000, and never exceeds the hook's remaining time.
+- `timeout_ms` is capped at 15000, or at 90000 in `plugin.action`. It defaults to the cap, and never exceeds the hook's remaining time.
 - `max_bytes` defaults to and is capped at 10485760 (10 MiB). A larger body raises an error; it is not truncated.
 - `response.url` is the final URL after redirects. Response header names are lowercase, and repeated headers are joined with `", "`.
 - `Host`, `Connection`, `Content-Length`, `TE`, `Trailer`, `Transfer-Encoding`, and `Upgrade` are managed by the host, and setting one raises an error.
@@ -642,6 +698,36 @@ local preview = mimir.blobs.write({
 })
 ```
 
+### `mimir.items`
+
+```lua
+mimir.items.search(options: ItemsSearchOptions?) -> ItemsPage
+mimir.items.get(id: string) -> ItemDetail?
+
+type ItemsSearchOptions = {
+	q: string?,
+	limit: number?,
+	cursor: string?,
+}
+
+type ItemsPage = {
+	items: { ItemSummary },
+	next_cursor: string?,
+}
+
+type ItemDetail = ItemSummary & {
+	blobs: { BlobSummary },
+	enrichments: { EnrichmentRecord },
+}
+```
+
+Requires `items.read` and an owner scope. Deleted items are never returned.
+
+- `q` uses the same [search grammar](architecture.md#structured-search-query-grammar) as `GET /v1/items`. Without it, `search` lists all items, newest first.
+- `limit` defaults to 50 and is clamped to 1–100. Pass `next_cursor` back as `cursor` to read the next page. It is `nil` on the last page.
+- `get` returns `nil` if the item is missing or belongs to another owner.
+- Items count toward the 32 MiB limit, so keep only the fields you need when you read many pages.
+
 ### Calling AI models
 
 There is no AI function in the host. A plugin that calls a model builds the provider's request itself with `mimir.json`, `mimir.base64`, and `mimir.http`, so a new provider or wire format never needs a change to Mimir.
@@ -656,12 +742,28 @@ There is no AI function in the host. A plugin that calls a model builds the prov
 
 - `base_url` includes the version prefix, such as `https://api.typesafe.ai/v1`, `https://generativelanguage.googleapis.com/v1beta`, or `http://localhost:11434/v1`. A `base_url` that already ends with the request path is used as is.
 - `api_key` is used when it is set. Otherwise the key is read from the environment variable named by `api_key_env`, and an unset or blank variable is an error. With neither, no key is sent.
-- `timeout_ms` is capped at 15000, like every `mimir.http` request.
+- `timeout_ms` is capped at 15000, like every `mimir.http` request in an item hook.
 - If the server answers an image with HTTP 400, 415, or 422, the plugin asks again with text only.
 - Each default tag has its own true and false descriptions, which separate the subject of an item from the app or website it was captured in. Tags you add get a general description.
+- `tag_descriptions` replaces or adds tag descriptions without editing the plugin. Keys are tags in lowercase. A missing or blank field keeps the default text. An entry only describes a tag, so also list new tags in `tags`.
+
+  ```toml
+  [plugins.config.classifier-system1.tag_descriptions.gardening]
+  true_description = "The subject matter is growing plants or caring for a garden"
+  false_description = "The item merely shows plants or mentions a garden in passing"
+  ```
+
 - A tag is kept when its probability reaches `tag_threshold`, which is 0.8 by default. Set `categories`, `tags`, and `tag_threshold` with `mimir ai configure` or in the launcher's settings.
 
 To add a protocol, copy the plugin directory to `~/.config/mimir/plugins`, keep its `id`, and add an entry to the `PROTOCOLS` table in `init.luau`. Then select it with `mimir ai configure --protocol <name>` or the **Protocol** field in the launcher's settings.
+
+[`taxonomy-gardener`](../plugins/taxonomy-gardener/init.luau) is the example of a slower model that writes text. It runs only on demand, as a `plugin.action` hook, and never changes anything itself:
+
+- `POST /v1/plugins/taxonomy-gardener/actions/propose` sends the latest `max_items` items (1 to 100, 40 by default) to `POST <base_url>/chat/completions` in JSON mode. Any OpenAI-compatible server works.
+- The optional input is `{ categories, tags, tag_descriptions }`, the current settings of `classifier-system1`. A plugin cannot read another plugin's config, so the caller passes them.
+- The result holds `analyzed_count`, `untagged_count`, `model`, and three lists: `new_tags`, `improved_tags`, and `new_collections`. The plugin drops suggestions that repeat an existing name, and item IDs that were not in the batch. An empty vault returns empty lists without a request.
+- `mimir garden run` and the launcher (Ctrl+Shift+G) show the result and apply what you accept. Accepted tags go into `tags` and `tag_descriptions` of `classifier-system1`, so the next classification uses them.
+- `api_key` and `api_key_env` work as in `classifier-system1`. `timeout_ms` is 60000 by default.
 
 When you write your own:
 
@@ -888,5 +990,5 @@ return {
 ### Differences from server plugins
 
 - Both hooks have a 200 ms limit, including any `mimir.http` call. An error is logged, and the plugin contributes nothing to that view.
-- `mimir.kv` and `mimir.blobs` raise an error, even with the permission.
+- `mimir.kv`, `mimir.blobs`, and `mimir.items` raise an error, even with the permission.
 - `mimir.env` reads the environment of the desktop app, not the server.

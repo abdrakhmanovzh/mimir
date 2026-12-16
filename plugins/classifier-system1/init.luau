@@ -264,14 +264,29 @@ local function choice_question(instructions, labels, descriptions, noun)
 	return { type = "choice", instructions = instructions, criteria = criteria }
 end
 
+local function description_field(descriptions, field)
+	local value = type(descriptions) == "table" and descriptions[field]
+	return if type(value) == "string" then non_empty(value) else nil
+end
+
+local function tag_criteria(tag)
+	local custom = mimir.config.tag_descriptions[tag]
+	local fallback = TAG_DESCRIPTIONS[tag]
+		or {
+			true_description = `The core topic or purpose of the saved content itself is about "{tag}"`,
+			false_description = `"{tag}" is unrelated, only mentioned in passing, or only describes the container/platform (such as a browser or screenshot frame)`,
+		}
+	return {
+		true_description = description_field(custom, "true_description") or fallback.true_description,
+		false_description = description_field(custom, "false_description") or fallback.false_description,
+	}
+end
+
 local function tag_question(tag)
 	return {
 		type = "noul",
 		instructions = `Is "{tag}" a main subject of this saved item's content (ignoring the app, browser, or website UI it was captured from)?`,
-		criteria = TAG_DESCRIPTIONS[tag] or {
-			true_description = `The core topic or purpose of the saved content itself is about "{tag}"`,
-			false_description = `"{tag}" is unrelated, only mentioned in passing, or only describes the container/platform (such as a browser or screenshot frame)`,
-		},
+		criteria = tag_criteria(tag),
 	}
 end
 

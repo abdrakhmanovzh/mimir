@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use mimir_plugin_rt::{
-    AuthRequest, DefaultHostBridge, HookContext, HostBridge, IngestDraft, PluginError,
-    PluginRegistry, PluginResult, RuntimeConfig, generate_luau_sdk,
+    AuthRequest, DefaultHostBridge, HookContext, HostBridge, IngestDraft, PluginActionContext,
+    PluginError, PluginRegistry, PluginResult, PluginTarget, RuntimeConfig, generate_luau_sdk,
 };
 use mimir_protocol::{Actor, ActorRole, ItemStatus, ItemSummary, JobStage, Visibility};
 use mlua::Lua;
@@ -602,4 +602,165 @@ async fn plugin_cannot_spoof_timeout_or_permission_errors() {
         .unwrap_err();
 
     assert!(matches!(err, PluginError::Runtime { .. }));
+}
+
+fn action_manifest(target: &str, hooks: &[&str]) -> String {
+    json!({
+        "id": "actor",
+        "name": "Actor",
+        "version": "0.1.0",
+        "target": target,
+        "hooks": hooks,
+        "permissions": ["kv"],
+        "config_schema": { "labels": { "type": "object", "default": {} } },
+    })
+    .to_string()
+}
+
+fn action_context(action: &str, input: Value) -> PluginActionContext {
+    PluginActionContext {
+        action: action.into(),
+        input,
+        collections: vec![],
+    }
+}
+
+#[tokio::test]
+async fn plugin_action_runs_in_the_owner_scope_and_returns_json() {
+    let dir = tempdir().unwrap();
+    write_plugin(
+        dir.path(),
+        "actor",
+        &action_manifest("server", &["plugin.action"]),
+        r#"return {
+            ["plugin.action"] = function(ctx)
+                if ctx.action == "noop" then
+                    return nil
+                end
+                mimir.kv.set("last_action", ctx.action)
+                return {
+                    action = ctx.action,
+                    input = ctx.input,
+                    has_input = ctx.input ~= nil,
+                    collections = ctx.collections,
+                    label = mimir.config.labels.rust.title,
+                }
+            end
+        }"#,
+    );
+    let labels = Map::from_iter([("labels".to_string(), json!({ "rust": { "title": "Rust" } }))]);
+    let host = Arc::new(MockHost::with_env(&[]));
+    let registry = PluginRegistry::load(
+        RuntimeConfig {
+            plugin_dirs: vec![dir.path().to_path_buf()],
+            plugin_configs: BTreeMap::from([("actor".to_string(), labels)]),
+            ..RuntimeConfig::default()
+        },
+        Arc::clone(&host) as Arc<dyn HostBridge>,
+    )
+    .unwrap();
+
+    let input = json!({ "ids": [1, 2], "nested": { "flag": true } });
+    let with_input = registry
+        .run_action_hook("actor", "alice", &action_context("echo", input.clone()))
+        .await
+        .unwrap();
+    let without_input = registry
+        .run_action_hook("actor", "alice", &action_context("echo", Value::Null))
+        .await
+        .unwrap();
+    let nothing = registry
+        .run_action_hook("actor", "alice", &action_context("noop", Value::Null))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        with_input,
+        json!({
+            "action": "echo",
+            "input": input,
+            "has_input": true,
+            "collections": [],
+            "label": "Rust",
+        })
+    );
+    assert_eq!(without_input["has_input"], json!(false));
+    assert_eq!(nothing, Value::Null);
+    assert_eq!(
+        host.kv_get("actor", "alice", "last_action").await.unwrap(),
+        Some(json!("echo"))
+    );
+}
+
+#[tokio::test]
+async fn plugin_action_is_rejected_for_client_manifests_and_undeclared_hooks() {
+    let load = |target: &str, hooks: &[&str], host_target: PluginTarget| {
+        let dir = tempdir().unwrap();
+        write_plugin(
+            dir.path(),
+            "actor",
+            &action_manifest(target, hooks),
+            "return {}",
+        );
+        PluginRegistry::load(
+            RuntimeConfig {
+                plugin_dirs: vec![dir.path().to_path_buf()],
+                target: host_target,
+                ..RuntimeConfig::default()
+            },
+            Arc::new(DefaultHostBridge),
+        )
+    };
+
+    assert!(matches!(
+        load("client", &["plugin.action"], PluginTarget::Client),
+        Err(PluginError::Manifest { .. })
+    ));
+    assert!(load("both", &["plugin.action"], PluginTarget::Server).is_ok());
+    let undeclared = load("server", &[], PluginTarget::Server).unwrap();
+    let context = action_context("echo", Value::Null);
+    assert!(matches!(
+        undeclared.run_action_hook("actor", "alice", &context).await,
+        Err(PluginError::Manifest { .. })
+    ));
+    assert!(matches!(
+        undeclared.run_action_hook("ghost", "alice", &context).await,
+        Err(PluginError::NotFound(_))
+    ));
+}
+
+#[test]
+fn object_config_fields_accept_only_json_objects() {
+    let dir = tempdir().unwrap();
+    write_plugin(
+        dir.path(),
+        "actor",
+        &action_manifest("server", &[]),
+        "return {}",
+    );
+    let load_with = |labels: Value| {
+        let config = Map::from_iter([("labels".to_string(), labels)]);
+        PluginRegistry::load(
+            RuntimeConfig {
+                plugin_dirs: vec![dir.path().to_path_buf()],
+                plugin_configs: BTreeMap::from([("actor".to_string(), config)]),
+                ..RuntimeConfig::default()
+            },
+            Arc::new(DefaultHostBridge),
+        )
+        .map(drop)
+    };
+
+    for accepted in [json!({}), json!({ "rust": { "title": "Rust" } })] {
+        assert!(load_with(accepted.clone()).is_ok(), "{accepted}");
+    }
+    for rejected in [json!(null), json!([]), json!("rust"), json!(1), json!(true)] {
+        assert!(
+            matches!(
+                load_with(rejected.clone()),
+                Err(PluginError::Manifest { .. })
+            ),
+            "{rejected}"
+        );
+    }
 }

@@ -16,5 +16,6 @@ pub fn bundled_plugins() -> Vec<EmbeddedPlugin> {
         bundled!("auth-token"),
         bundled!("extractor-web"),
         bundled!("classifier-system1"),
+        bundled!("taxonomy-gardener"),
     ]
 }

@@ -15,9 +15,13 @@ use tokio::time::{Instant, sleep_until};
 use super::actions::copy_primary;
 use super::blob_cache::{BlobCache, CachedBlob};
 use super::live::{LiveUpdate, follow_events};
-use super::{ConnectionStatus, Loadable, Message, RecallCommand, RecallState, Reply, Toast, Tone};
+use super::{
+    ConnectionStatus, GardenRequest, Loadable, Message, RecallCommand, RecallState, Reply, Toast,
+    Tone,
+};
 use crate::capture::Capture;
 use crate::error::DesktopResult;
+use crate::garden;
 use crate::plugins::ClientPlugins;
 
 const PAGE_SIZE: u32 = 50;
@@ -91,6 +95,7 @@ impl RecallDriver {
                     Some(Message::Update { item_id, request, reply }) => {
                         controller.update_item(item_id, request, reply);
                     }
+                    Some(Message::Garden(request)) => controller.garden(request),
                     None => break,
                 },
                 Some(update) = live.recv() => controller.apply_live(update),
@@ -137,6 +142,11 @@ enum Outcome {
         item_id: String,
         result: ClientResult<()>,
     },
+    CollectionsCreated {
+        result: ClientResult<usize>,
+        reply: Reply<usize>,
+    },
+    Answered,
     Notify(DesktopResult<&'static str>),
 }
 
@@ -435,6 +445,34 @@ impl Controller {
         });
     }
 
+    fn garden(&mut self, request: GardenRequest) {
+        let client = self.client.clone();
+        match request {
+            GardenRequest::Propose {
+                taxonomy,
+                mut reply,
+            } => self.tasks.spawn(async move {
+                let proposed = tokio::select! {
+                    proposed = garden::propose(&client, &taxonomy) => Some(proposed),
+                    () = reply.closed() => None,
+                };
+                if let Some(proposed) = proposed {
+                    respond(reply, proposed);
+                }
+                Outcome::Answered
+            }),
+            GardenRequest::CreateCollections { names, reply } => self.tasks.spawn(async move {
+                let result = garden::create_collections(&client, &names).await;
+                Outcome::CollectionsCreated { result, reply }
+            }),
+            GardenRequest::Reprocess { item_ids, reply } => self.tasks.spawn(async move {
+                let queued = garden::reprocess_items(&client, &item_ids).await;
+                respond(reply, queued.map_err(Into::into));
+                Outcome::Answered
+            }),
+        };
+    }
+
     fn copy_selected(&mut self) {
         let Some(item_id) = self.selected_id() else {
             return;
@@ -563,6 +601,10 @@ impl Controller {
                 Ok(()) => self.remove_item(&item_id),
                 Err(err) => self.notify(Toast::new(Tone::Error, err.to_string())),
             },
+            Ok(Outcome::CollectionsCreated { result, reply }) => {
+                self.load_collections();
+                respond(reply, result.map_err(Into::into));
+            }
             Ok(Outcome::Notify(outcome)) => self.notify(match outcome {
                 Ok(message) => Toast::new(Tone::Success, message),
                 Err(err) => Toast::new(Tone::Error, err.to_string()),
@@ -767,7 +809,7 @@ fn is_running(task: Option<&AbortHandle>) -> bool {
     task.is_some_and(|task| !task.is_finished())
 }
 
-fn respond(reply: Reply, outcome: DesktopResult<()>) {
+fn respond<T>(reply: Reply<T>, outcome: DesktopResult<T>) {
     if let Err(Err(err)) = reply.send(outcome) {
         tracing::error!(error = %err, "a request failed after its requester left");
     }

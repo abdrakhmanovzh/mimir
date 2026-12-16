@@ -7,10 +7,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 use mimir_plugin_rt::{
-    BlobData, BlobWriteRequest, DefaultHostBridge, HookContext, HostBridge, PluginError,
-    PluginRegistry, PluginResult, RuntimeConfig,
+    BlobData, BlobWriteRequest, DefaultHostBridge, HookContext, HostBridge, ItemsSearchRequest,
+    PluginActionContext, PluginError, PluginRegistry, PluginResult, RuntimeConfig,
 };
-use mimir_protocol::{BlobRole, BlobSummary, ItemStatus, ItemSummary, JobStage, Visibility};
+use mimir_protocol::{
+    BlobRole, BlobSummary, ItemDetail, ItemStatus, ItemSummary, JobStage, Page, Visibility,
+};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -267,6 +269,40 @@ impl HostBridge for BlobHost {
     }
 }
 
+#[derive(Default)]
+struct ItemsHost {
+    searches: Mutex<Vec<(String, ItemsSearchRequest)>>,
+}
+
+#[async_trait]
+impl HostBridge for ItemsHost {
+    async fn items_search(
+        &self,
+        owner_id: &str,
+        req: ItemsSearchRequest,
+    ) -> PluginResult<Page<ItemSummary>> {
+        let is_last = req.cursor.is_some();
+        self.searches
+            .lock()
+            .unwrap()
+            .push((owner_id.to_string(), req));
+        Ok(Page {
+            items: vec![hook_context().item],
+            next_cursor: (!is_last).then(|| "next".to_string()),
+        })
+    }
+
+    async fn items_get(&self, owner_id: &str, item_id: &str) -> PluginResult<Option<ItemDetail>> {
+        let summary = hook_context().item;
+        let is_found = summary.owner_id == owner_id && summary.id == item_id;
+        Ok(is_found.then_some(ItemDetail {
+            summary,
+            blobs: vec![],
+            enrichments: vec![],
+        }))
+    }
+}
+
 fn denied_permission(result: PluginResult<Value>) -> String {
     match result {
         Err(PluginError::PermissionDenied { permission, .. }) => permission,
@@ -282,7 +318,7 @@ fn runtime_message(result: PluginResult<Value>) -> String {
 }
 
 #[tokio::test]
-async fn permissions_gate_network_and_blob_apis() {
+async fn permissions_gate_network_blob_and_item_apis() {
     let net_get = Probe::default()
         .run(r#"mimir.http.get("https://example.com")"#)
         .await;
@@ -306,6 +342,66 @@ async fn permissions_gate_network_and_blob_apis() {
     assert_eq!(denied_permission(net_req), "network");
     assert_eq!(denied_permission(blob_read), "blobs.read");
     assert_eq!(denied_permission(blob_write), "blobs.write");
+    for call in ["mimir.items.search()", r#"mimir.items.get("item-1")"#] {
+        let denied = Probe {
+            permissions: &["items.write"],
+            host: Arc::new(ItemsHost::default()),
+            ..Probe::default()
+        }
+        .run(call)
+        .await;
+        assert_eq!(denied_permission(denied), "items.read", "{call}");
+    }
+}
+
+#[tokio::test]
+async fn items_search_and_get_are_bound_to_the_owner_and_clamp_the_limit() {
+    let host = Arc::new(ItemsHost::default());
+    let data = Probe {
+        permissions: &["items.read"],
+        host: Arc::clone(&host) as Arc<dyn HostBridge>,
+        ..Probe::default()
+    }
+    .run(
+        r#"local first = mimir.items.search()
+        local last = mimir.items.search({ q = "tag:rust", limit = 500, cursor = first.next_cursor })
+        mimir.items.search({ limit = 0 })
+        local item = mimir.items.get("item-1")
+        return { data = {
+            ids = { first.items[1].id, last.items[1].id },
+            is_last = last.next_cursor == nil,
+            item = { id = item.id, enrichments = item.enrichments },
+            is_missing = mimir.items.get("item-2") == nil,
+        } }"#,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        data,
+        json!({
+            "ids": ["item-1", "item-1"],
+            "is_last": true,
+            "item": { "id": "item-1", "enrichments": [] },
+            "is_missing": true,
+        })
+    );
+    let search = |query: &str, limit: u32, cursor: Option<&str>| {
+        let request = ItemsSearchRequest {
+            query: query.to_string(),
+            limit,
+            cursor: cursor.map(str::to_string),
+        };
+        ("alice".to_string(), request)
+    };
+    assert_eq!(
+        *host.searches.lock().unwrap(),
+        [
+            search("", 50, None),
+            search("tag:rust", 100, Some("next")),
+            search("", 1, None),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -632,6 +728,55 @@ async fn http_enforces_response_size_limits_and_timeouts() {
     .await
     .unwrap();
     assert_eq!(timed_out, json!({ "ok": false, "timed_out": true }));
+}
+
+#[tokio::test]
+async fn plugin_actions_may_wait_longer_for_http_than_item_hooks() {
+    let stalled = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = tempdir().unwrap();
+    let plugin_dir = dir.path().join(PLUGIN_ID);
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    let manifest = json!({
+        "id": PLUGIN_ID,
+        "name": "Probe",
+        "version": "0.1.0",
+        "target": "server",
+        "hooks": ["plugin.action"],
+        "permissions": ["network.local"],
+    });
+    std::fs::write(plugin_dir.join("mimir-plugin.json"), manifest.to_string()).unwrap();
+    std::fs::write(
+        plugin_dir.join("init.luau"),
+        format!(
+            r#"return {{ ["plugin.action"] = function(ctx)
+                local _, err = pcall(mimir.http.get, "http://{}/", {{ timeout_ms = ctx.input }})
+                return string.match(tostring(err), "timed out after %d+ ms")
+            end }}"#,
+            stalled.local_addr().unwrap()
+        ),
+    )
+    .unwrap();
+    let registry = PluginRegistry::load(
+        RuntimeConfig {
+            plugin_dirs: vec![dir.path().to_path_buf()],
+            async_timeout: Duration::from_millis(10),
+            http_timeout: Duration::from_millis(10),
+            ..RuntimeConfig::default()
+        },
+        Arc::new(DefaultHostBridge),
+    )
+    .unwrap();
+
+    let context = PluginActionContext {
+        action: "wait".into(),
+        input: json!(60),
+        collections: vec![],
+    };
+    let waited = registry
+        .run_action_hook(PLUGIN_ID, "alice", &context)
+        .await
+        .unwrap();
+    assert_eq!(waited, json!("timed out after 60 ms"));
 }
 
 #[tokio::test]

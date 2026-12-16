@@ -15,14 +15,16 @@ use thiserror::Error;
 
 use crate::bindings::{
     HookScope, build_base64_table, build_blobs_table, build_html_table, build_http_table,
-    build_image_table, build_json_table,
+    build_image_table, build_items_table, build_json_table,
 };
 use crate::client_ui::{
     ClientCommand, ClientCommandsContext, ClientPreviewOutput, PluginCommand, PluginPreview,
     validate_commands,
 };
 use crate::error::{PluginError, PluginResult};
-use crate::host::{AuthRequest, EnrichmentOutput, HookContext, HostBridge, IngestDraft};
+use crate::host::{
+    AuthRequest, EnrichmentOutput, HookContext, HostBridge, IngestDraft, PluginActionContext,
+};
 use crate::manifest::{
     EmbeddedPlugin, HookName, LoadedManifest, MANIFEST_FILENAME, Permission, PluginTarget,
 };
@@ -30,6 +32,7 @@ use crate::manifest::{
 const DEFAULT_MEMORY_LIMIT: usize = 32 * 1024 * 1024;
 const DEFAULT_SYNC_TIMEOUT: Duration = Duration::from_millis(200);
 const DEFAULT_ASYNC_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_ACTION_TIMEOUT: Duration = Duration::from_secs(90);
 const DEFAULT_HTTP_MAX_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_HTTP_MAX_REDIRECTS: usize = 5;
@@ -60,6 +63,7 @@ pub struct RuntimeConfig {
     pub plugin_configs: BTreeMap<String, Map<String, Value>>,
     pub sync_timeout: Duration,
     pub async_timeout: Duration,
+    pub action_timeout: Duration,
     pub memory_limit_bytes: usize,
     pub http_max_response_bytes: usize,
     pub http_timeout: Duration,
@@ -76,6 +80,7 @@ impl Default for RuntimeConfig {
             plugin_configs: BTreeMap::new(),
             sync_timeout: DEFAULT_SYNC_TIMEOUT,
             async_timeout: DEFAULT_ASYNC_TIMEOUT,
+            action_timeout: DEFAULT_ACTION_TIMEOUT,
             memory_limit_bytes: DEFAULT_MEMORY_LIMIT,
             http_max_response_bytes: DEFAULT_HTTP_MAX_RESPONSE_BYTES,
             http_timeout: DEFAULT_HTTP_TIMEOUT,
@@ -229,6 +234,7 @@ impl PluginRegistry {
                 owner_id: None,
                 item_id: None,
                 deadline: Instant::now() + self.config.sync_timeout,
+                http_timeout: self.config.http_timeout,
             },
             request,
         )
@@ -248,6 +254,7 @@ impl PluginRegistry {
                         owner_id: Some(&expected_owner),
                         item_id: None,
                         deadline: Instant::now() + self.config.sync_timeout,
+                        http_timeout: self.config.http_timeout,
                     },
                     &draft,
                 )
@@ -289,10 +296,41 @@ impl PluginRegistry {
                 owner_id: Some(&ctx.item.owner_id),
                 item_id: Some(&ctx.item.id),
                 deadline: Instant::now() + self.config.async_timeout,
+                http_timeout: self.config.http_timeout,
             },
             ctx,
         )
         .await
+    }
+
+    pub async fn run_action_hook(
+        &self,
+        plugin_id: &str,
+        owner_id: &str,
+        ctx: &PluginActionContext,
+    ) -> PluginResult<Value> {
+        let plugin = self.get_enabled_plugin(plugin_id)?;
+        if !plugin.loaded.has_hook(HookName::PluginAction) {
+            return Err(PluginError::Manifest {
+                plugin: plugin_id.to_string(),
+                message: "plugin does not declare plugin.action hook".to_string(),
+            });
+        }
+
+        let result: Option<Value> = self
+            .invoke_hook(
+                plugin,
+                HookName::PluginAction,
+                HookScope {
+                    owner_id: Some(owner_id),
+                    item_id: None,
+                    deadline: Instant::now() + self.config.action_timeout,
+                    http_timeout: self.config.action_timeout,
+                },
+                ctx,
+            )
+            .await?;
+        Ok(result.unwrap_or_default())
     }
 
     pub async fn run_deleted_hooks(
@@ -318,6 +356,7 @@ impl PluginRegistry {
                         owner_id: Some(owner_id),
                         item_id: None,
                         deadline: Instant::now() + self.config.async_timeout,
+                        http_timeout: self.config.http_timeout,
                     },
                     &payload,
                 )
@@ -426,6 +465,7 @@ impl PluginRegistry {
             owner_id: item.map(|item| item.summary.owner_id.as_str()),
             item_id: item.map(|item| item.summary.id.as_str()),
             deadline: Instant::now() + self.config.sync_timeout,
+            http_timeout: self.config.http_timeout,
         };
         let output: Option<Value> = self.invoke_hook(plugin, hook, scope, arg).await?;
         output
@@ -592,6 +632,7 @@ fn verify_plugin_loads(
         owner_id: None,
         item_id: None,
         deadline: Instant::now() + config.sync_timeout,
+        http_timeout: config.http_timeout,
     };
     let lua = build_sandboxed_vm(plugin, host, config, scope)?;
     let _ = load_hooks_table(&lua, plugin)?;
@@ -690,7 +731,7 @@ fn build_mimir_global(
     )?;
     mimir.set(
         "http",
-        build_http_table(lua, &plugin.loaded, host, config, scope.deadline)?,
+        build_http_table(lua, &plugin.loaded, host, config, scope)?,
     )?;
     mimir.set("json", build_json_table(lua)?)?;
     mimir.set("base64", build_base64_table(lua)?)?;
@@ -699,6 +740,10 @@ fn build_mimir_global(
     mimir.set(
         "blobs",
         build_blobs_table(lua, &plugin.loaded, host, scope)?,
+    )?;
+    mimir.set(
+        "items",
+        build_items_table(lua, &plugin.loaded, host, scope)?,
     )?;
 
     Ok(mimir)

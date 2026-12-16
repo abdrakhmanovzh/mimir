@@ -169,6 +169,41 @@ export type BlobWriteOptions = {
     height: number?,
 }
 
+export type ItemsSearchOptions = {
+    q: string?,
+    limit: number?,
+    cursor: string?,
+}
+
+export type ItemsPage = {
+    items: { ItemSummary },
+    next_cursor: string?,
+}
+
+export type DeletedPayload = {
+    item_id: string,
+    owner_id: string,
+}
+
+export type PluginActionContext = {
+    action: string,
+    input: any?,
+    collections: { CollectionSummary },
+}
+
+export type EnrichmentHook = (ctx: HookContext) -> EnrichmentOutput?
+export type PluginActionHook = (ctx: PluginActionContext) -> any?
+
+export type ServerHooks = {
+    ["auth.resolve"]: ((request: AuthRequest) -> Actor?)?,
+    ["item.ingest.before"]: ((draft: IngestDraft) -> IngestDraft?)?,
+    ["item.extract"]: EnrichmentHook?,
+    ["item.classify"]: EnrichmentHook?,
+    ["item.post"]: EnrichmentHook?,
+    ["item.deleted"]: ((payload: DeletedPayload) -> ())?,
+    ["plugin.action"]: PluginActionHook?,
+}
+
 export type ClientCommandsContext = {
     query: string,
     selected_item: ItemDetail?,
@@ -259,6 +294,10 @@ export type MimirSdk = {
     blobs: {
         read: (blob_id: string) -> BlobData?,
         write: (options: BlobWriteOptions) -> BlobSummary,
+    },
+    items: {
+        search: (options: ItemsSearchOptions?) -> ItemsPage,
+        get: (id: string) -> ItemDetail?,
     },
 }
 

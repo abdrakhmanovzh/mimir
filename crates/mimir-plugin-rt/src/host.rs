@@ -3,13 +3,17 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use mimir_protocol::{
-    BlobRole, BlobSummary, CollectionSummary, EnrichmentRecord, ItemSummary, Visibility,
+    BlobRole, BlobSummary, CollectionSummary, EnrichmentRecord, ItemDetail, ItemSummary, Page,
+    Visibility,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{PluginError, PluginResult};
 use crate::http;
+
+pub const DEFAULT_ITEMS_SEARCH_LIMIT: u32 = 50;
+pub const MAX_ITEMS_SEARCH_LIMIT: u32 = 100;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AuthRequest {
@@ -33,6 +37,15 @@ pub struct HookContext {
     pub item: ItemSummary,
     pub blobs: Vec<BlobSummary>,
     pub enrichments: Vec<EnrichmentRecord>,
+    #[serde(default)]
+    pub collections: Vec<CollectionSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginActionContext {
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub input: Value,
     #[serde(default)]
     pub collections: Vec<CollectionSummary>,
 }
@@ -96,6 +109,13 @@ pub struct BlobWriteRequest {
     pub height: Option<u32>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemsSearchRequest {
+    pub query: String,
+    pub limit: u32,
+    pub cursor: Option<String>,
+}
+
 #[async_trait]
 pub trait HostBridge: Send + Sync {
     fn env_var(&self, name: &str) -> Option<String> {
@@ -153,6 +173,22 @@ pub trait HostBridge: Send + Sync {
     ) -> PluginResult<BlobSummary> {
         Err(PluginError::Host(
             "blob storage is not configured".to_string(),
+        ))
+    }
+
+    async fn items_search(
+        &self,
+        _owner_id: &str,
+        _req: ItemsSearchRequest,
+    ) -> PluginResult<Page<ItemSummary>> {
+        Err(PluginError::Host(
+            "item storage is not configured".to_string(),
+        ))
+    }
+
+    async fn items_get(&self, _owner_id: &str, _item_id: &str) -> PluginResult<Option<ItemDetail>> {
+        Err(PluginError::Host(
+            "item storage is not configured".to_string(),
         ))
     }
 }

@@ -1,5 +1,6 @@
 use mimir_platform::{
     AiClassifierSettings, DEFAULT_AI_BASE_URL, DEFAULT_AI_MODEL, DEFAULT_AI_PROTOCOL,
+    GardenerSettings,
 };
 use url::Url;
 
@@ -54,12 +55,58 @@ pub fn matching_preset(base_url: &str, protocol: &str) -> Option<AiPreset> {
         .find(|preset| preset.base_url == base_url && preset.protocol == protocol.trim())
 }
 
-#[must_use]
-pub fn key_summary(settings: &AiClassifierSettings) -> String {
-    match (&settings.api_key, &settings.api_key_env) {
-        (Some(_), _) => "saved".to_string(),
-        (None, Some(env)) => format!("from ${env}"),
-        (None, None) => "none".to_string(),
+#[derive(Clone, Copy)]
+pub struct SavedKey<'a> {
+    base_url: &'a str,
+    api_key: Option<&'a str>,
+    api_key_env: Option<&'a str>,
+}
+
+impl<'a> From<&'a AiClassifierSettings> for SavedKey<'a> {
+    fn from(settings: &'a AiClassifierSettings) -> Self {
+        Self {
+            base_url: &settings.base_url,
+            api_key: settings.api_key.as_deref(),
+            api_key_env: settings.api_key_env.as_deref(),
+        }
+    }
+}
+
+impl<'a> From<&'a GardenerSettings> for SavedKey<'a> {
+    fn from(settings: &'a GardenerSettings) -> Self {
+        Self {
+            base_url: &settings.base_url,
+            api_key: settings.api_key.as_deref(),
+            api_key_env: settings.api_key_env.as_deref(),
+        }
+    }
+}
+
+impl SavedKey<'_> {
+    #[must_use]
+    pub fn summary(self) -> String {
+        match (self.api_key, self.api_key_env) {
+            (Some(_), _) => "saved".to_string(),
+            (None, Some(env)) => format!("from ${env}"),
+            (None, None) => "none".to_string(),
+        }
+    }
+
+    #[must_use]
+    pub const fn is_missing(self) -> bool {
+        self.api_key.is_none() && self.api_key_env.is_none()
+    }
+
+    #[must_use]
+    pub fn belongs_to(self, base_url: &str) -> bool {
+        is_same_server(base_url, self.base_url)
+    }
+
+    #[must_use]
+    pub fn reusable_for(self, base_url: &str) -> Option<String> {
+        self.api_key
+            .filter(|_| self.belongs_to(base_url))
+            .map(str::to_string)
     }
 }
 

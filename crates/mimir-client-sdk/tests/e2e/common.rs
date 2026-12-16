@@ -108,6 +108,28 @@ return {
     }
 }
 
+pub fn action_plugin() -> TestPlugin {
+    TestPlugin {
+        id: "test-action",
+        manifest: json!({
+            "id": "test-action",
+            "name": "Test Action",
+            "version": "0.1.0",
+            "target": "server",
+            "hooks": ["plugin.action"],
+            "permissions": ["items.read"]
+        }),
+        source: r#"
+return {
+    ["plugin.action"] = function(ctx)
+        local page = mimir.items.search({ q = ctx.input.q })
+        return { action = ctx.action, found = #page.items }
+    end,
+}
+"#,
+    }
+}
+
 pub fn failing_plugin() -> TestPlugin {
     TestPlugin {
         id: "test-fail",

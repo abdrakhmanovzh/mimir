@@ -14,7 +14,7 @@ use mimir_platform::{load_ai_settings, save_ai_settings};
 use mimir_server::ServerConfig;
 use tokio::signal::unix::{SignalKind, signal};
 
-use crate::common::{LiveServer, idle_devices, launch, wait_for};
+use crate::common::{LiveServer, ServerSetup, idle_devices, launch, wait_for};
 
 const API_KEY: &str = "sk-secret";
 const CLASSIFIER: &str = "classifier-system1";
@@ -33,7 +33,7 @@ async fn mimir_ai(dir: &Path, command: &str, input: &str) -> String {
         .unwrap()
 }
 
-async fn connected_since(recall: &RecallHandle, session: u64) -> u64 {
+pub async fn connected_since(recall: &RecallHandle, session: u64) -> u64 {
     wait_for(recall, |state| {
         state.session > session && state.connection == ConnectionStatus::Connected
     })
@@ -178,16 +178,25 @@ fn ai_settings_reach_the_managed_server_without_showing_the_key() {
 #[tokio::test]
 #[ignore = "helper process launched by fixtures/managed-server.sh"]
 async fn managed_server_process() {
-    let (Ok(bind), Ok(config)) = (
+    let (Ok(bind), Ok(config), Ok(data_dir)) = (
         std::env::var("MIMIR_TEST_SERVER_BIND"),
         std::env::var("MIMIR_TEST_SERVER_CONFIG"),
+        std::env::var("MIMIR_TEST_SERVER_DATA"),
     ) else {
         return;
     };
     let mut terminate = signal(SignalKind::terminate()).unwrap();
     let config = ServerConfig::load_from_path(Path::new(&config)).unwrap();
-    let enabled = config.effective_enabled_plugins();
-    let _server = LiveServer::serve(&bind, &config.auth.plugin, enabled, None).await;
+    let _server = LiveServer::serve(ServerSetup {
+        bind,
+        enabled: config.effective_enabled_plugins(),
+        auth_plugin: config.auth.plugin,
+        plugin_configs: config.plugins.config,
+        data_dir: Some(data_dir.into()),
+        runs_jobs: true,
+        token: None,
+    })
+    .await;
     tokio::select! {
         _ = terminate.recv() => {}
         () = tokio::time::sleep(Duration::from_secs(60)) => {}

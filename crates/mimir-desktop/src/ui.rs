@@ -5,6 +5,7 @@ mod commands;
 mod edit_form;
 mod footer;
 mod form;
+mod gardener;
 mod launcher;
 mod preview;
 mod profile_form;

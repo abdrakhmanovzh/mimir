@@ -15,6 +15,7 @@ Commands:
   quit               Stop the launcher and the server it manages
   profile            Manage the servers Mimir connects to
   ai                 Set up the System 1 classifier on the local server
+  garden             Let a System 2 model improve your tags and collections
 
 Profile commands:
   profile list                   List profiles; * marks the active one (alias: ls)
@@ -56,6 +57,23 @@ AI settings:
   --tags <list>                  Tags to pick from, e.g. rust,ai,linux; \"\" turns tagging off
   --reset-tags                   Go back to the default tags
   --tag-threshold <0..1>         How sure the model must be to add a tag, e.g. 0.85
+
+Garden commands:
+  garden status                  Show the gardener settings
+  garden enable                  Let the gardener review the vault when you ask for it
+  garden disable                 Turn the gardener off, but remember the settings
+  garden configure [settings]    Change the given gardener settings
+  garden run                     Suggest better tags and new collections
+  garden run --apply             Suggest and accept every suggestion
+
+Garden settings:
+  --enable, --disable            Turn the gardener on or off
+  --url <url>                    OpenAI-compatible endpoint, e.g. https://api.openai.com/v1
+  --model <model>                Reasoning model, e.g. gemini-2.5-flash
+  --api-key, --api-key-stdin, --api-key-env, --clear-api-key
+                                 Same as for the AI settings
+  --max-items <1..100>           How many recent items to review in one run
+  --reprocess                    Classify the matching items again (garden run --apply)
 
 Options:
   --note             Open the form to add a note before saving (capture commands)
@@ -99,6 +117,22 @@ const AI_SETTING_FLAGS: [&str; 16] = [
     "--tags",
     "--reset-tags",
     "--tag-threshold",
+];
+
+const GARDEN_FLAGS: [&str; 2] = ["--config", "--socket"];
+const GARDEN_RUN_FLAGS: [&str; 4] = ["--config", "--socket", "--apply", "--reprocess"];
+const GARDEN_SETTING_FLAGS: [&str; 11] = [
+    "--config",
+    "--socket",
+    "--enable",
+    "--disable",
+    "--url",
+    "--model",
+    "--api-key",
+    "--api-key-stdin",
+    "--api-key-env",
+    "--clear-api-key",
+    "--max-items",
 ];
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -233,12 +267,43 @@ pub struct AiOptions {
     pub socket: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GardenChange {
+    pub enabled: Option<bool>,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub api_key: Option<ApiKeySource>,
+    pub max_items: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GardenCommand {
+    Status,
+    Configure(GardenChange),
+    Run { applies: bool, reprocesses: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GardenOptions {
+    pub command: GardenCommand,
+    pub config: Option<PathBuf>,
+    pub socket: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Invocation {
     Help,
     Run(LaunchOptions),
     Profile(ProfileOptions),
     Ai(AiOptions),
+    Garden(GardenOptions),
+}
+
+#[derive(Default)]
+struct GardenArguments {
+    max_items: Option<u32>,
+    applies: bool,
+    reprocesses: bool,
 }
 
 #[derive(Default)]
@@ -256,6 +321,7 @@ struct Arguments {
     activate: bool,
     has_note: bool,
     ai: AiChange,
+    garden: GardenArguments,
 }
 
 pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Invocation, String> {
@@ -296,6 +362,10 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Invocation, 
             let rest = rest.to_vec();
             parsed.into_ai_options(&rest).map(Invocation::Ai)
         }
+        Some((command, rest)) if command == "garden" => {
+            let rest = rest.to_vec();
+            parsed.into_garden_options(&rest).map(Invocation::Garden)
+        }
         _ => parsed.into_launch_options().map(Invocation::Run),
     }
 }
@@ -308,6 +378,8 @@ impl Arguments {
             "--local" => self.is_local = true,
             "--use" => self.activate = true,
             "--note" => self.has_note = true,
+            "--apply" => self.garden.applies = true,
+            "--reprocess" => self.garden.reprocesses = true,
             "--enable" => self.set_enabled(true)?,
             "--disable" => self.set_enabled(false)?,
             "--api-key-stdin" => self.set_api_key(ApiKeySource::Stdin)?,
@@ -324,6 +396,7 @@ impl Arguments {
             LAUNCH_FLAGS.as_slice(),
             PROFILE_SETTING_FLAGS.as_slice(),
             AI_SETTING_FLAGS.as_slice(),
+            GARDEN_SETTING_FLAGS.as_slice(),
         ]
         .iter()
         .any(|flags| flags.contains(&flag));
@@ -368,6 +441,12 @@ impl Arguments {
                     .parse()
                     .map_err(|_| format!("{value:?} is not a number from 0 to 1, e.g. 0.85"))?;
                 self.ai.tag_threshold = Some(threshold);
+            }
+            "--max-items" => {
+                let max_items = value
+                    .parse()
+                    .map_err(|_| format!("{value:?} is not a number from 1 to 100, e.g. 40"))?;
+                self.garden.max_items = Some(max_items);
             }
             _ => return Err(format!("unknown argument: {flag}")),
         }
@@ -531,6 +610,63 @@ impl Arguments {
             }
         };
         Ok(AiOptions {
+            command,
+            config: self.config,
+            socket: self.socket,
+        })
+    }
+
+    fn into_garden_options(self, words: &[String]) -> Result<GardenOptions, String> {
+        let words: Vec<_> = words.iter().map(String::as_str).collect();
+        self.allow_flags(match words.first() {
+            Some(&"configure") => &GARDEN_SETTING_FLAGS,
+            Some(&"run") => &GARDEN_RUN_FLAGS,
+            _ => &GARDEN_FLAGS,
+        })?;
+        let toggled = |enabled| {
+            GardenCommand::Configure(GardenChange {
+                enabled: Some(enabled),
+                ..GardenChange::default()
+            })
+        };
+        let command = match words.as_slice() {
+            ["status"] => GardenCommand::Status,
+            ["enable"] => toggled(true),
+            ["disable"] => toggled(false),
+            ["configure"] => {
+                let change = GardenChange {
+                    enabled: self.ai.enabled,
+                    base_url: self.url,
+                    model: self.ai.model,
+                    api_key: self.ai.api_key,
+                    max_items: self.garden.max_items,
+                };
+                if change == GardenChange::default() {
+                    return Err("nothing to change; pass at least one setting".to_string());
+                }
+                GardenCommand::Configure(change)
+            }
+            ["run"] if self.garden.reprocesses && !self.garden.applies => {
+                return Err("--reprocess only works together with --apply".to_string());
+            }
+            ["run"] => GardenCommand::Run {
+                applies: self.garden.applies,
+                reprocesses: self.garden.reprocesses,
+            },
+            [
+                "status" | "enable" | "disable" | "configure" | "run",
+                extra,
+                ..,
+            ] => return Err(format!("unexpected argument: {extra}")),
+            [other, ..] => return Err(format!("unknown garden command: {other}")),
+            [] => {
+                return Err(
+                    "garden needs a command: status, configure, enable, disable, or run"
+                        .to_string(),
+                );
+            }
+        };
+        Ok(GardenOptions {
             command,
             config: self.config,
             socket: self.socket,
@@ -817,6 +953,52 @@ mod tests {
     }
 
     #[test]
+    fn garden_commands_describe_only_what_changes() {
+        let change = GardenChange::default();
+        let toggled = |enabled| {
+            GardenCommand::Configure(GardenChange {
+                enabled: Some(enabled),
+                ..change.clone()
+            })
+        };
+        let run = |applies, reprocesses| GardenCommand::Run {
+            applies,
+            reprocesses,
+        };
+        let cases = [
+            ("status", GardenCommand::Status),
+            ("enable", toggled(true)),
+            ("disable", toggled(false)),
+            ("configure --disable", toggled(false)),
+            (
+                "configure --enable --url http://a.b/v1 --model m --api-key-env KEY --max-items=12",
+                GardenCommand::Configure(GardenChange {
+                    enabled: Some(true),
+                    base_url: Some("http://a.b/v1".into()),
+                    model: Some("m".into()),
+                    api_key: Some(ApiKeySource::Env("KEY".into())),
+                    max_items: Some(12),
+                }),
+            ),
+            ("run", run(false, false)),
+            ("run --apply", run(true, false)),
+            ("run --reprocess --apply", run(true, true)),
+        ];
+        for (line, command) in cases {
+            let expected = GardenOptions {
+                command,
+                config: Some("/d.toml".into()),
+                socket: Some("/s.sock".into()),
+            };
+            assert_eq!(
+                parse(&format!("--config /d.toml garden {line} --socket=/s.sock")),
+                Ok(Invocation::Garden(expected)),
+                "{line:?}"
+            );
+        }
+    }
+
+    #[test]
     fn rejects_ambiguous_or_incomplete_input() {
         for line in [
             "launch",
@@ -875,6 +1057,22 @@ mod tests {
             "ai configure --categories work --reset-categories",
             "ai configure --tag-threshold high",
             "ai enable --reset-tags",
+            "ai configure --max-items 5",
+            "garden",
+            "garden nope",
+            "garden run now",
+            "garden run --reprocess",
+            "garden run --apply=yes",
+            "garden run --model m",
+            "garden status --apply",
+            "garden enable --max-items 5",
+            "garden configure",
+            "garden configure --apply",
+            "garden configure --max-items",
+            "garden configure --max-items -1",
+            "garden configure --protocol openai",
+            "garden configure --api-key k --api-key-env K",
+            "show --apply",
         ] {
             assert!(parse(line).is_err(), "{line:?}");
         }

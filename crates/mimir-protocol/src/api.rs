@@ -1,4 +1,5 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
 
 use crate::model::{CollectionKind, ItemStatus, Visibility};
 
@@ -94,6 +95,19 @@ pub struct PluginInfo {
     pub enabled: bool,
     pub hooks: Vec<String>,
     pub permissions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginActionRequest {
+    #[serde(default)]
+    pub input: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginActionResponse {
+    pub plugin_id: String,
+    pub action: String,
+    pub result: Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

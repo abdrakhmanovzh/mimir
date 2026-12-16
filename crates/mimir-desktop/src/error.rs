@@ -32,6 +32,10 @@ pub enum DesktopError {
         "the local server was not started by Mimir, so restart it yourself to apply the change"
     )]
     UnmanagedServer,
+    #[error(
+        "the Taxonomy Gardener is not running on this server; enable it with `mimir garden enable`, then restart the server if Mimir does not manage it"
+    )]
+    GardenerUnavailable,
     #[error("{0}")]
     Rejected(String),
     #[error("{0}")]

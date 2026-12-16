@@ -33,7 +33,8 @@ mimir/
 │   ├── auth-none/          (Default single-owner local auth)
 │   ├── auth-token/         (Bearer token auth for personal VPS hosting)
 │   ├── extractor-web/      (URL sniffer, readability extraction, media metadata, thumbnails)
-│   └── classifier-system1/ (System 1 decision classifier: kind, category, tags, collections)
+│   ├── classifier-system1/ (System 1 decision classifier: kind, category, tags, collections)
+│   └── taxonomy-gardener/  (System 2 gardener: proposes tags, descriptions, and collections)
 └── docs/
     ├── architecture.md
     └── plugins.md
@@ -315,10 +316,13 @@ plugins/classifier-system1/
     "tags": {
       "type": "string_array",
       "default": ["rust", "ai", "web", "linux", "docs", "tutorial", "tool", "idea", "quote", "bug", "receipt", "todo", "design", "reading", "security", "database", "cli", "api", "ui", "video"]
-    }
+    },
+    "tag_descriptions": { "type": "object", "default": {} }
   }
 }
 ```
+
+`config_schema` fields have the type `string`, `number`, `boolean`, `string_array`, or `object`. An `object` field holds a nested table: `tag_descriptions` maps a tag to its `true_description` and `false_description`, and overrides the descriptions built into the classifier field by field.
 
 ### Permission Model
 
@@ -327,7 +331,7 @@ Every host API call checks the calling plugin's manifest permissions at runtime.
 | Scope | Permission | Grants |
 |---|---|---|
 | Server | `auth.provide` | Register `auth.resolve` hook to authenticate HTTP requests |
-| Server | `items.read` | Read item metadata, enrichments, and search within authorized owner scope |
+| Server | `items.read` | Read item metadata, enrichments, and search within authorized owner scope via `mimir.items.search` and `mimir.items.get` |
 | Server | `items.write` | Create/update item metadata or trigger reprocessing |
 | Server | `items.enrich` | Write namespaced enrichment output for an item |
 | Server | `blobs.read` | Read blob bytes (e.g., images to classify or thumbnail) |
@@ -362,10 +366,11 @@ flowchart LR
 - **`item.classify(ctx)`**: Async job stage. Runs after extraction so System 1 models receive clean extracted text, or the image itself for screenshots and pictures, and emit a classification (`detected_kind`, `category`, `auto_tags`, `collection_ids`, `confidence`).
 - **`item.post(ctx)`**: Async job stage. Runs after classification for archivers, external sync, or notifications.
 - **`item.deleted(ctx)`**: Async cleanup notification.
+- **`plugin.action(ctx)`**: Runs on demand through `POST /v1/plugins/:id/actions/:action`, outside the item pipeline. Receives `{ action, input, collections }` in the calling actor's owner scope and returns any JSON value. Server plugins only.
 
 ### Host Primitives (`mimir` Global in Luau)
 
-Native Rust functions exposed to Luau scripts so plugins stay concise and fast. They are generic: HTTP, JSON, base64, HTML, images, blobs, and key-value storage. No primitive knows about a specific service.
+Native Rust functions exposed to Luau scripts so plugins stay concise and fast. They are generic: HTTP, JSON, base64, HTML, images, blobs, item search, and key-value storage. No primitive knows about a specific service.
 
 ```lua
 return {
@@ -428,10 +433,21 @@ return {
 
 The plugin builds each request with `mimir.json` and `mimir.base64`, sends it with `mimir.http`, and normalizes the answers. It asks for the kind, the category, every configured tag, and every manual collection in one call. To support another provider, put a directory with the id `classifier-system1` in `~/.config/mimir/plugins`; it replaces the bundled plugin and can accept any `protocol` name. Rust does not need to be recompiled.
 
+### System 2 Taxonomy Gardener
+
+The classifier can only pick from the tags it is given. `taxonomy-gardener` improves those tags: on request, it sends a batch of recent items to a reasoning model behind an OpenAI-compatible `/chat/completions` endpoint and proposes new tags, sharper descriptions for existing tags, and new manual collections. It is off by default and never runs in the item pipeline.
+
+1. **Propose**: `mimir garden run` or the launcher's gardener (Ctrl+Shift+G) calls the plugin's `propose` action with the current categories, tags, and `tag_descriptions`. The plugin validates the model's answer before it returns it.
+2. **Review**: The launcher lists every suggestion with a checkbox. The CLI prints them and changes nothing without `--apply`.
+3. **Apply**: The client writes accepted tags to `tags` and `tag_descriptions` of `classifier-system1` in the local `mimir.toml`, restarts the managed server, and then creates the accepted collections through the public API.
+4. **Reprocess** (optional): The matching items run through `classifier-system1` again with the new taxonomy. If the classifier is not enabled, they run through the full pipeline.
+
+Tags are a setting of the local server. With a remote profile active, proposals and collections use the remote server, but tag changes only reach the local `mimir.toml`.
+
 ### Sandboxing & Failure Isolation
 
 - Luau runs with standard `io`, `os.execute`, `debug`, and arbitrary file-loading stripped.
-- Each hook invocation runs in a bounded VM execution context with configurable memory cap (default 32 MB) and wall-clock timeout (200 ms for sync hooks, 30 s for async stages).
+- Each hook invocation runs in a bounded VM execution context with configurable memory cap (default 32 MB) and wall-clock timeout (200 ms for sync hooks, 30 s for async stages, and 90 s for `plugin.action`, whose HTTP requests may use the whole budget instead of 15 s).
 - A panicking, timing-out, or misconfigured plugin records its error on `item_enrichments.error` and transitions only that job—raw item capture always succeeds.
 - In development mode (`plugins.hot_reload = true`), file-system watching reloads modified plugin scripts without restarting `mimir-server`.
 
@@ -458,6 +474,7 @@ All endpoints are mounted under `/v1` and speak JSON (with multipart/binary stre
 | `PATCH /v1/collections/:id` / `DELETE /v1/collections/:id` | Update or remove a collection |
 | `POST /v1/collections/:id/items` / `DELETE /v1/collections/:id/items/:item_id` | Add or remove manual collection membership |
 | `GET /v1/plugins` | Inspect loaded plugins, status, permissions, and sanitized config |
+| `POST /v1/plugins/:id/actions/:action` | Run the `plugin.action` hook of an enabled plugin with an optional `{ "input": ... }` body and return `{ plugin_id, action, result }` |
 | `GET /v1/events` | Server-Sent Events stream (`item.created`, `item.updated`, `item.deleted`, `job.failed`) scoped to the authenticated actor |
 
 ### Structured Search Query Grammar
@@ -500,6 +517,9 @@ All endpoints are mounted under `/v1` and speak JSON (with multipart/binary stre
   - Type to live-search (`kind:screenshot rust`, free text, tags).
   - Split preview pane renders native GPUI views: GPU-decoded images/screenshots, formatted readable articles, syntax-aware snippets, metadata badges, and live enrichment status via SSE.
   - One-keystroke actions: copy content/image, open source URL, edit tags/note, re-classify, delete.
+- **Taxonomy Gardener (Ctrl+Shift+G, or `Taxonomy Gardener` in the command palette)**:
+  - Shows the settings form until the gardener is enabled, then analyzes the vault right away.
+  - Review list: Up/Down moves, Space or a click toggles a suggestion, Enter applies, Ctrl+Enter applies and reprocesses the matching items, Ctrl+R runs it again.
 
 ---
 
@@ -513,6 +533,7 @@ All built-in plugins use the exact same `mimir-plugin-rt` interface as third-par
 | `auth-token` | Server | 1 | Constant-time bearer token validation against env/config secret |
 | `extractor-web` | Server | 2 | HEAD/GET content sniffing (direct image/PDF vs HTML), OpenGraph/oEmbed, readability extraction, thumbnail generation |
 | `classifier-system1` | Server | 2 | System 1 classification in one decision call: kind, category, tags above a probability threshold, and filing into matching manual collections. Sends images and screenshots to the model and falls back to text when it rejects them. Generates no text, so titles and summaries come only from extractors |
+| `taxonomy-gardener` | Server | 4 | On-demand System 2 review of recent items: proposes new tags, sharper tag descriptions, and new manual collections for a person to accept |
 | `auth-accounts` | Server | 4 | Multi-user accounts, password/passkey/OAuth sessions, JWT/cookie validation |
 | `archiver-web` | Server | 4 | Stores local readable snapshot/assets to protect against link rot |
 | `share-links` | Server | 4 | Public/unlisted share URLs and RSS/JSON feeds for shared items and collections |
@@ -545,6 +566,20 @@ protocol = "systemone"
 base_url = "https://api.typesafe.ai/v1"
 model = "jev-latest"
 api_key_env = "TYPESAFE_API_KEY"
+
+[plugins.config.classifier-system1.tag_descriptions.gardening]
+true_description = "The subject matter is growing plants or caring for a garden"
+false_description = "The item merely shows plants or mentions a garden in passing"
+```
+
+To use the gardener, add `"taxonomy-gardener"` to `enabled` and set its endpoint. `mimir garden configure --enable` does both:
+
+```toml
+[plugins.config.taxonomy-gardener]
+base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+model = "gemini-2.5-flash"
+api_key_env = "GEMINI_API_KEY"
+max_items = 40
 ```
 
 ---
@@ -565,6 +600,7 @@ Each phase delivers complete, tested modules rather than shallow prototypes:
 - **Phase 4 — Personal Self-Hosting Polish, Web App & Power Plugins**
   - **No-TOML desktop UX**: manage profiles (add/edit/remove/test connection) and settings directly in the GPUI app and via `mimir profile ...` CLI commands (`desktop.toml` remains internal storage).
   - **No-TOML AI setup**: `mimir ai ...` and the launcher's `AI Classifier Settings` edit the endpoint, key, categories, tags, and tag threshold in the local managed server's `~/.config/mimir/mimir.toml` and restart it. Local profiles without a `config_path` use that file automatically.
+  - **Taxonomy gardener**: `mimir garden status|enable|disable|configure|run` and the launcher's `Taxonomy Gardener` set up the System 2 endpoint and apply its suggestions. `mimir garden run` attaches to the local server, or starts one for the duration of the command.
   - **Single-user personal hosting first**: self-hostable personal VPS with `auth-token` (plus SQLite + LocalFS, and optional `PostgresStorage` / `S3BlobStore`), keeping `owner_id` isolation and composable `auth.resolve` / `Actor` boundaries clean so multi-user `auth-accounts` can be added in a later version without core rewrites.
   - **Web App (phone & browser access)**: mobile-friendly web UI served over the same `/v1` HTTP + SSE API (frontend stack to be chosen before implementation).
   - **Power plugins**: `archiver-web` and `share-links` (`auth-accounts` deferred to a later multi-user iteration).

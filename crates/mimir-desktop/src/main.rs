@@ -3,9 +3,10 @@ use std::sync::Arc;
 
 use mimir_desktop::ai::commands::run_ai_command;
 use mimir_desktop::cli::{
-    Action, AiOptions, Invocation, LaunchOptions, ProfileOptions, USAGE, parse_args,
+    Action, AiOptions, GardenOptions, Invocation, LaunchOptions, ProfileOptions, USAGE, parse_args,
 };
 use mimir_desktop::error::{DesktopError, DesktopResult};
+use mimir_desktop::garden::commands::run_garden_command;
 use mimir_desktop::instance::{Wake, wake};
 use mimir_desktop::palette::palette;
 use mimir_desktop::plugins::ClientPlugins;
@@ -48,6 +49,7 @@ fn main() -> ExitCode {
         Invocation::Run(options) => run(options),
         Invocation::Profile(options) => manage_profiles(options),
         Invocation::Ai(options) => manage_ai(options),
+        Invocation::Garden(options) => manage_garden(options),
         Invocation::Help => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -80,6 +82,13 @@ fn manage_profiles(options: ProfileOptions) -> DesktopResult<()> {
 fn manage_ai(options: AiOptions) -> DesktopResult<()> {
     let report =
         client_runtime()?.block_on(run_ai_command(options, &mut std::io::stdin().lock()))?;
+    println!("{report}");
+    Ok(())
+}
+
+fn manage_garden(options: GardenOptions) -> DesktopResult<()> {
+    let report =
+        client_runtime()?.block_on(run_garden_command(options, &mut std::io::stdin().lock()))?;
     println!("{report}");
     Ok(())
 }

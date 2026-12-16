@@ -5,11 +5,11 @@ use async_trait::async_trait;
 use mimir_platform::DesktopPluginsConfig;
 use mimir_platform::paths::default_config_dir;
 use mimir_plugin_rt::{
-    BlobData, BlobWriteRequest, ClientCommandsContext, HookName, HostBridge, PluginCommand,
-    PluginError, PluginPreview, PluginRegistry, PluginResult, PluginTarget, PreviewBlock,
-    RuntimeConfig,
+    BlobData, BlobWriteRequest, ClientCommandsContext, HookName, HostBridge, ItemsSearchRequest,
+    PluginCommand, PluginError, PluginPreview, PluginRegistry, PluginResult, PluginTarget,
+    PreviewBlock, RuntimeConfig,
 };
-use mimir_protocol::{BlobSummary, ItemDetail};
+use mimir_protocol::{BlobSummary, ItemDetail, ItemSummary, Page};
 use tokio::runtime::Handle;
 use tokio::sync::Mutex;
 use tokio::task::spawn_blocking;
@@ -42,6 +42,18 @@ impl HostBridge for ClientHostBridge {
 
     async fn blob_write(&self, _: &str, _: BlobWriteRequest) -> PluginResult<BlobSummary> {
         Err(server_only("mimir.blobs"))
+    }
+
+    async fn items_search(
+        &self,
+        _: &str,
+        _: ItemsSearchRequest,
+    ) -> PluginResult<Page<ItemSummary>> {
+        Err(server_only("mimir.items"))
+    }
+
+    async fn items_get(&self, _: &str, _: &str) -> PluginResult<Option<ItemDetail>> {
+        Err(server_only("mimir.items"))
     }
 }
 

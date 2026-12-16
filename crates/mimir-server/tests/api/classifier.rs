@@ -360,6 +360,40 @@ async fn default_tags_are_described_by_subject_rather_than_by_container() {
 }
 
 #[tokio::test]
+async fn configured_tag_descriptions_override_the_defaults_field_by_field() {
+    let upstream = Upstream::start().await;
+    let app = upstream
+        .app(&json!({
+            "tags": ["rust", "ai", "tea", "coffee", "web"],
+            "tag_descriptions": {
+                "rust": { "true_description": "Ferris", "false_description": "Iron oxide" },
+                "ai": { "true_description": "Neural networks", "false_description": "  " },
+                "tea": { "true_description": "Brewed leaves", "false_description": 7 },
+                "web": "not a table",
+            },
+        }))
+        .build()
+        .await;
+    upstream.reply_with([Reply::Decide(decision("note", "work"))]);
+    capture(&app, json!({ "raw_text": "a note" })).await;
+    let call = only_call(&upstream);
+
+    for (tag, when_true, when_false) in [
+        ("rust", "Ferris", "Iron oxide"),
+        ("ai", "Neural networks", "merely mentions AI in passing"),
+        ("tea", "Brewed leaves", "\"tea\" is unrelated"),
+        ("coffee", GENERIC_TAG_DESCRIPTION, "\"coffee\" is unrelated"),
+        ("web", "web development", "merely came from a website"),
+    ] {
+        let criteria = &call.body["questions"][format!("tag:{tag}")]["criteria"];
+        let described =
+            |key: &str, text: &str| criteria[key].as_str().is_some_and(|it| it.contains(text));
+        assert!(described("true_description", when_true), "{criteria}");
+        assert!(described("false_description", when_false), "{criteria}");
+    }
+}
+
+#[tokio::test]
 async fn failed_decisions_are_retried_and_reprocess_is_targeted() {
     let upstream = Upstream::start().await;
     let app = upstream.app(&json!({})).build().await;
