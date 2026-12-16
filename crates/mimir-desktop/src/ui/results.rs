@@ -3,68 +3,68 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use gpui::{
-    Div, FontWeight, SharedString, UniformListScrollHandle, div, prelude::*, px, rgb, uniform_list,
+    Context, Div, SharedString, UniformListScrollHandle, div, prelude::*, px, rgb, uniform_list,
 };
 use mimir_protocol::{ItemStatus, ItemSummary};
 
+use super::canvas::Density;
+use super::icons::{self, icon};
+use super::launcher::Launcher;
 use super::theme;
-use crate::presentation;
-use crate::recall::{ConnectionStatus, RecallCommand, RecallHandle, RecallState};
+use crate::presentation::{self, Tag};
+use crate::recall::{ConnectionStatus, RecallState};
 
-const PANE_WIDTH: f32 = 360.;
-const ROW_HEIGHT: f32 = 62.;
-const MAX_ROW_TAGS: usize = 3;
+const ROW_HEIGHT: f32 = 40.;
 const PREFETCH_ROWS: usize = 5;
 
 pub fn render(
     state: &RecallState,
-    recall: &RecallHandle,
+    density: Density,
     scroll: &UniformListScrollHandle,
-) -> impl IntoElement + use<> {
+    cx: &Context<Launcher>,
+) -> Div {
     let pane = div()
         .flex()
         .flex_col()
+        .flex_1()
+        .min_w_0()
         .h_full()
         .children(problem(state).map(|error| {
             div()
-                .m_2()
-                .mb_0()
+                .p_2()
+                .pb_0()
                 .child(banner(theme::DANGER, error.to_string().into()))
         }));
-
     if state.items.is_empty() {
-        return pane.flex_1().min_w_0().child(empty_message(state));
+        return pane.child(centered(empty_message(state)));
     }
 
     let items = Arc::clone(&state.items);
     let selected = state.selected;
     let has_more = state.next_cursor.is_some();
-    let recall = recall.clone();
     let rows = uniform_list(
         "results",
         items.len(),
-        move |visible: Range<usize>, _, _| {
+        cx.processor(move |launcher, visible: Range<usize>, _, cx| {
             if has_more && visible.end + PREFETCH_ROWS >= items.len() {
-                recall.send(RecallCommand::LoadMore);
+                launcher.load_more();
             }
             let now = Utc::now().timestamp_millis();
             visible
                 .filter_map(|index| items.get(index).map(|item| (index, item)))
                 .map(|(index, item)| {
-                    let recall = recall.clone();
                     let id = item.id.clone();
-                    row(item, selected == Some(index), now)
+                    row(item, selected == Some(index), density, now, None)
                         .id(index)
-                        .on_click(move |_, _, _| recall.send(RecallCommand::Select(id.clone())))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |launcher, _, _, cx| {
+                            launcher.open_item(id.clone(), cx);
+                        }))
                 })
                 .collect::<Vec<_>>()
-        },
+        }),
     );
-    pane.flex_none()
-        .w(px(PANE_WIDTH))
-        .border_r_1()
-        .border_color(rgb(theme::BORDER))
-        .child(rows.track_scroll(scroll).flex_1().py_1())
+    pane.child(rows.track_scroll(scroll).flex_1().py_1())
 }
 
 fn problem(state: &RecallState) -> Option<&str> {
@@ -77,15 +77,14 @@ fn problem(state: &RecallState) -> Option<&str> {
         .map(String::as_str)
 }
 
-fn empty_message(state: &RecallState) -> Div {
-    let message = match state.results_query.as_deref().map(str::trim) {
+fn empty_message(state: &RecallState) -> &'static str {
+    match state.results_query.as_deref().map(str::trim) {
         None if problem(state).is_some() => "",
         None => "Loading your vault...",
         Some("") if state.results_collection.is_some() => "This collection is empty",
         Some("") => "Your vault is empty",
         Some(_) => "No matching items",
-    };
-    centered(message)
+    }
 }
 
 pub fn centered(message: impl Into<SharedString>) -> Div {
@@ -99,76 +98,59 @@ pub fn centered(message: impl Into<SharedString>) -> Div {
         .child(message.into())
 }
 
-fn row(item: &ItemSummary, is_selected: bool, now: i64) -> Div {
-    let tags = presentation::tags(item);
-    let origin =
-        presentation::domain(item).map_or_else(String::new, |domain| format!("{domain} · "));
+pub fn row(
+    item: &ItemSummary,
+    is_selected: bool,
+    density: Density,
+    now: i64,
+    actions: Option<Div>,
+) -> Div {
+    let age = presentation::age(item.created_at, now);
+    let origin = presentation::domain(item)
+        .filter(|_| density.shows_domain)
+        .map_or_else(|| age.clone(), |domain| format!("{domain} · {age}"));
     let hovered = if is_selected {
         theme::SELECTED
     } else {
         theme::HOVERED
     };
+    let tags = presentation::tags(item);
 
-    div().h(px(ROW_HEIGHT)).w_full().px_2().py(px(2.)).child(
+    div().h(px(ROW_HEIGHT)).w_full().px_2().child(
         div()
             .size_full()
             .flex()
-            .flex_col()
-            .justify_center()
-            .gap(px(5.))
-            .px_3()
-            .rounded(px(8.))
-            .cursor_pointer()
+            .items_center()
+            .gap_3()
+            .px_2()
+            .rounded(px(theme::RADIUS))
             .when(is_selected, |row| row.bg(rgb(theme::SELECTED)))
             .hover(move |row| row.bg(rgb(hovered)))
+            .child(icon(
+                icons::for_kind(&item.resolved_kind),
+                16.,
+                theme::TEXT_MUTED,
+            ))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(kind_badge(&item.resolved_kind))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(presentation::title(item)),
-                    )
-                    .children(status_pill(item.status)),
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(presentation::headline(&presentation::title(item))),
             )
+            .children(tags.into_iter().take(density.max_tags).map(tag_pill))
+            .children(status_pill(item.status))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
+                    .flex_none()
+                    .max_w(px(200.))
+                    .truncate()
                     .text_size(px(11.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(rgb(theme::TEXT_FAINT))
-                            .child(format!(
-                                "{origin}{}",
-                                presentation::age(item.created_at, now)
-                            )),
-                    )
-                    .children(tags.iter().take(MAX_ROW_TAGS).map(|tag| tag_pill(tag)))
-                    .when(tags.len() > MAX_ROW_TAGS, |line| {
-                        line.child(
-                            div()
-                                .flex_none()
-                                .text_color(rgb(theme::TEXT_FAINT))
-                                .child(format!("+{}", tags.len() - MAX_ROW_TAGS)),
-                        )
-                    }),
-            ),
+                    .text_color(rgb(theme::TEXT_FAINT))
+                    .child(origin),
+            )
+            .children(actions),
     )
-}
-
-pub fn kind_badge(kind: &str) -> Div {
-    pill(theme::TEXT_MUTED, kind.to_string())
 }
 
 pub fn status_pill(status: ItemStatus) -> Option<Div> {
@@ -180,17 +162,18 @@ pub fn status_pill(status: ItemStatus) -> Option<Div> {
     presentation::status_label(status).map(|label| pill(color, label))
 }
 
-pub fn tag_pill(tag: &str) -> Div {
-    div()
-        .flex_none()
-        .max_w(px(90.))
+fn tag_pill(tag: Tag<'_>) -> Div {
+    pill(tag_color(tag), format!("#{}", tag.name))
+        .max_w(px(96.))
         .truncate()
-        .px(px(6.))
-        .rounded(px(4.))
-        .bg(rgb(theme::BORDER))
-        .text_size(px(11.))
-        .text_color(rgb(theme::TEXT_MUTED))
-        .child(format!("#{tag}"))
+}
+
+pub const fn tag_color(tag: Tag<'_>) -> u32 {
+    if tag.is_auto {
+        theme::TEAL
+    } else {
+        theme::BRONZE
+    }
 }
 
 pub fn pill(color: u32, label: impl Into<SharedString>) -> Div {
@@ -198,7 +181,7 @@ pub fn pill(color: u32, label: impl Into<SharedString>) -> Div {
         .flex_none()
         .px(px(6.))
         .py(px(1.))
-        .rounded(px(4.))
+        .rounded(px(theme::RADIUS))
         .bg(gpui::Hsla::from(rgb(color)).opacity(0.14))
         .text_size(px(11.))
         .text_color(rgb(color))
@@ -210,7 +193,7 @@ pub fn banner(color: u32, message: SharedString) -> Div {
     div()
         .px_3()
         .py_2()
-        .rounded(px(8.))
+        .rounded(px(theme::RADIUS))
         .border_1()
         .border_color(color.opacity(0.35))
         .bg(color.opacity(0.1))

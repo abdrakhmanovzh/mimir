@@ -6,6 +6,7 @@ use mimir_desktop::palette::{CommandEffect, PaletteHandle, PaletteState, palette
 use mimir_desktop::plugins::ClientPlugins;
 use mimir_desktop::profile::ProfileStore;
 use mimir_desktop::recall::RecallCommand;
+use mimir_desktop::route::{Route, SettingsSection};
 use mimir_desktop::services::WindowCommand;
 use mimir_platform::ClipboardContent;
 use serde_json::json;
@@ -13,13 +14,14 @@ use tempfile::TempDir;
 
 use crate::common::{FakeClipboard, LiveServer, select, start_recall_with_plugins, wait_for};
 
-const BUILTINS: [&str; 8] = [
+const BUILTINS: [&str; 9] = [
     "Capture Clipboard",
     "Capture Screenshot",
     "Switch Profile",
     "Manage Profiles",
     "AI Classifier Settings",
     "Taxonomy Gardener",
+    "Trash",
     "Refresh Vault",
     "Quit Mimir",
 ];
@@ -148,8 +150,16 @@ async fn command_mode_lists_filters_and_navigates_despite_broken_plugins() {
 
     let built_in = [
         ("clipboard", CommandEffect::Window(WindowCommand::Capture)),
-        ("profile", CommandEffect::PickProfile),
-        ("ai class", CommandEffect::ConfigureAi),
+        (
+            "profile",
+            CommandEffect::Navigate(Route::Settings(SettingsSection::Profiles)),
+        ),
+        (
+            "ai class",
+            CommandEffect::Navigate(Route::Settings(SettingsSection::Classifier)),
+        ),
+        ("gardener", CommandEffect::Navigate(Route::Garden)),
+        ("trash", CommandEffect::Navigate(Route::Trash)),
         ("refresh", CommandEffect::Recall(RecallCommand::Refresh)),
         ("quit", CommandEffect::Window(WindowCommand::Quit)),
     ];

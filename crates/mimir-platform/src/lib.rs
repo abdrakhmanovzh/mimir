@@ -18,7 +18,7 @@ pub use clipboard::{Clipboard, ClipboardContent, SystemClipboard};
 pub use error::{PlatformError, PlatformResult};
 pub use ipc::{IpcCommand, IpcResponse, IpcServer, Responder, send_command};
 pub use notify::{Notifier, SystemNotifier};
-pub use opener::open_url;
+pub use opener::{open_file, open_url, opened_files_dir};
 pub use profile::{
     DesktopConfig, DesktopPluginsConfig, LocalServerConfig, ProfileConfig, RemoteAuth,
     RemoteProfileConfig,

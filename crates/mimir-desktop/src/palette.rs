@@ -13,6 +13,7 @@ use crate::error::DesktopResult;
 use crate::plugins::ClientPlugins;
 use crate::presentation::headline;
 use crate::recall::RecallCommand;
+use crate::route::{Route, SettingsSection};
 use crate::services::WindowCommand;
 
 const COMMAND_PREFIX: char = '>';
@@ -26,9 +27,7 @@ pub fn command_input(search: &str) -> Option<&str> {
 pub enum PaletteAction {
     Window(WindowCommand),
     Recall(RecallCommand),
-    PickProfile,
-    ConfigureAi,
-    OpenGardener,
+    Navigate(Route),
     Plugin(ClientCommandAction),
 }
 
@@ -36,9 +35,7 @@ pub enum PaletteAction {
 pub enum CommandEffect {
     Window(WindowCommand),
     Recall(RecallCommand),
-    PickProfile,
-    ConfigureAi,
-    OpenGardener,
+    Navigate(Route),
     Search(String),
     Capture(CaptureSeed),
     Notify(String),
@@ -85,7 +82,7 @@ impl From<PluginCommand> for PaletteEntry {
     }
 }
 
-fn builtins() -> [PaletteEntry; 8] {
+fn builtins() -> [PaletteEntry; 9] {
     [
         PaletteEntry::builtin(
             "capture-clipboard",
@@ -100,23 +97,24 @@ fn builtins() -> [PaletteEntry; 8] {
         PaletteEntry::builtin(
             "switch-profile",
             "Switch Profile",
-            PaletteAction::PickProfile,
+            PaletteAction::Navigate(Route::Settings(SettingsSection::Profiles)),
         ),
         PaletteEntry::builtin(
             "manage-profiles",
             "Manage Profiles",
-            PaletteAction::PickProfile,
+            PaletteAction::Navigate(Route::Settings(SettingsSection::Profiles)),
         ),
         PaletteEntry::builtin(
             "ai-settings",
             "AI Classifier Settings",
-            PaletteAction::ConfigureAi,
+            PaletteAction::Navigate(Route::Settings(SettingsSection::Classifier)),
         ),
         PaletteEntry::builtin(
             "taxonomy-gardener",
             "Taxonomy Gardener",
-            PaletteAction::OpenGardener,
+            PaletteAction::Navigate(Route::Garden),
         ),
+        PaletteEntry::builtin("trash", "Trash", PaletteAction::Navigate(Route::Trash)),
         PaletteEntry::builtin(
             "refresh-vault",
             "Refresh Vault",
@@ -407,9 +405,7 @@ async fn perform(action: PaletteAction, clipboard: &dyn Clipboard) -> DesktopRes
     Ok(match action {
         PaletteAction::Window(command) => CommandEffect::Window(command),
         PaletteAction::Recall(command) => CommandEffect::Recall(command),
-        PaletteAction::PickProfile => CommandEffect::PickProfile,
-        PaletteAction::ConfigureAi => CommandEffect::ConfigureAi,
-        PaletteAction::OpenGardener => CommandEffect::OpenGardener,
+        PaletteAction::Navigate(route) => CommandEffect::Navigate(route),
         PaletteAction::Plugin(action) => match action {
             ClientCommandAction::Copy { text } => {
                 clipboard.write_text(&text).await?;

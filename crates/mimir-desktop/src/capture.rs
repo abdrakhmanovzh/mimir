@@ -6,11 +6,10 @@ use std::sync::Arc;
 use gpui::{Image, ImageFormat};
 use mimir_client_sdk::UploadFile;
 use mimir_platform::{Clipboard, ClipboardContent, PlatformError, ScreenshotCapturer};
-use mimir_protocol::{CreateItemRequest, ItemSummary, PatchField, UpdateItemRequest};
+use mimir_protocol::CreateItemRequest;
 use url::Url;
 
 use crate::error::{DesktopError, DesktopResult};
-use crate::presentation;
 
 pub const MAX_UPLOAD_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_TEXT_BYTES: usize = 1024 * 1024;
@@ -179,69 +178,7 @@ pub fn format_tags<S: Borrow<str>>(tags: &[S]) -> String {
     tags.join(", ")
 }
 
-#[must_use]
-pub fn edit_request(
-    item: &ItemSummary,
-    title: &str,
-    note: &str,
-    tags: &str,
-) -> Option<UpdateItemRequest> {
-    let (user_tags, removed_tags) = edited_tags(item, tags);
-    let request = UpdateItemRequest {
-        user_note: edited_text(item.user_note.as_deref(), note),
-        user_title: edited_text(item.user_title.as_deref(), title),
-        user_tags: (user_tags != item.user_tags).then_some(user_tags),
-        removed_tags: (removed_tags != item.removed_tags).then_some(removed_tags),
-        ..UpdateItemRequest::default()
-    };
-    (request != UpdateItemRequest::default()).then_some(request)
-}
-
-fn edited_text(current: Option<&str>, edited: &str) -> PatchField<String> {
-    if edited == current.unwrap_or_default() {
-        PatchField::Missing
-    } else {
-        non_blank(edited).map_or(PatchField::Null, PatchField::Value)
-    }
-}
-
-fn edited_tags(item: &ItemSummary, input: &str) -> (Vec<String>, Vec<String>) {
-    let shown = presentation::tags(item);
-    if input == format_tags(&shown) {
-        return (item.user_tags.clone(), item.removed_tags.clone());
-    }
-
-    let mut kept = Vec::new();
-    for entry in input.split(',').map(str::trim) {
-        let tags = if shown.contains(&entry) {
-            vec![entry.to_string()]
-        } else {
-            parse_tags(entry)
-        };
-        for tag in tags {
-            if !kept.contains(&tag) {
-                kept.push(tag);
-            }
-        }
-    }
-
-    let is_auto = |tag: &String| item.resolved_tags.contains(tag) && !item.user_tags.contains(tag);
-    let newly_removed = item
-        .resolved_tags
-        .iter()
-        .filter(|tag| !item.removed_tags.contains(tag));
-    let removed_tags = item
-        .removed_tags
-        .iter()
-        .chain(newly_removed)
-        .filter(|tag| !kept.contains(tag))
-        .cloned()
-        .collect();
-    kept.retain(|tag| !is_auto(tag));
-    (kept, removed_tags)
-}
-
-fn non_blank(text: &str) -> Option<String> {
+pub(crate) fn non_blank(text: &str) -> Option<String> {
     let text = text.trim();
     (!text.is_empty()).then(|| text.to_string())
 }

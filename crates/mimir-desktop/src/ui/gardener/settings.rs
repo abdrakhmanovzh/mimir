@@ -2,7 +2,7 @@ use gpui::{App, Context, Div, Entity, FocusHandle, Focusable, Window, div, prelu
 use mimir_platform::{DEFAULT_GARDENER_BASE_URL, DEFAULT_GARDENER_MODEL, GardenerSettings};
 
 use super::super::ai_form::{KEY_KINDS, STATES, key_label};
-use super::super::form::{button, choices, field, heading, neighbor, wide_overlay};
+use super::super::form::{button, choices, field, neighbor, page};
 use super::super::launcher::Launcher;
 use super::super::results::{banner, pill};
 use super::super::text_input::TextInput;
@@ -168,7 +168,7 @@ impl GardenerForm {
     }
 
     pub fn render(&self, window: &Window, cx: &Context<Launcher>) -> Div {
-        wide_overlay(
+        page(
             div()
                 .child(
                     div()
@@ -176,9 +176,6 @@ impl GardenerForm {
                         .flex_none()
                         .items_center()
                         .gap_2()
-                        .child(heading("System 2 gardener"))
-                        .children(self.is_saving.then(|| pill(theme::WARNING, "saving")))
-                        .child(div().flex_1())
                         .child(choices(
                             "Status",
                             STATES
@@ -188,7 +185,8 @@ impl GardenerForm {
                             Launcher::choose_in_gardener_form,
                             window,
                             cx,
-                        )),
+                        ))
+                        .children(self.is_saving.then(|| pill(theme::TEAL, "saving"))),
                 )
                 .children(self.render_banner())
                 .child(choices(
@@ -205,11 +203,12 @@ impl GardenerForm {
                     div()
                         .flex()
                         .flex_none()
+                        .flex_wrap()
                         .gap_3()
                         .child(
                             field("Base URL", &self.base_url, window, cx)
                                 .flex_1()
-                                .min_w_0(),
+                                .min_w(px(180.)),
                         )
                         .child(field("Model", &self.model, window, cx).w(px(MODEL_WIDTH)))
                         .child(
@@ -220,6 +219,7 @@ impl GardenerForm {
                     div()
                         .flex()
                         .flex_none()
+                        .flex_wrap()
                         .items_end()
                         .gap_3()
                         .child(choices(
@@ -233,7 +233,7 @@ impl GardenerForm {
                         ))
                         .children(
                             self.render_key(window, cx)
-                                .map(|field| field.flex_1().min_w_0()),
+                                .map(|field| field.flex_1().min_w(px(180.))),
                         ),
                 )
                 .child(Self::render_buttons(cx)),
@@ -273,11 +273,7 @@ impl GardenerForm {
             .justify_end()
             .gap_2()
             .child(
-                button("cancel-gardener", "Cancel", theme::TEXT_MUTED)
-                    .on_click(cx.listener(|launcher, _, _, cx| launcher.leave_gardener(cx))),
-            )
-            .child(
-                button("save-gardener", "Save", theme::ACCENT)
+                button("save-gardener", "Save", theme::TEXT)
                     .on_click(cx.listener(|launcher, _, _, cx| launcher.save_gardener(false, cx))),
             )
             .child(

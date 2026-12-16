@@ -1,11 +1,13 @@
+use std::fs;
 use std::sync::Arc;
 
 use image::{GenericImageView, ImageFormat};
 use mimir_client_sdk::UploadFile;
-use mimir_desktop::capture::edit_request;
-use mimir_desktop::recall::{Loadable, RecallCommand, Tone};
+use mimir_desktop::edit::{Details, add_tags, preview_tags, remove_tag};
+use mimir_desktop::files::{attached, opened_path};
+use mimir_desktop::recall::{Loadable, RecallCommand, RecallState, Tone};
 use mimir_platform::ClipboardContent;
-use mimir_protocol::{ItemStatus, ItemSummary, PatchField};
+use mimir_protocol::{BlobSummary, ItemStatus, ItemSummary, PatchField, UpdateItemRequest};
 
 use crate::common::{
     FakeClipboard, LiveServer, encoded_image, select, start_recall, start_recall_with, wait_for,
@@ -61,82 +63,198 @@ async fn copy_writes_text_or_a_png_image_to_the_clipboard() {
 }
 
 #[tokio::test]
-async fn edits_send_only_what_changed_and_can_clear_the_note() {
+async fn detail_edits_send_only_what_changed_and_clearing_restores_the_plugin_title() {
     let server = LiveServer::start().await;
     let id = server.create_text("editable").await;
+    let enriched = server.enrich(&id, "Plugin title", &[]).await;
     let recall = start_recall(&server.client);
     select(&recall, &id).await;
 
-    let edit = async |note: &str, tags: &str| {
+    let edit = async |title: &str, note: &str| {
         let item = recall.state().selected_item().unwrap().clone();
-        let request = edit_request(&item, "", note, tags).unwrap();
+        let edited = Details {
+            title: title.to_string(),
+            note: note.to_string(),
+        };
+        let request = Details::from(&item).changes_to(&edited).unwrap();
         recall
             .update_item(id.clone(), request.clone())
             .await
             .unwrap();
         let shown = recall.state().detail.ready().unwrap().summary.clone();
         let stored = server.client.get_item(&id).await.unwrap().summary;
+        assert_eq!(shown.user_title, stored.user_title);
         assert_eq!(shown.user_note, stored.user_note);
-        assert_eq!(shown.user_tags, stored.user_tags);
         (request, stored)
     };
 
-    let (_, annotated) = edit("remember\nthis", "Rust, gpui").await;
+    let unchanged = Details::from(&enriched);
+    assert_eq!(unchanged.changes_to(&unchanged), None);
+
+    let (request, annotated) = edit("", "remember\nthis").await;
+    assert_eq!(request.user_title, PatchField::Missing);
     assert_eq!(annotated.user_note.as_deref(), Some("remember\nthis"));
-    assert_eq!(annotated.user_tags, ["rust", "gpui"]);
 
-    let (request, retagged) = edit("remember\nthis", "wayland").await;
+    let (request, renamed) = edit(" Mine ", "remember\nthis").await;
     assert_eq!(request.user_note, PatchField::Missing);
-    assert_eq!(retagged.user_note, annotated.user_note);
-    assert_eq!(retagged.user_tags, ["wayland"]);
+    assert_eq!(renamed.resolved_title.as_deref(), Some("Mine"));
+    assert_eq!(renamed.user_note, annotated.user_note);
 
-    let (request, cleared) = edit("  ", "wayland").await;
+    let (request, cleared) = edit("", "  ").await;
+    assert_eq!(request.user_title, PatchField::Null);
     assert_eq!(request.user_note, PatchField::Null);
-    assert_eq!(request.user_tags, None);
+    assert_eq!(cleared.resolved_title.as_deref(), Some("Plugin title"));
     assert_eq!(cleared.user_note, None);
-    assert_eq!(edit_request(&cleared, "", "", "wayland"), None);
 }
 
 #[tokio::test]
-async fn edits_can_rename_an_item_and_remove_or_restore_automatic_tags() {
+async fn automatic_tags_can_be_accepted_suppressed_and_added_back() {
     let server = LiveServer::start().await;
     let id = server.create_text("tagged by a plugin").await;
     let plugin_tags = ["machine learning", "web"];
-    let enriched = server.enrich(&id, "Plugin title", &plugin_tags).await;
-    let edit = async |item: &ItemSummary, title: &str, note: &str, tags: &str| {
-        let request = edit_request(item, title, note, tags).unwrap();
-        let updated = server.client.update_item(&id, &request).await.unwrap();
-        (request, updated)
+    server.enrich(&id, "Plugin title", &plugin_tags).await;
+    let recall = start_recall(&server.client);
+    select(&recall, &id).await;
+
+    let item = || recall.state().selected_item().unwrap().clone();
+    let apply = async |request: Option<UpdateItemRequest>| {
+        let request = request.unwrap();
+        let mut expected = item();
+        preview_tags(&mut expected, &request);
+        recall.update_item(id.clone(), request).await.unwrap();
+        let updated = item();
+        let names = |item: &ItemSummary| -> Vec<(String, bool)> {
+            let tags = item.resolved_tags.iter().cloned();
+            tags.map(|tag| (tag.clone(), !item.user_tags.contains(&tag)))
+                .collect()
+        };
+        (names(&expected), names(&updated))
     };
+    let tag = |name: &str, is_auto: bool| (name.to_string(), is_auto);
+    let names = |tags: &[&str]| -> Vec<String> { tags.iter().map(|t| (*t).to_string()).collect() };
 
-    let shown = "machine learning, web";
-    assert_eq!(edit_request(&enriched, "", "", shown), None);
-    let (request, annotated) = edit(&enriched, "", "note", shown).await;
-    assert_eq!((request.user_tags, request.removed_tags), (None, None));
+    let (expected, accepted) = apply(add_tags(&item(), &names(&["web"]))).await;
+    assert_eq!(accepted, expected);
+    assert_eq!(accepted, [tag("web", false), tag("machine learning", true)]);
+    assert_eq!(add_tags(&item(), &names(&["web"])), None);
 
-    let (request, renamed) = edit(&annotated, " Mine ", "note", "machine learning, gpui").await;
-    assert_eq!(request.user_note, PatchField::Missing);
-    assert_eq!(request.user_title, PatchField::Value("Mine".into()));
-    assert_eq!(request.user_tags, Some(vec!["gpui".into()]));
-    assert_eq!(request.removed_tags, Some(vec!["web".into()]));
-    assert_eq!(renamed.resolved_title.as_deref(), Some("Mine"));
-    assert_eq!(renamed.resolved_tags, ["gpui", "machine learning"]);
+    let (expected, suppressed) = apply(remove_tag(&item(), "machine learning")).await;
+    assert_eq!(suppressed, expected);
+    assert_eq!(suppressed, [tag("web", false)]);
+    assert_eq!(item().removed_tags, ["machine learning"]);
+    assert_eq!(remove_tag(&item(), "machine learning"), None);
+
+    let (expected, removed) = apply(remove_tag(&item(), "web")).await;
+    assert_eq!(removed, expected);
+    assert_eq!(removed, []);
 
     let reclassified = server.enrich(&id, "Newer title", &plugin_tags).await;
-    assert_eq!(reclassified.resolved_title, renamed.resolved_title);
-    assert_eq!(reclassified.resolved_tags, renamed.resolved_tags);
+    assert_eq!(reclassified.resolved_tags, [""; 0]);
 
-    let retyped = "gpui, machine learning, Web";
-    let (request, restored) = edit(&reclassified, "", "note", retyped).await;
-    assert_eq!(request.user_title, PatchField::Null);
-    assert_eq!(request.removed_tags, Some(Vec::new()));
-    assert_eq!(restored.resolved_title.as_deref(), Some("Newer title"));
-    assert_eq!(restored.user_tags, ["gpui", "web"]);
-    assert_eq!(restored.resolved_tags, ["gpui", "web", "machine learning"]);
+    let (expected, restored) = apply(add_tags(&item(), &names(&["gpui", "web"]))).await;
+    assert_eq!(restored, expected);
+    assert_eq!(restored, [tag("gpui", false), tag("web", false)]);
+    assert_eq!(item().removed_tags, ["machine learning"]);
+}
 
-    let (_, removed_again) = edit(&restored, "", "note", "gpui, machine learning").await;
-    assert_eq!(removed_again.resolved_tags, ["gpui", "machine learning"]);
-    assert_eq!(removed_again.removed_tags, ["web"]);
+#[tokio::test]
+async fn edits_sent_together_are_applied_in_order() {
+    let server = LiveServer::start().await;
+    let id = server.create_text("busy").await;
+    let recall = start_recall(&server.client);
+    select(&recall, &id).await;
+
+    let notes: Vec<String> = (0..20).map(|index| format!("note {index}")).collect();
+    let saves = notes.iter().map(|note| {
+        let request = UpdateItemRequest {
+            user_note: PatchField::Value(note.clone()),
+            ..UpdateItemRequest::default()
+        };
+        recall.update_item(id.clone(), request)
+    });
+    for saved in saves.collect::<Vec<_>>() {
+        saved.await.unwrap();
+    }
+    let stored = server.client.get_item(&id).await.unwrap().summary;
+    assert_eq!(stored.user_note.as_ref(), notes.last());
+}
+
+#[tokio::test]
+async fn attached_files_are_listed_and_saved_to_disk() {
+    let server = LiveServer::start().await;
+    let image = server.create_image(10).await;
+    assert_eq!(attached(&image), Vec::<&BlobSummary>::new());
+
+    let upload = UploadFile::new("text/plain", b"hello".as_slice()).with_filename("../notes.txt");
+    let detail = server.upload(upload).await;
+    let files = attached(&detail);
+    let [blob] = files[..] else {
+        panic!("expected one file, got {files:?}");
+    };
+
+    let recall = start_recall(&server.client);
+    let dir = tempfile::tempdir().unwrap();
+    let path = opened_path(dir.path(), blob);
+    assert!(path.starts_with(dir.path()));
+    assert_eq!(path.parent().unwrap().parent(), Some(dir.path()));
+    let save = |blob_id: &str| {
+        recall.save_blob(detail.summary.id.clone(), blob_id.to_string(), path.clone())
+    };
+    save(&blob.id).await.unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"hello");
+    assert!(save("missing").await.is_err());
+}
+
+#[tokio::test]
+async fn trash_restores_items_and_purges_only_after_a_second_press() {
+    let server = LiveServer::start().await;
+    let kept = server.create_text("kept").await;
+    let purged = server.create_text("purged").await;
+    let restored = server.create_text("restored").await;
+    for id in [&purged, &restored] {
+        server.client.delete_item(id).await.unwrap();
+    }
+    let recall = start_recall(&server.client);
+    let holds = |ids: &[&String]| {
+        let ids: Vec<String> = ids.iter().copied().cloned().collect();
+        move |state: &RecallState| {
+            let items = state.trash.items.ready();
+            items.is_some_and(|items| {
+                items.len() == ids.len() && items.iter().all(|item| ids.contains(&item.id))
+            })
+        }
+    };
+
+    recall.send(RecallCommand::LoadTrash);
+    wait_for(&recall, holds(&[&purged, &restored])).await;
+
+    recall.send(RecallCommand::Restore(restored.clone()));
+    wait_for_toast(&recall, "Item restored").await;
+    wait_for(&recall, holds(&[&purged])).await;
+    wait_for(&recall, |state| {
+        state.items.iter().any(|item| item.id == restored)
+    })
+    .await;
+
+    let is_armed = |state: &RecallState| state.trash.pending_purge.is_some();
+    recall.send(RecallCommand::Purge(purged.clone()));
+    wait_for(&recall, is_armed).await;
+    recall.send(RecallCommand::CancelDelete);
+    wait_for(&recall, |state| !is_armed(state)).await;
+    server.client.get_item(&purged).await.unwrap_err();
+    assert!(holds(&[&purged])(&recall.state()));
+
+    recall.send(RecallCommand::Purge(purged.clone()));
+    recall.send(RecallCommand::Purge(purged.clone()));
+    wait_for_toast(&recall, "deleted forever").await;
+    wait_for(&recall, holds(&[])).await;
+    let gone = server.client.restore_item(&purged).await.unwrap_err();
+    assert!(gone.is_not_found());
+
+    server.client.delete_item(&kept).await.unwrap();
+    wait_for(&recall, holds(&[&kept])).await;
+    server.client.restore_item(&kept).await.unwrap();
+    wait_for(&recall, holds(&[])).await;
 }
 
 #[tokio::test]
@@ -166,7 +284,7 @@ async fn delete_needs_a_second_press_on_the_same_item() {
     select(&recall, &newer).await;
     let armed = |id: &str| {
         let id = id.to_string();
-        move |state: &mimir_desktop::recall::RecallState| state.pending_delete.as_ref() == Some(&id)
+        move |state: &RecallState| state.pending_delete.as_ref() == Some(&id)
     };
 
     recall.send(RecallCommand::Delete);

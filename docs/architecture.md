@@ -518,14 +518,16 @@ All endpoints are mounted under `/v1` and speak JSON (with multipart/binary stre
 - **Start (`mimir start`)**: Starts the launcher in the tray without opening its window, e.g. from the desktop's autostart. It does nothing when the launcher is already running.
 - **Summon (`mimir toggle`)**: Opens the window, focuses it when it is open but unfocused, and closes it to the tray when it is focused. Ctrl+W also closes it to the tray; Esc only steps back inside the window.
 - **Capture Mode**:
-  - Paste URL/text/image directly into the bar → Enter saves immediately and dismisses.
+  - `+ Capture`, or Ctrl+Shift+V, opens the capture form with the clipboard contents.
   - `mimir capture`, `mimir capture-screenshot`, and the tray menu save instantly in the background and confirm with a desktop notification; the launcher never opens.
-  - `--note`, or the shortcuts inside the bar, open the form instead → optional 1-line note/tag → Enter saves. The form opens inside the window when it is already open, and as a small overlay otherwise.
+  - `--note`, or the shortcuts inside the window, open the form instead → optional 1-line note/tag → Enter saves. The form opens inside the window when it is already open, and as a small overlay otherwise.
   - Drag & drop any file onto the window → saves as blob item.
-- **Recall Mode**:
-  - Type to live-search (`kind:screenshot rust`, free text, tags).
-  - Split preview pane renders native GPUI views: GPU-decoded images/screenshots, formatted readable articles, syntax-aware snippets, metadata badges, and live enrichment status via SSE.
-  - One-keystroke actions: copy content/image, open source URL, edit tags/note, re-classify, delete.
+- **Workspace**: A rail, an index list, and an inspector. Every view is a route: Browse, Trash, Garden, or Settings (Classifier, Profiles, Gardener). Esc goes back one step at a time: command list, inspector, search, then Browse.
+  - **Rail**: All, collections, kinds, Garden, Trash, and Settings. It has labels from 1280px, is a compact icon rail from 720px, and opens from the top bar below that. A kind writes `kind:<kind>` into the search box, which is the only place filters live.
+  - **Search** (`/` or Ctrl+K): Type to live-search (`kind:screenshot rust`, free text, tags). `>` lists commands.
+  - **Index list**: Up/Down moves the selection. Enter copies, Ctrl+O opens the link, Ctrl+R reprocesses, and Ctrl+D twice deletes.
+  - **Inspector** (click a row, or Ctrl+E to edit the title): Title and note save when they lose focus. Your tags are bronze and automatic tags are teal; `+` accepts an automatic tag and `×` removes a tag for good, also after reprocessing. Click a tag, kind, or category to filter by it. Attached files open from a private runtime directory or save to a chosen path.
+  - **Trash**: Restore an item, or click twice to delete it forever.
 - **Taxonomy Gardener (Ctrl+Shift+G, or `Taxonomy Gardener` in the command palette)**:
   - Shows the settings form until the gardener is enabled, then analyzes the vault right away.
   - Review list: Up/Down moves, Space or a click toggles a suggestion, Enter applies, Ctrl+Enter applies and reprocesses the matching items, Ctrl+R runs it again.

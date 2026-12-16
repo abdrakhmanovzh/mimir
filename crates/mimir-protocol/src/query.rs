@@ -33,7 +33,7 @@ pub struct SearchQuery {
 pub fn parse_search_query(input: &str) -> SearchQuery {
     let mut query = SearchQuery::default();
 
-    for token in tokenize(input) {
+    for token in search_terms(input) {
         let (negated, body) = match token.strip_prefix('-') {
             Some(rest) if !rest.is_empty() => (true, rest),
             _ => (false, token),
@@ -75,7 +75,8 @@ fn parse_filter(key: &str, value: &str) -> Option<SearchFilter> {
     }
 }
 
-fn tokenize(input: &str) -> Vec<&str> {
+#[must_use]
+pub fn search_terms(input: &str) -> Vec<&str> {
     let mut tokens = Vec::new();
     let mut token_start: Option<usize> = None;
     let mut in_quotes = false;

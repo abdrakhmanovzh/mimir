@@ -1,4 +1,5 @@
 use std::io::Cursor;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use image::{ImageFormat, guess_format, load_from_memory};
@@ -69,6 +70,24 @@ pub async fn copy_primary(
     };
     clipboard.write_text(text).await?;
     Ok(message)
+}
+
+pub async fn save_blob(
+    client: &MimirClient,
+    blobs: &BlobCache,
+    item_id: &str,
+    blob_id: &str,
+    path: PathBuf,
+) -> DesktopResult<()> {
+    let blob = blobs.fetch(client, item_id, blob_id).await?;
+    let written = async {
+        if let Some(folder) = path.parent() {
+            tokio::fs::create_dir_all(folder).await?;
+        }
+        tokio::fs::write(&path, &blob.bytes).await
+    };
+    let written = written.await;
+    written.map_err(|source| DesktopError::WriteFile { path, source })
 }
 
 async fn into_png(blob: Arc<CachedBlob>) -> DesktopResult<Bytes> {
