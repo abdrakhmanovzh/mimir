@@ -225,9 +225,32 @@ impl ProfileConfig {
                 Err("bind must use a fixed port".into())
             }
             Self::LocalManaged(_) => Ok(()),
-            Self::Remote(remote) => parse_http_url(&remote.base_url)
-                .map(|_| ())
-                .map_err(|reason| format!("invalid base_url {:?}: {reason}", remote.base_url)),
+            Self::Remote(remote) => {
+                parse_http_url(&remote.base_url).map_err(|reason| {
+                    format!("invalid base_url {:?}: {reason}", remote.base_url)
+                })?;
+                remote.auth.validate()
+            }
+        }
+    }
+}
+
+impl RemoteAuth {
+    fn validate(&self) -> Result<(), String> {
+        let filled = |label: &str, value: &str| {
+            if value.trim().is_empty() {
+                Err(format!("auth {label} must not be empty"))
+            } else {
+                Ok(())
+            }
+        };
+        match self {
+            Self::None => Ok(()),
+            Self::Bearer { token } => filled("token", token),
+            Self::BearerEnv { env } => filled("env", env),
+            Self::HeaderEnv { name, env } => {
+                filled("header name", name).and_then(|()| filled("env", env))
+            }
         }
     }
 }

@@ -12,6 +12,20 @@ pub enum DesktopError {
     Client(#[from] ClientError),
     #[error("profile {name:?} is not defined; available profiles: {available}")]
     UnknownProfile { name: String, available: String },
+    #[error("profile {0:?} already exists; edit it instead, or pick another name")]
+    DuplicateProfile(String),
+    #[error("profile name {0:?} is invalid: it must not be empty or contain spaces")]
+    InvalidProfileName(String),
+    #[error("{0:?} is the only profile, so it cannot be removed")]
+    LastProfile(String),
+    #[error("could not reach {url}: {reason}")]
+    Unreachable { url: String, reason: String },
+    #[error("{url} rejected the credentials: {reason}")]
+    Unauthorized { url: String, reason: String },
+    #[error("{url} did not answer like a Sinus server: {reason}")]
+    UnexpectedAnswer { url: String, reason: String },
+    #[error("failed to read the token from standard input: {0}")]
+    TokenInput(#[source] io::Error),
     #[error("environment variable {0} is required by the selected profile but is missing or empty")]
     MissingAuthEnv(String),
     #[error("{0}")]

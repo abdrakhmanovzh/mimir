@@ -13,15 +13,19 @@ use super::edit_form::EditForm;
 use super::footer::Footer;
 use super::form::focus_neighbor;
 use super::preview::{self, RecentImages};
-use super::profiles::ProfilePicker;
+use super::profile_form::{CHOICE_KEY_CONTEXT, ProfileForm};
+use super::profiles::{PICKER_KEY_CONTEXT, ProfilePicker};
 use super::text_input::{InputEvent, TextInput};
 use super::theme::{self, Fonts};
 use super::{collections, commands, results};
 use crate::capture::{CaptureDraft, CaptureSeed};
 use crate::error::DesktopResult;
 use crate::palette::{CommandEffect, PaletteHandle, PaletteState, command_input};
+use crate::profile::ProfileSummary;
 use crate::recall::{RecallCommand, RecallHandle, RecallState, Toast, Tone};
-use crate::services::{ProfileSwitcher, SwitchOutcome, WindowCommand, WindowRequests};
+use crate::services::{ProfileSwitcher, WindowCommand, WindowRequests};
+
+mod profile_flow;
 
 const KEY_CONTEXT: &str = "Launcher";
 const SEARCH_PLACEHOLDER: &str = "Search vault... (e.g. kind:screenshot tag:rust, > for commands)";
@@ -41,17 +45,22 @@ actions!(
         Edit,
         FocusNext,
         FocusPrevious,
+        NewProfile,
+        NextChoice,
         OpenUrl,
+        PreviousChoice,
         Quit,
         Reprocess,
         SelectNext,
         SelectPrevious,
+        TestConnection,
         ToggleProfiles,
     ]
 );
 
-pub fn key_bindings() -> [KeyBinding; 18] {
+pub fn key_bindings() -> [KeyBinding; 23] {
     let context = Some(KEY_CONTEXT);
+    let choice = Some(CHOICE_KEY_CONTEXT);
     [
         KeyBinding::new("ctrl-shift-n", CaptureClipboard, context),
         KeyBinding::new("ctrl-shift-v", CaptureClipboard, context),
@@ -70,7 +79,12 @@ pub fn key_bindings() -> [KeyBinding; 18] {
         KeyBinding::new("ctrl-n", SelectNext, context),
         KeyBinding::new("up", SelectPrevious, context),
         KeyBinding::new("ctrl-p", SelectPrevious, context),
+        KeyBinding::new("ctrl-t", TestConnection, context),
         KeyBinding::new("ctrl-shift-p", ToggleProfiles, context),
+        KeyBinding::new("ctrl-n", NewProfile, Some(PICKER_KEY_CONTEXT)),
+        KeyBinding::new("right", NextChoice, choice),
+        KeyBinding::new("space", NextChoice, choice),
+        KeyBinding::new("left", PreviousChoice, choice),
     ]
 }
 
@@ -79,6 +93,7 @@ enum Mode {
     Capture(CaptureForm),
     Edit(EditForm),
     Profiles(ProfilePicker),
+    ProfileForm(Box<ProfileForm>),
 }
 
 pub struct Launcher {
@@ -91,6 +106,7 @@ pub struct Launcher {
     palette: PaletteHandle,
     palette_state: PaletteState,
     profiles: ProfileSwitcher,
+    profile_list: Vec<ProfileSummary>,
     switching_to: Option<String>,
     window_requests: WindowRequests,
     toast: Option<Toast>,
@@ -143,6 +159,16 @@ impl Launcher {
         })
         .detach();
 
+        let mut profile_updates = profiles.subscribe();
+        cx.spawn(async move |this, cx| {
+            while profile_updates.changed().await.is_ok() {
+                if this.update(cx, Self::refresh_profiles).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         Self {
             mode: Mode::Recall,
             mode_serial: 0,
@@ -152,6 +178,7 @@ impl Launcher {
             recall,
             palette_state: palette.state(),
             palette,
+            profile_list: profiles.profiles(),
             profiles,
             switching_to: None,
             window_requests,
@@ -202,29 +229,6 @@ impl Launcher {
             }
         });
         cx.notify();
-    }
-
-    pub fn toggle_profiles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.mode {
-            Mode::Recall => self.pick_profile(cx),
-            Mode::Profiles(_) => self.set_mode(Mode::Recall, cx),
-            Mode::Capture(_) | Mode::Edit(_) => return,
-        }
-        window.focus(&self.focus_handle(cx), cx);
-    }
-
-    fn pick_profile(&mut self, cx: &mut Context<Self>) {
-        self.recall.send(RecallCommand::CancelDelete);
-        let active = self
-            .profiles
-            .profiles()
-            .iter()
-            .position(|profile| profile.name == self.state.profile);
-        let picker = ProfilePicker {
-            focus: cx.focus_handle(),
-            selected: active.unwrap_or_default(),
-        };
-        self.set_mode(Mode::Profiles(picker), cx);
     }
 
     pub fn click_command(&mut self, id: String, cx: &mut Context<Self>) {
@@ -306,35 +310,6 @@ impl Launcher {
         cx.notify();
     }
 
-    pub fn switch_profile(&mut self, name: String, cx: &mut Context<Self>) {
-        self.set_mode(Mode::Recall, cx);
-        if name == self.state.profile || self.switching_to.is_some() {
-            return;
-        }
-        self.switching_to = Some(name.clone());
-        let profiles = self.profiles.clone();
-        cx.spawn(async move |this, cx| {
-            let toast = match profiles.switch(name.clone()).await {
-                Ok(SwitchOutcome::Switched) => {
-                    Toast::new(Tone::Success, format!("Switched to {name}"))
-                }
-                Ok(SwitchOutcome::NotPersisted(reason)) => Toast::new(
-                    Tone::Warning,
-                    format!("Switched to {name}, but it was not remembered: {reason}"),
-                ),
-                Err(err) => Toast::new(Tone::Error, err.to_string()),
-            };
-            let finished = this.update(cx, |this, cx| {
-                this.switching_to = None;
-                this.show_toast(toast, cx);
-            });
-            if finished.is_err() {
-                tracing::debug!("launcher closed during a profile switch");
-            }
-        })
-        .detach();
-    }
-
     fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
         self.mode = mode;
         self.mode_serial += 1;
@@ -355,7 +330,7 @@ impl Launcher {
     }
 
     fn apply(&mut self, state: RecallState, cx: &mut Context<Self>) {
-        if state.profile != self.state.profile {
+        if state.session != self.state.session {
             self.has_stale_images = true;
             self.set_search("", cx);
             if matches!(self.mode, Mode::Edit(_)) {
@@ -397,8 +372,13 @@ impl Launcher {
     }
 
     fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
-        match &self.mode {
+        match &mut self.mode {
             Mode::Capture(form) if form.hides_window => self.close_window(),
+            Mode::Profiles(picker) if picker.pending_delete.is_some() => {
+                picker.pending_delete = None;
+                cx.notify();
+            }
+            Mode::ProfileForm(_) => self.leave_profile_form(cx),
             Mode::Capture(_) | Mode::Edit(_) | Mode::Profiles(_) => {
                 self.enter_mode(Mode::Recall, window, cx);
             }
@@ -420,16 +400,20 @@ impl Launcher {
             Mode::Recall => self.recall.send(RecallCommand::Copy),
             Mode::Capture(_) => self.save_capture(cx),
             Mode::Edit(_) => self.save_edit(cx),
-            Mode::Profiles(picker) => {
-                let selected = self.profiles.profiles().get(picker.selected);
-                if let Some(name) = selected.map(|profile| profile.name.clone()) {
+            Mode::Profiles(_) => {
+                if let Some(name) = self.picked_profile() {
                     self.switch_profile(name, cx);
                 }
             }
+            Mode::ProfileForm(_) => self.save_profile(cx),
         }
     }
 
     fn edit(&mut self, _: &Edit, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(name) = self.picked_profile() {
+            self.edit_profile(&name, cx);
+            return;
+        }
         if !matches!(self.mode, Mode::Recall) || self.shows_commands(cx) {
             return;
         }
@@ -440,6 +424,13 @@ impl Launcher {
         }
     }
 
+    fn delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
+        match self.picked_profile() {
+            Some(name) => self.delete_profile(name, cx),
+            None => self.recall_action(RecallCommand::Delete, cx),
+        }
+    }
+
     fn move_selection(&mut self, step: isize, command: RecallCommand, cx: &mut Context<Self>) {
         let shows_commands = self.shows_commands(cx);
         match &mut self.mode {
@@ -447,16 +438,20 @@ impl Launcher {
             Mode::Recall if shows_commands => self.palette.select_next(),
             Mode::Recall => self.recall.send(command),
             Mode::Profiles(picker) => {
-                let last = self.profiles.profiles().len().saturating_sub(1);
-                picker.selected = picker.selected.saturating_add_signed(step).min(last);
+                let last = self.profile_list.len().saturating_sub(1);
+                picker.select(picker.selected().saturating_add_signed(step).min(last));
                 cx.notify();
             }
-            Mode::Capture(_) | Mode::Edit(_) => {}
+            Mode::Capture(_) | Mode::Edit(_) | Mode::ProfileForm(_) => {}
         }
     }
 
     fn cycle(&mut self, is_forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let inputs = match &self.mode {
+        let handles = |inputs: Vec<&Entity<TextInput>>| -> Vec<_> {
+            let handles = inputs.into_iter().map(|input| input.focus_handle(cx));
+            handles.collect()
+        };
+        let targets = match &self.mode {
             Mode::Recall if self.shows_commands(cx) => return,
             Mode::Recall => {
                 self.recall.send(if is_forward {
@@ -466,12 +461,13 @@ impl Launcher {
                 });
                 return;
             }
-            Mode::Capture(form) => form.inputs(),
-            Mode::Edit(form) => form.inputs(),
+            Mode::Capture(form) => handles(form.inputs()),
+            Mode::Edit(form) => handles(form.inputs()),
+            Mode::ProfileForm(form) => form.focus_targets(cx),
             Mode::Profiles(_) => return,
         };
-        let steps = if is_forward { 1 } else { inputs.len() - 1 };
-        focus_neighbor(&inputs, steps, window, cx);
+        let steps = if is_forward { 1 } else { targets.len() - 1 };
+        focus_neighbor(&targets, steps, window, cx);
         cx.notify();
     }
 
@@ -607,14 +603,22 @@ impl Launcher {
     }
 
     fn hints(&self, cx: &App) -> &'static str {
-        match self.mode {
+        match &self.mode {
             Mode::Recall if self.shows_commands(cx) => "↑↓ Navigate · Enter Run · Esc Close",
             Mode::Recall => {
                 "Enter Copy · Ctrl+O Open · Ctrl+E Edit · Ctrl+R Reprocess · Ctrl+D Delete"
             }
             Mode::Capture(_) => "Enter Save · Shift+Enter New line · Tab Next field · Esc Cancel",
             Mode::Edit(_) => "Enter Save · Tab Next field · Esc Cancel",
-            Mode::Profiles(_) => "↑↓ Navigate · Enter Switch · Esc Close",
+            Mode::Profiles(picker) if picker.pending_delete.is_some() => {
+                "Ctrl+D Delete · Esc Cancel"
+            }
+            Mode::Profiles(_) => {
+                "Enter Switch · Ctrl+N New · Ctrl+E Edit · Ctrl+D Delete · Esc Close"
+            }
+            Mode::ProfileForm(_) => {
+                "Enter Save · Ctrl+T Test · Tab Next field · ←→ Choose · Esc Back"
+            }
         }
     }
 
@@ -667,7 +671,9 @@ impl Launcher {
         }
         let image = match &self.mode {
             Mode::Capture(form) => form.preview(),
-            Mode::Recall | Mode::Edit(_) | Mode::Profiles(_) => self.state.preview.ready(),
+            Mode::Recall | Mode::Edit(_) | Mode::Profiles(_) | Mode::ProfileForm(_) => {
+                self.state.preview.ready()
+            }
         };
         if let Some(image) = image {
             self.images.retain(image, window, cx);
@@ -687,6 +693,7 @@ impl Focusable for Launcher {
             Mode::Capture(form) => form.initial_input(cx).focus_handle(cx),
             Mode::Edit(form) => form.initial_input().focus_handle(cx),
             Mode::Profiles(picker) => picker.focus.clone(),
+            Mode::ProfileForm(form) => form.initial_input().focus_handle(cx),
         }
     }
 }
@@ -706,7 +713,7 @@ impl Render for Launcher {
         };
         let content = match &self.mode {
             Mode::Capture(form) => form.render(window, cx).into_any_element(),
-            Mode::Recall | Mode::Edit(_) | Mode::Profiles(_) => {
+            Mode::Recall | Mode::Edit(_) | Mode::Profiles(_) | Mode::ProfileForm(_) => {
                 self.render_vault(cx).into_any_element()
             }
         };
@@ -714,8 +721,9 @@ impl Render for Launcher {
             Mode::Recall | Mode::Capture(_) => None,
             Mode::Edit(form) => Some(form.render(window, cx)),
             Mode::Profiles(picker) => {
-                Some(picker.render(self.profiles.profiles(), &self.state.profile, cx))
+                Some(picker.render(&self.profile_list, &self.state.profile, cx))
             }
+            Mode::ProfileForm(form) => Some(form.render(window, cx)),
         };
 
         div()
@@ -747,8 +755,14 @@ impl Render for Launcher {
             .on_action(cx.listener(|this, _: &Reprocess, _, cx| {
                 this.recall_action(RecallCommand::Reprocess, cx);
             }))
-            .on_action(cx.listener(|this, _: &Delete, _, cx| {
-                this.recall_action(RecallCommand::Delete, cx);
+            .on_action(cx.listener(Self::delete))
+            .on_action(cx.listener(|this, _: &NewProfile, _, cx| this.add_profile(cx)))
+            .on_action(cx.listener(|this, _: &TestConnection, _, cx| this.test_profile(cx)))
+            .on_action(cx.listener(|this, _: &NextChoice, window, cx| {
+                this.step_choice(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PreviousChoice, window, cx| {
+                this.step_choice(false, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleProfiles, window, cx| {
                 this.toggle_profiles(window, cx);

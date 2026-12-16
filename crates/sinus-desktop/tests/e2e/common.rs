@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use image::{ImageFormat, RgbaImage};
-use sinus_client_sdk::{Bytes, SinusClient, UploadFile};
+use sinus_client_sdk::{Bytes, ClientAuth, ClientConfig, SinusClient, UploadFile};
 use sinus_core::BlobStore;
 use sinus_desktop::plugins::ClientPlugins;
 use sinus_desktop::recall::{RecallCommand, RecallHandle, RecallState, recall};
@@ -63,6 +63,16 @@ pub struct LiveServer {
 
 impl LiveServer {
     pub async fn start() -> Self {
+        Self::launch(None).await
+    }
+
+    pub async fn start_with_token(token: &str) -> Self {
+        Self::launch(Some(token)).await
+    }
+
+    async fn launch(token: Option<&str>) -> Self {
+        let auth_plugin = token.map_or("auth-none", |_| "auth-token");
+        let secrets = token.map(|token| ("SINUS_API_TOKEN".to_string(), token.to_string()));
         let dir = tempfile::tempdir().unwrap();
         let database = format!("sqlite://{}", dir.path().join("sinus.db").display());
         let db = Arc::new(SqliteStorage::connect(&database).await.unwrap());
@@ -72,18 +82,20 @@ impl LiveServer {
         let registry = PluginRegistry::load(
             RuntimeConfig {
                 embedded_plugins: bundled_plugins(),
-                enabled: Some(vec!["auth-none".to_string()]),
+                enabled: Some(vec![auth_plugin.to_string()]),
                 target: PluginTarget::Server,
                 ..RuntimeConfig::default()
             },
-            Arc::new(ServerHostBridge::new(&stores)),
+            Arc::new(
+                ServerHostBridge::new(&stores).with_env_overrides(secrets.into_iter().collect()),
+            ),
         )
         .unwrap();
         let state = AppState::new(
             stores,
             registry,
             AppSettings {
-                auth_plugin: "auth-none".to_string(),
+                auth_plugin: auth_plugin.to_string(),
                 max_upload_bytes: 4 * 1024 * 1024,
                 worker: WorkerSettings::default(),
             },
@@ -104,7 +116,11 @@ impl LiveServer {
         });
 
         Self {
-            client: SinusClient::from_url(url.clone()).unwrap(),
+            client: SinusClient::new(
+                ClientConfig::new(&url)
+                    .with_auth(token.map_or(ClientAuth::None, ClientAuth::bearer)),
+            )
+            .unwrap(),
             url,
             state,
             _dir: dir,

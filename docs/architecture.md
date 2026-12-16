@@ -528,5 +528,8 @@ Each phase delivers complete, tested modules rather than shallow prototypes:
   - Verified against real URLs (direct images, articles, non-HTML files) and mock/local OpenAI-compatible endpoints.
 - **Phase 3 — Native GPUI Desktop Launcher**
   - `sinus-platform` (global shortcuts, IPC wake CLI, region screenshots, clipboard, tray) and `sinus-desktop` (GPUI overlay, capture flows, live search, rich native previews, local managed server + remote profile switching, client-side Luau plugin hooks).
-- **Phase 4 — Hosted Scale & Power Plugins**
-  - `PostgresStorage` and `S3BlobStore` in `sinus-storage`, `auth-accounts`, `ocr-vision`, `archiver-web`, and `share-links`.
+- **Phase 4 — Personal Self-Hosting Polish, Web App & Power Plugins**
+  - **No-TOML desktop UX**: manage profiles (add/edit/remove/test connection) and settings directly in the GPUI app and via `sinus profile ...` CLI commands (`desktop.toml` remains internal storage).
+  - **Single-user personal hosting first**: self-hostable personal VPS with `auth-token` (plus SQLite + LocalFS, and optional `PostgresStorage` / `S3BlobStore`), keeping `owner_id` isolation and composable `auth.resolve` / `Actor` boundaries clean so multi-user `auth-accounts` can be added in a later version without core rewrites.
+  - **Web App (phone & browser access)**: mobile-friendly web UI served over the same `/v1` HTTP + SSE API (frontend stack to be chosen before implementation).
+  - **Power plugins**: `ocr-vision`, `archiver-web`, and `share-links` (`auth-accounts` deferred to a later multi-user iteration).

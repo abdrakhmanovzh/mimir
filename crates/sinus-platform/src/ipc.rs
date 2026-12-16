@@ -29,6 +29,7 @@ pub enum IpcCommand {
     Hide,
     Capture,
     CaptureScreenshot,
+    ReloadProfiles,
     Quit,
 }
 

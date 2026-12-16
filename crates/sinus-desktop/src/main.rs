@@ -1,17 +1,18 @@
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use sinus_desktop::cli::{Action, Invocation, LaunchOptions, USAGE, parse_args};
+use sinus_desktop::cli::{Action, Invocation, LaunchOptions, ProfileOptions, USAGE, parse_args};
 use sinus_desktop::error::{DesktopError, DesktopResult};
 use sinus_desktop::instance::{Wake, wake};
 use sinus_desktop::palette::palette;
 use sinus_desktop::plugins::ClientPlugins;
 use sinus_desktop::profile::ProfileStore;
+use sinus_desktop::profile::commands::run_profile_command;
 use sinus_desktop::recall::recall;
 use sinus_desktop::services::{Services, WindowCommand, WindowRequests};
 use sinus_desktop::ui::{self, LauncherSession};
 use sinus_platform::{Clipboard, SystemClipboard, SystemScreenshot, paths};
-use tokio::runtime::Builder;
+use tokio::runtime::{Builder, Runtime};
 use tracing_subscriber::EnvFilter;
 
 const DEFAULT_LOG_FILTER: &str = "warn,sinus=info,sinus_desktop=info";
@@ -25,8 +26,9 @@ fn main() -> ExitCode {
         )
         .init();
 
-    let options = match parse_args(std::env::args().skip(1)) {
-        Ok(Invocation::Run(options)) => options,
+    let outcome = match parse_args(std::env::args().skip(1)) {
+        Ok(Invocation::Run(options)) => run(options),
+        Ok(Invocation::Profile(options)) => manage_profiles(options),
         Ok(Invocation::Help) => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -37,7 +39,7 @@ fn main() -> ExitCode {
         }
     };
 
-    match run(options) {
+    match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err}");
@@ -46,14 +48,25 @@ fn main() -> ExitCode {
     }
 }
 
+fn client_runtime() -> DesktopResult<Runtime> {
+    Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(DesktopError::Runtime)
+}
+
+fn manage_profiles(options: ProfileOptions) -> DesktopResult<()> {
+    let report =
+        client_runtime()?.block_on(run_profile_command(options, &mut std::io::stdin().lock()))?;
+    println!("{report}");
+    Ok(())
+}
+
 fn run(options: LaunchOptions) -> DesktopResult<()> {
     let socket = options
         .socket
         .unwrap_or_else(paths::default_ipc_socket_path);
-    let wake_runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(DesktopError::Runtime)?;
+    let wake_runtime = client_runtime()?;
     if wake_runtime.block_on(wake(&socket, options.action))? != Wake::LaunchRequired {
         return Ok(());
     }

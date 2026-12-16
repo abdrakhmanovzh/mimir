@@ -1,12 +1,18 @@
+use std::future::pending;
 use std::pin::pin;
 use std::sync::Arc;
 
+use sinus_platform::ProfileConfig;
+use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::session::run_session;
 use super::stopped;
 use crate::error::{DesktopError, DesktopResult};
-use crate::profile::{ProfileStore, ProfileSummary, ServerTarget};
+use crate::profile::{
+    ConnectionCheck, ProfileStore, ProfileSummary, Profiles, ServerTarget, env_var, summarize,
+    test_connection,
+};
 use crate::recall::RecallDriver;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,98 +21,239 @@ pub enum SwitchOutcome {
     NotPersisted(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveOutcome {
+    Saved,
+    Activated,
+    Unusable(String),
+}
+
 #[derive(Debug)]
-pub struct SwitchRequest {
-    profile: String,
-    reply: oneshot::Sender<DesktopResult<SwitchOutcome>>,
+enum ProfileChange {
+    Switch(String),
+    Save {
+        original: Option<String>,
+        name: String,
+        profile: ProfileConfig,
+        activate: bool,
+    },
+    Remove(String),
+    Reload,
+}
+
+#[derive(Debug)]
+struct Applied {
+    active: String,
+    has_restarted: bool,
+    warning: Option<String>,
+}
+
+type Reply = oneshot::Sender<DesktopResult<Applied>>;
+
+#[derive(Debug)]
+struct ProfileRequest {
+    change: ProfileChange,
+    reply: Reply,
 }
 
 #[derive(Debug, Clone)]
 pub struct ProfileSwitcher {
-    profiles: Arc<[ProfileSummary]>,
-    requests: mpsc::UnboundedSender<SwitchRequest>,
+    profiles: watch::Receiver<Arc<Profiles>>,
+    requests: mpsc::UnboundedSender<ProfileRequest>,
+    runtime: Handle,
 }
 
 impl ProfileSwitcher {
-    pub(super) fn channel(
-        profiles: Vec<ProfileSummary>,
-    ) -> (Self, mpsc::UnboundedReceiver<SwitchRequest>) {
+    pub(super) fn channel(store: ProfileStore, runtime: Handle) -> (Self, ProfileDriver) {
         let (requests, inbox) = mpsc::unbounded_channel();
+        let (publisher, profiles) = watch::channel(Arc::new(store.profiles().clone()));
         let switcher = Self {
-            profiles: profiles.into(),
+            profiles,
             requests,
+            runtime,
         };
-        (switcher, inbox)
+        let driver = ProfileDriver {
+            store,
+            publisher,
+            requests: inbox,
+        };
+        (switcher, driver)
     }
 
     #[must_use]
-    pub fn profiles(&self) -> &[ProfileSummary] {
-        &self.profiles
+    pub fn profiles(&self) -> Vec<ProfileSummary> {
+        summarize(&self.profiles.borrow())
     }
 
-    pub async fn switch(&self, profile: String) -> DesktopResult<SwitchOutcome> {
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<ProfileConfig> {
+        self.profiles.borrow().get(name).cloned()
+    }
+
+    #[must_use]
+    pub fn subscribe(&self) -> watch::Receiver<Arc<Profiles>> {
+        self.profiles.clone()
+    }
+
+    pub async fn switch(&self, name: String) -> DesktopResult<SwitchOutcome> {
+        let applied = self.request(ProfileChange::Switch(name)).await?;
+        Ok(applied
+            .warning
+            .map_or(SwitchOutcome::Switched, SwitchOutcome::NotPersisted))
+    }
+
+    pub async fn upsert(
+        &self,
+        original_name: Option<String>,
+        name: String,
+        profile: ProfileConfig,
+        activate: bool,
+    ) -> DesktopResult<SaveOutcome> {
+        let change = ProfileChange::Save {
+            original: original_name,
+            name: name.clone(),
+            profile,
+            activate,
+        };
+        let applied = self.request(change).await?;
+        Ok(match applied.warning {
+            Some(reason) => SaveOutcome::Unusable(reason),
+            None if applied.active == name => SaveOutcome::Activated,
+            None => SaveOutcome::Saved,
+        })
+    }
+
+    pub async fn remove(&self, name: String) -> DesktopResult<String> {
+        let applied = self.request(ProfileChange::Remove(name)).await?;
+        Ok(applied.active)
+    }
+
+    pub async fn reload(&self) -> DesktopResult<bool> {
+        let applied = self.request(ProfileChange::Reload).await?;
+        Ok(applied.has_restarted)
+    }
+
+    pub async fn test_connection(&self, profile: ProfileConfig) -> DesktopResult<ConnectionCheck> {
+        let check = self
+            .runtime
+            .spawn(async move { test_connection(&profile, env_var).await });
+        check
+            .await
+            .map_err(|err| DesktopError::Rejected(format!("connection test failed: {err}")))?
+    }
+
+    async fn request(&self, change: ProfileChange) -> DesktopResult<Applied> {
         let stopped = || DesktopError::Rejected("the launcher is shutting down".to_string());
         let (reply, outcome) = oneshot::channel();
         self.requests
-            .send(SwitchRequest { profile, reply })
+            .send(ProfileRequest { change, reply })
             .map_err(|_| stopped())?;
         outcome.await.map_err(|_| stopped())?
     }
 }
 
-pub async fn run_profiles(
-    mut profiles: ProfileStore,
-    mut target: ServerTarget,
-    mut recall: RecallDriver,
-    mut switches: mpsc::UnboundedReceiver<SwitchRequest>,
-    stop: watch::Receiver<bool>,
-) {
-    let mut stop = pin!(stopped(stop));
-    loop {
-        let (end_session, session_stop) = watch::channel(false);
-        let ((), switch) = tokio::join!(run_session(target, &mut recall, session_stop), async {
-            let switch = tokio::select! {
-                () = stop.as_mut() => None,
-                switch = next_switch(&profiles, &mut switches) => switch,
-            };
-            end_session.send_replace(true);
-            switch
-        });
-        let Some((next_target, SwitchRequest { profile, reply })) = switch else {
-            return;
-        };
+#[derive(Debug)]
+pub(super) struct ProfileDriver {
+    store: ProfileStore,
+    publisher: watch::Sender<Arc<Profiles>>,
+    requests: mpsc::UnboundedReceiver<ProfileRequest>,
+}
 
-        recall.reset(&profile);
-        target = next_target;
-        let outcome = match profiles.activate(profile) {
-            Ok(()) => SwitchOutcome::Switched,
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to remember the active profile");
-                SwitchOutcome::NotPersisted(err.to_string())
-            }
-        };
-        if reply.send(Ok(outcome)).is_err() {
-            tracing::debug!("requester left before the profile switch finished");
+impl ProfileDriver {
+    pub(super) async fn run(
+        mut self,
+        mut target: DesktopResult<ServerTarget>,
+        mut recall: RecallDriver,
+        stop: watch::Receiver<bool>,
+    ) {
+        let mut stop = pin!(stopped(stop));
+        loop {
+            let (end_session, session_stop) = watch::channel(false);
+            let ((), restart) =
+                tokio::join!(run_session(target, &mut recall, session_stop), async {
+                    let restart = tokio::select! {
+                        () = stop.as_mut() => None,
+                        restart = self.next_restart() => Some(restart),
+                    };
+                    end_session.send_replace(true);
+                    restart
+                });
+            let Some((applied, reply)) = restart else {
+                return;
+            };
+
+            recall.reset(self.store.active());
+            target = self.store.resolve(self.store.active());
+            respond(reply, Ok(applied));
         }
+    }
+
+    async fn next_restart(&mut self) -> (Applied, Reply) {
+        while let Some(ProfileRequest { change, reply }) = self.requests.recv().await {
+            let previous = self.store.running_profile();
+            let outcome = self.apply(change);
+            self.publish();
+            let has_restarted = self.store.running_profile() != previous;
+            let applied = outcome.map(|warning| Applied {
+                active: self.store.active().to_string(),
+                has_restarted,
+                warning,
+            });
+            match applied {
+                Ok(applied) if has_restarted => return (applied, reply),
+                applied => respond(reply, applied),
+            }
+        }
+        pending().await
+    }
+
+    fn apply(&mut self, change: ProfileChange) -> DesktopResult<Option<String>> {
+        match change {
+            ProfileChange::Switch(name) => {
+                if name == self.store.active() {
+                    return Ok(None);
+                }
+                self.store.resolve(&name)?;
+                Ok(self.store.activate(name).err().map(|err| {
+                    tracing::warn!(error = %err, "failed to remember the active profile");
+                    err.to_string()
+                }))
+            }
+            ProfileChange::Save {
+                original,
+                name,
+                profile,
+                activate,
+            } => {
+                let problem = activate
+                    .then(|| ServerTarget::new(&profile, env_var))
+                    .and_then(Result::err)
+                    .map(|err| err.to_string());
+                let activate = activate && problem.is_none();
+                match original {
+                    Some(original) => self.store.replace(&original, name, profile, activate)?,
+                    None => self.store.add(name, profile, activate)?,
+                }
+                Ok(problem)
+            }
+            ProfileChange::Remove(name) => self.store.remove(&name).map(|_| None),
+            ProfileChange::Reload => self.store.reload().map(|_| None),
+        }
+    }
+
+    fn publish(&self) {
+        self.publisher.send_if_modified(|published| {
+            let is_changed = published.as_ref() != self.store.profiles();
+            if is_changed {
+                *published = Arc::new(self.store.profiles().clone());
+            }
+            is_changed
+        });
     }
 }
 
-async fn next_switch(
-    profiles: &ProfileStore,
-    switches: &mut mpsc::UnboundedReceiver<SwitchRequest>,
-) -> Option<(ServerTarget, SwitchRequest)> {
-    while let Some(request) = switches.recv().await {
-        let rejected = if request.profile == profiles.active() {
-            Ok(SwitchOutcome::Switched)
-        } else {
-            match profiles.resolve(&request.profile) {
-                Ok(target) => return Some((target, request)),
-                Err(err) => Err(err),
-            }
-        };
-        if request.reply.send(rejected).is_err() {
-            tracing::debug!("requester left before the profile switch was answered");
-        }
+fn respond(reply: Reply, outcome: DesktopResult<Applied>) {
+    if reply.send(outcome).is_err() {
+        tracing::debug!("requester left before the profile change was answered");
     }
-    std::future::pending().await
 }

@@ -7,6 +7,7 @@ use crate::cli::Action;
 use crate::error::{DesktopError, DesktopResult};
 
 const WAKE_TIMEOUT: Duration = Duration::from_secs(2);
+const RELOAD_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Wake {
@@ -25,6 +26,15 @@ pub async fn wake(socket: &Path, action: Action) -> DesktopResult<Wake> {
             }
             Action::Hide | Action::Quit => Wake::NothingRunning,
         }),
+        Err(err) => Err(err.into()),
+    }
+}
+
+pub async fn reload_profiles(socket: &Path) -> DesktopResult<Wake> {
+    match send_command(socket, IpcCommand::ReloadProfiles, RELOAD_TIMEOUT).await {
+        Ok(IpcResponse::Ok) => Ok(Wake::Delivered),
+        Ok(IpcResponse::Error { message }) => Err(DesktopError::Rejected(message)),
+        Err(PlatformError::NotRunning { .. }) => Ok(Wake::NothingRunning),
         Err(err) => Err(err.into()),
     }
 }

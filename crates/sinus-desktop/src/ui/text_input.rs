@@ -16,6 +16,7 @@ const KEY_CONTEXT: &str = "TextInput";
 const MULTILINE_KEY_CONTEXT: &str = "TextInput multiline";
 const CURSOR_WIDTH: Pixels = px(2.);
 const SELECTION_COLOR: u32 = 0x7aa2_f74d;
+const MASK: &str = "•";
 
 actions!(
     text_input,
@@ -66,6 +67,7 @@ pub struct TextInput {
     focus: FocusHandle,
     placeholder: &'static str,
     rows: u8,
+    is_masked: bool,
     buffer: TextBuffer,
     layout: Option<Rc<TextLayout>>,
 }
@@ -145,8 +147,16 @@ impl TextInput {
             focus: cx.focus_handle(),
             placeholder,
             rows: 1,
+            is_masked: false,
             buffer: TextBuffer::new(text, false),
             layout: None,
+        }
+    }
+
+    pub fn masked(placeholder: &'static str, cx: &mut Context<Self>) -> Self {
+        Self {
+            is_masked: true,
+            ..Self::single_line(placeholder, "", cx)
         }
     }
 
@@ -164,6 +174,7 @@ impl TextInput {
             focus: cx.focus_handle(),
             placeholder,
             rows,
+            is_masked: false,
             buffer,
             layout: None,
         }
@@ -243,11 +254,36 @@ impl TextInput {
 
     fn offset_at(&self, position: Point<Pixels>) -> Option<usize> {
         let layout = self.layout.as_ref().filter(|_| !self.is_empty())?;
-        Some(layout.offset_at(position - layout.origin))
+        let shown = layout.offset_at(position - layout.origin);
+        Some(if self.is_masked {
+            self.buffer.grapheme_offset(shown / MASK.len())
+        } else {
+            shown
+        })
+    }
+
+    fn shown_text(&self) -> String {
+        if self.is_masked {
+            MASK.repeat(self.buffer.graphemes_before(self.buffer.text().len()))
+        } else {
+            self.buffer.text().to_string()
+        }
+    }
+
+    fn shown_offset(&self, offset: usize) -> usize {
+        if self.is_masked {
+            self.buffer.graphemes_before(offset) * MASK.len()
+        } else {
+            offset
+        }
+    }
+
+    fn shown_range(&self, range: &Range<usize>) -> Range<usize> {
+        self.shown_offset(range.start)..self.shown_offset(range.end)
     }
 
     fn text_runs(&self, base: &TextRun) -> Vec<TextRun> {
-        let Some(marked) = self.buffer.marked() else {
+        let Some(marked) = self.buffer.marked().map(|range| self.shown_range(range)) else {
             return vec![base.clone()];
         };
         let plain = |len| TextRun {
@@ -283,6 +319,9 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
+        if self.is_masked {
+            return None;
+        }
         let range = self.buffer.utf8_range(&range_utf16);
         adjusted_range.replace(self.buffer.utf16_range(&range));
         self.buffer.text().get(range).map(str::to_string)
@@ -353,7 +392,7 @@ impl EntityInputHandler for TextInput {
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let layout = self.layout.as_ref()?;
-        let range = self.buffer.utf8_range(&range_utf16);
+        let range = self.shown_range(&self.buffer.utf8_range(&range_utf16));
         layout
             .selected_rows(&range, bounds.size.width)
             .into_iter()
@@ -478,7 +517,7 @@ impl Element for InputText {
                 rgb(theme::TEXT_FAINT).into(),
             )
         } else {
-            (SharedString::from(buffer.text().to_string()), style.color)
+            (SharedString::from(input.shown_text()), style.color)
         };
         let runs = input.text_runs(&TextRun {
             len: text.len(),
@@ -512,7 +551,7 @@ impl Element for InputText {
             scroll: point(px(0.), px(0.)),
         };
 
-        let cursor = layout.position(buffer.cursor());
+        let cursor = layout.position(input.shown_offset(buffer.cursor()));
         let previous = input.layout.as_ref().map(|layout| layout.scroll);
         let previous = previous.unwrap_or_default();
         layout.scroll = point(
@@ -529,13 +568,13 @@ impl Element for InputText {
         );
         layout.origin = bounds.origin - layout.scroll;
 
-        let selection = buffer.selection();
+        let selection = input.shown_range(buffer.selection());
         let (highlights, highlight_color) = if selection.is_empty() {
             let caret = Bounds::new(layout.origin + cursor, size(CURSOR_WIDTH, line_height));
             (vec![caret], rgb(theme::ACCENT))
         } else {
             (
-                layout.selected_rows(selection, bounds.size.width),
+                layout.selected_rows(&selection, bounds.size.width),
                 rgba(SELECTION_COLOR),
             )
         };

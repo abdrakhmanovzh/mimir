@@ -419,6 +419,9 @@ fn desktop_config_rejects_invalid_profiles() {
         "[profiles.local]\nmode = \"local_managed\"\nprot = 1",
         "[profiles.local]\nmode = \"remote\"\nbase_url = \"ftp://example.com\"",
         "[profiles.local]\nmode = \"remote\"\nbase_url = \"example.com\"",
+        "[profiles.local]\nmode = \"remote\"\nbase_url = \"https://a.b\"\nauth = { type = \"bearer\", token = \" \" }",
+        "[profiles.local]\nmode = \"remote\"\nbase_url = \"https://a.b\"\nauth = { type = \"bearer_env\", env = \"\" }",
+        "[profiles.local]\nmode = \"remote\"\nbase_url = \"https://a.b\"\nauth = { type = \"header_env\", name = \"\", env = \"KEY\" }",
         "[plugins]\ndir = [\"/opt/plugins\"]",
     ];
 

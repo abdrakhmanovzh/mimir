@@ -6,6 +6,7 @@ mod footer;
 mod form;
 mod launcher;
 mod preview;
+mod profile_form;
 mod profiles;
 mod results;
 mod text_buffer;

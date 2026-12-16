@@ -1,5 +1,6 @@
 use gpui::{
-    App, Div, Entity, Focusable, FontWeight, SharedString, Window, div, prelude::*, px, rgb,
+    App, Div, Entity, FocusHandle, Focusable, FontWeight, SharedString, Stateful, Window, div,
+    prelude::*, px, rgb,
 };
 
 use super::text_input::TextInput;
@@ -38,19 +39,29 @@ pub fn field(label: &'static str, input: &Entity<TextInput>, window: &Window, cx
         )
 }
 
-pub fn focus_neighbor(
-    inputs: &[&Entity<TextInput>],
-    steps: usize,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let focused = inputs
+pub fn focus_neighbor(targets: &[FocusHandle], steps: usize, window: &mut Window, cx: &mut App) {
+    let focused = targets
         .iter()
-        .position(|input| input.focus_handle(cx).is_focused(window))
+        .position(|target| target.is_focused(window))
         .unwrap_or_default();
-    if let Some(next) = inputs.get((focused + steps) % inputs.len().max(1)) {
-        window.focus(&next.focus_handle(cx), cx);
+    if let Some(next) = targets.get((focused + steps) % targets.len().max(1)) {
+        window.focus(next, cx);
     }
+}
+
+pub fn button(id: &'static str, label: impl Into<SharedString>, color: u32) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .px_3()
+        .py(px(4.))
+        .rounded(px(6.))
+        .cursor_pointer()
+        .text_size(px(12.))
+        .text_color(rgb(color))
+        .bg(rgb(theme::SURFACE))
+        .hover(|button| button.bg(rgb(theme::SELECTED)))
+        .child(label.into())
 }
 
 pub fn heading(title: impl Into<SharedString>) -> Div {
