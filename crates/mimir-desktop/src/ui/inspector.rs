@@ -1,6 +1,6 @@
 use chrono::Utc;
 use gpui::{
-    AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, FontWeight, ScrollHandle,
+    AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, FontWeight, Hsla, ScrollHandle,
     SharedString, Stateful, Window, div, point, prelude::*, px, rgb,
 };
 use mimir_protocol::{BlobSummary, ItemDetail, ItemSummary, SearchFilter, UpdateItemRequest};
@@ -17,8 +17,7 @@ use crate::files::{attached, file_name};
 use crate::presentation::{self, Tag, headline, present};
 use crate::recall::{Loadable, RecallCommand, RecallState};
 
-pub const WIDTH: f32 = 400.;
-const GUTTER: f32 = 20.;
+const GUTTER: f32 = 24.;
 const TITLE_ROWS: u8 = 4;
 const NOTE_ROWS: u8 = 1;
 const MAX_NOTE_ROWS: u8 = 24;
@@ -145,9 +144,11 @@ impl Inspector {
         let pane = div()
             .flex()
             .flex_col()
-            .flex_none()
-            .w(px(WIDTH))
+            .flex_1()
+            .min_w_0()
             .h_full()
+            .border_l_1()
+            .border_color(Hsla::from(rgb(theme::BORDER)).opacity(0.7))
             .bg(rgb(theme::BACKGROUND));
         let Some(item) = self.item.as_deref() else {
             return pane;

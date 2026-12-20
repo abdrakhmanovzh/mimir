@@ -1,9 +1,10 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use chrono::Utc;
 use gpui::{
-    Context, Div, FontWeight, Hsla, Image, ObjectFit, SharedString, Stateful, StyledImage,
-    UniformListScrollHandle, div, img, prelude::*, px, rgb, uniform_list,
+    AnyElement, Context, Div, FontWeight, Hsla, Image, ObjectFit, SharedString, Stateful,
+    StyledImage, UniformListScrollHandle, div, img, prelude::*, px, rgb, uniform_list,
 };
 use mimir_protocol::{ItemStatus, ItemSummary};
 
@@ -13,71 +14,17 @@ use super::theme;
 use crate::presentation::{self, Tag};
 use crate::recall::{ConnectionStatus, RecallState};
 
-const GAP: f32 = 8.;
-const CAPTION_OPACITY: f32 = 0.68;
-const PREFETCH_ROWS: usize = 3;
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Zoom {
-    Compact,
-    #[default]
-    Default,
-    Large,
-}
-
-impl Zoom {
-    pub const fn columns(self) -> usize {
-        match self {
-            Self::Compact => 4,
-            Self::Default => 3,
-            Self::Large => 2,
-        }
-    }
-
-    const fn card_height(self) -> f32 {
-        match self {
-            Self::Compact => 136.,
-            Self::Default => 176.,
-            Self::Large => 220.,
-        }
-    }
-
-    const fn excerpt_lines(self) -> usize {
-        match self {
-            Self::Compact => 5,
-            Self::Default => 7,
-            Self::Large => 10,
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Compact => "0.75×",
-            Self::Default => "1×",
-            Self::Large => "1.5×",
-        }
-    }
-
-    pub const fn smaller(self) -> Option<Self> {
-        match self {
-            Self::Compact => None,
-            Self::Default => Some(Self::Compact),
-            Self::Large => Some(Self::Default),
-        }
-    }
-
-    pub const fn larger(self) -> Option<Self> {
-        match self {
-            Self::Compact => Some(Self::Default),
-            Self::Default => Some(Self::Large),
-            Self::Large => None,
-        }
-    }
-}
+pub const LIST_WIDTH: f32 = 360.;
+const ROW_HEIGHT: f32 = 56.;
+const LEAD_SIZE: f32 = 36.;
+const LEAD_RADIUS: f32 = 4.;
+const GLYPH_SIZE: f32 = 15.;
+const ROW_TAG_WIDTH: f32 = 84.;
+const MAX_TAGS: usize = 2;
+const PREFETCH_ROWS: usize = 6;
 
 pub fn render(
     state: &RecallState,
-    zoom: Zoom,
     scroll: &UniformListScrollHandle,
     cx: &Context<Launcher>,
 ) -> Div {
@@ -101,182 +48,163 @@ pub fn render(
     let thumbnails = Arc::clone(&state.thumbnails);
     let selected = state.selected;
     let has_more = state.next_cursor.is_some();
-    let columns = zoom.columns();
     let rows = uniform_list(
         "results",
-        items.len().div_ceil(columns),
+        items.len(),
         cx.processor(move |launcher, visible: Range<usize>, window, cx| {
-            if has_more && (visible.end + PREFETCH_ROWS) * columns >= items.len() {
+            if has_more && visible.end + PREFETCH_ROWS >= items.len() {
                 launcher.load_more();
             }
+            let now = Utc::now().timestamp_millis();
             visible
-                .map(|row| {
-                    let start = row * columns;
-                    let cards = (start..start + columns).map(|index| {
-                        let Some(item) = items.get(index) else {
-                            return div().flex_1().min_w_0().into_any_element();
-                        };
-                        let thumbnail = item
-                            .preview_blob_id
-                            .as_ref()
-                            .and_then(|blob_id| thumbnails.get(blob_id));
-                        if let Some(image) = thumbnail {
-                            launcher.keep_image(image, window, cx);
-                        }
-                        let card = Card {
-                            item,
-                            thumbnail,
-                            is_selected: selected == Some(index),
-                            zoom,
-                        };
-                        let id = item.id.clone();
-                        card.render(index)
-                            .on_click(cx.listener(move |launcher, _, _, cx| {
-                                launcher.open_item(id.clone(), cx);
-                            }))
-                            .into_any_element()
-                    });
-                    div()
-                        .flex()
-                        .gap(px(GAP))
-                        .w_full()
-                        .h(px(zoom.card_height() + GAP))
-                        .pb(px(GAP))
-                        .children(cards)
+                .filter_map(|index| items.get(index).map(|item| (index, item)))
+                .map(|(index, item)| {
+                    let thumbnail = item
+                        .preview_blob_id
+                        .as_ref()
+                        .and_then(|blob_id| thumbnails.get(blob_id));
+                    if let Some(image) = thumbnail {
+                        launcher.keep_image(image, window, cx);
+                    }
+                    let row = Row {
+                        item,
+                        thumbnail,
+                        is_selected: selected == Some(index),
+                        now,
+                    };
+                    let id = item.id.clone();
+                    row.render(index)
+                        .on_click(cx.listener(move |launcher, _, _, cx| {
+                            launcher.open_item(id.clone(), cx);
+                        }))
                 })
                 .collect::<Vec<_>>()
         }),
     );
-    pane.child(
-        rows.track_scroll(scroll)
-            .flex_1()
-            .px_3()
-            .pt_2()
-            .pb(px(16. - GAP)),
-    )
+    pane.child(rows.track_scroll(scroll).flex_1().px_3().pt_2().pb_3())
 }
 
-struct Card<'a> {
+struct Row<'a> {
     item: &'a ItemSummary,
     thumbnail: Option<&'a Arc<Image>>,
     is_selected: bool,
-    zoom: Zoom,
+    now: i64,
 }
 
-impl Card<'_> {
+impl Row<'_> {
     fn render(&self, index: usize) -> Stateful<Div> {
-        let frame = div()
+        div()
             .id(index)
-            .flex_1()
-            .min_w_0()
-            .h(px(self.zoom.card_height()))
-            .rounded(px(theme::CARD_RADIUS))
-            .border_1()
-            .overflow_hidden()
-            .cursor_pointer();
-        match self.thumbnail {
-            Some(image) => self.render_image(frame, image),
-            None => self.render_text(frame),
-        }
-    }
-
-    fn render_image(&self, frame: Stateful<Div>, image: &Arc<Image>) -> Stateful<Div> {
-        let title = presentation::meaningful_title(self.item);
-        let frame = if self.is_selected {
-            frame.border_color(rgb(theme::BRONZE))
-        } else {
-            frame
-                .border_color(rgb(theme::SURFACE))
-                .hover(|card| card.border_color(rgb(theme::TEXT_FAINT)))
-        };
-        frame
-            .relative()
-            .bg(rgb(theme::SURFACE))
-            .child(
-                img(Arc::clone(image))
-                    .size_full()
-                    .object_fit(ObjectFit::Cover)
-                    .with_fallback(|| div().into_any_element()),
-            )
-            .children(title.map(|title| {
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .px_2()
-                    .py(px(5.))
-                    .bg(gpui::black().opacity(CAPTION_OPACITY))
-                    .text_size(px(12.))
-                    .line_height(px(16.))
-                    .text_color(rgb(theme::TEXT))
-                    .when(self.is_selected, |caption| {
-                        caption.font_weight(FontWeight::MEDIUM)
-                    })
-                    .truncate()
-                    .child(presentation::headline(&title))
-            }))
-            .when(self.is_selected, |card| {
-                card.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .rounded(px(theme::CARD_RADIUS - 1.))
-                        .border_2()
-                        .border_color(rgb(theme::BRONZE)),
-                )
-            })
-    }
-
-    fn render_text(&self, frame: Stateful<Div>) -> Stateful<Div> {
-        let (fill, border) = if self.is_selected {
-            (theme::ACTIVE, theme::BRONZE)
-        } else {
-            (theme::RAISED, theme::RAISED)
-        };
-        frame
             .flex()
-            .flex_col()
-            .gap(px(6.))
-            .p_3()
-            .border_color(rgb(border))
-            .bg(rgb(fill))
-            .when(!self.is_selected, |card| {
-                card.hover(|card| card.border_color(rgb(theme::TEXT_FAINT)))
+            .items_center()
+            .gap_3()
+            .w_full()
+            .h(px(ROW_HEIGHT))
+            .px_2()
+            .rounded(px(theme::CARD_RADIUS))
+            .cursor_pointer()
+            .map(|row| {
+                if self.is_selected {
+                    row.bg(rgb(theme::ACTIVE))
+                } else {
+                    row.hover(|row| row.bg(rgb(theme::RAISED)))
+                }
             })
+            .child(self.render_lead())
             .child(
                 div()
                     .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(icon(
-                        icons::for_kind(&self.item.resolved_kind),
-                        13.,
-                        theme::TEXT_MUTED,
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(13.))
-                            .line_height(px(18.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT))
-                            .child(presentation::headline(&presentation::title(self.item))),
-                    ),
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(self.render_heading())
+                    .child(self.render_details()),
+            )
+    }
+
+    fn render_lead(&self) -> AnyElement {
+        match self.thumbnail {
+            Some(image) => img(Arc::clone(image))
+                .flex_none()
+                .size(px(LEAD_SIZE))
+                .rounded(px(LEAD_RADIUS))
+                .object_fit(ObjectFit::Cover)
+                .with_fallback(|| div().into_any_element())
+                .into_any_element(),
+            None => div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(LEAD_SIZE))
+                .rounded(px(LEAD_RADIUS))
+                .bg(rgb(theme::SURFACE))
+                .child(icon(
+                    icons::for_kind(&self.item.resolved_kind),
+                    GLYPH_SIZE,
+                    theme::TEXT_MUTED,
+                ))
+                .into_any_element(),
+        }
+    }
+
+    fn render_heading(&self) -> Div {
+        let age = presentation::age(self.item.created_at, self.now);
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(13.))
+                    .line_height(px(18.))
+                    .text_color(rgb(theme::TEXT))
+                    .when(self.is_selected, |title| {
+                        title.font_weight(FontWeight::MEDIUM)
+                    })
+                    .child(presentation::headline(&presentation::title(self.item))),
             )
             .child(
                 div()
-                    .min_h_0()
-                    .text_size(px(12.))
-                    .line_height(px(17.))
-                    .line_clamp(self.zoom.excerpt_lines())
-                    .text_ellipsis()
-                    .text_color(rgb(theme::TEXT_MUTED))
-                    .child(presentation::excerpt(self.item)),
+                    .flex_none()
+                    .text_size(px(11.))
+                    .line_height(px(16.))
+                    .text_color(rgb(theme::TEXT_FAINT))
+                    .font_features(theme::tabular_numbers())
+                    .child(age),
             )
+    }
+
+    fn render_details(&self) -> Div {
+        let origin =
+            presentation::domain(self.item).unwrap_or_else(|| presentation::excerpt(self.item));
+        let tags = presentation::tags(self.item);
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .h(px(18.))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.))
+                    .line_height(px(16.))
+                    .text_color(rgb(theme::TEXT_FAINT))
+                    .child(origin),
+            )
+            .children(
+                tags.into_iter()
+                    .take(MAX_TAGS)
+                    .map(|tag| tag_pill(tag).max_w(px(ROW_TAG_WIDTH))),
+            )
+            .children(status_pill(self.item.status))
     }
 }
 

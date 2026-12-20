@@ -11,8 +11,8 @@ use crate::filters::{active_category, active_kind, active_tag, has_topic};
 use crate::recall::RecallState;
 use crate::route::{Route, SettingsSection};
 
-pub const WIDTH: f32 = 212.;
-const ROW_HEIGHT: f32 = 34.;
+pub const WIDTH: f32 = 200.;
+const ROW_HEIGHT: f32 = 30.;
 const ROW_RADIUS: f32 = 6.;
 const LEAD_SIZE: f32 = 14.;
 const DOT_SIZE: f32 = 8.;
@@ -39,6 +39,8 @@ impl Rail<'_> {
             .flex_none()
             .h_full()
             .w(px(WIDTH))
+            .border_r_1()
+            .border_color(Hsla::from(rgb(theme::BORDER)).opacity(0.7))
             .bg(rgb(theme::BACKGROUND))
             .child(
                 div()
@@ -48,8 +50,7 @@ impl Rail<'_> {
                     .flex_1()
                     .min_h_0()
                     .gap(px(2.))
-                    .pl_4()
-                    .pr_2()
+                    .px_3()
                     .pt_4()
                     .pb_2()
                     .overflow_y_scroll()
@@ -65,10 +66,9 @@ impl Rail<'_> {
                     .flex_col()
                     .flex_none()
                     .gap(px(2.))
-                    .pl_4()
-                    .pr_2()
+                    .px_3()
                     .pt_2()
-                    .pb_4()
+                    .pb_3()
                     .children(self.render_destinations(cx)),
             )
     }
@@ -185,7 +185,7 @@ fn section(
     }
     let heading = div()
         .flex_none()
-        .mt_3()
+        .mt_4()
         .px_2()
         .pb_1()
         .text_size(px(11.))
@@ -230,13 +230,7 @@ fn row(
             if is_active {
                 row.bg(rgb(theme::ACTIVE))
             } else {
-                row.border_b_1()
-                    .border_color(Hsla::from(rgb(theme::BORDER)).opacity(0.4))
-                    .hover(|row| {
-                        row.bg(rgb(theme::RAISED))
-                            .border_color(Hsla::from(rgb(theme::RAISED)).opacity(0.))
-                            .text_color(rgb(theme::TEXT))
-                    })
+                row.hover(|row| row.bg(rgb(theme::RAISED)).text_color(rgb(theme::TEXT)))
                     .active(|row| row.bg(rgb(theme::PRESSED)))
             }
         })

@@ -27,17 +27,6 @@ pub fn title(item: &ItemSummary) -> String {
         .to_string()
 }
 
-pub fn meaningful_title(item: &ItemSummary) -> Option<String> {
-    let resolved =
-        present(item.resolved_title.as_deref()).filter(|title| !is_capture_filename(title));
-    present(item.user_title.as_deref())
-        .or(resolved)
-        .or_else(|| first_line(item.user_note.as_deref()))
-        .or_else(|| present(item.source_url.as_deref()))
-        .or_else(|| first_line(item.raw_text.as_deref()))
-        .map(str::to_string)
-}
-
 fn is_capture_filename(title: &str) -> bool {
     [SCREENSHOT_FILENAME, CLIPBOARD_IMAGE_FILENAME]
         .iter()
@@ -202,8 +191,8 @@ pub fn enrichment_errors(detail: &ItemDetail) -> Vec<String> {
             |EnrichmentRecord {
                  plugin_id, error, ..
              }| {
-                let message = error.as_deref()?.split(TRACEBACK_MARKER).next();
-                present(message).map(|message| format!("{plugin_id}: {message}"))
+                let message = clean_plugin_error(plugin_id, error.as_deref()?)?;
+                Some(format!("{plugin_id}: {message}"))
             },
         )
         .collect();
@@ -211,6 +200,18 @@ pub fn enrichment_errors(detail: &ItemDetail) -> Vec<String> {
         errors.push("Enrichment failed".to_string());
     }
     errors
+}
+
+fn clean_plugin_error<'a>(plugin_id: &str, raw: &'a str) -> Option<&'a str> {
+    let mut message = raw.split(TRACEBACK_MARKER).next()?.trim();
+    let plugin_prefix = format!("plugin {plugin_id} ");
+    if let Some(rest) = message.strip_prefix(&plugin_prefix) {
+        message = rest.trim_start();
+    }
+    while let Some(rest) = message.strip_prefix("runtime error:") {
+        message = rest.trim_start();
+    }
+    present(Some(message))
 }
 
 pub fn present(text: Option<&str>) -> Option<&str> {

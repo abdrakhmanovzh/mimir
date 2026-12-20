@@ -267,12 +267,6 @@ impl Controller {
                     Some(state.selected.map_or(0, |index| index.saturating_sub(1)))
                 });
             }
-            RecallCommand::SelectStep(step) => {
-                self.select(|state| match state.selected {
-                    Some(index) => index.checked_add_signed(step),
-                    None => Some(0),
-                });
-            }
             RecallCommand::Select(id) => {
                 self.select(|state| state.items.iter().position(|item| item.id == id));
             }

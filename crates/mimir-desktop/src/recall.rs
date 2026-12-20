@@ -142,7 +142,6 @@ pub enum RecallCommand {
     PreviousCollection,
     SelectNext,
     SelectPrevious,
-    SelectStep(isize),
     Select(String),
     LoadMore,
     Refresh,

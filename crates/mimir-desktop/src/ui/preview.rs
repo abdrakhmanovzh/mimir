@@ -14,7 +14,7 @@ use crate::presentation;
 use crate::recall::Loadable;
 
 const MAX_DECODED_IMAGES: usize = 48;
-const IMAGE_HEIGHT: f32 = 260.;
+const IMAGE_HEIGHT: f32 = 360.;
 const KEY_COLUMN_WIDTH: f32 = 140.;
 
 #[derive(Default)]

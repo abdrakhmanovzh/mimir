@@ -19,7 +19,6 @@ use super::preview::RecentImages;
 use super::profile_form::ProfileForm;
 use super::profiles::{PICKER_KEY_CONTEXT, ProfilePicker};
 use super::rail::Rail;
-use super::results::Zoom;
 use super::text_input::{InputEvent, TextInput};
 use super::theme::{self, Fonts};
 use super::{commands, plugins, results, toast, trash};
@@ -65,19 +64,15 @@ actions!(
         PreviousChoice,
         Quit,
         Reprocess,
-        SelectDown,
-        SelectLeft,
         SelectNext,
         SelectPrevious,
-        SelectRight,
-        SelectUp,
         TestConnection,
         ToggleProfiles,
         ToggleSuggestion,
     ]
 );
 
-pub fn key_bindings() -> [KeyBinding; 32] {
+pub fn key_bindings() -> [KeyBinding; 30] {
     let context = Some(KEY_CONTEXT);
     let choice = Some(CHOICE_KEY_CONTEXT);
     [
@@ -100,12 +95,10 @@ pub fn key_bindings() -> [KeyBinding; 32] {
         KeyBinding::new("ctrl-o", OpenUrl, context),
         KeyBinding::new("ctrl-q", Quit, context),
         KeyBinding::new("ctrl-r", Reprocess, context),
-        KeyBinding::new("down", SelectDown, context),
+        KeyBinding::new("down", SelectNext, context),
         KeyBinding::new("ctrl-n", SelectNext, context),
-        KeyBinding::new("up", SelectUp, context),
+        KeyBinding::new("up", SelectPrevious, context),
         KeyBinding::new("ctrl-p", SelectPrevious, context),
-        KeyBinding::new("right", SelectRight, Some(SEARCH_KEY_CONTEXT)),
-        KeyBinding::new("left", SelectLeft, Some(SEARCH_KEY_CONTEXT)),
         KeyBinding::new("ctrl-t", TestConnection, context),
         KeyBinding::new("ctrl-shift-p", ToggleProfiles, context),
         KeyBinding::new("ctrl-n", NewProfile, Some(PICKER_KEY_CONTEXT)),
@@ -164,7 +157,6 @@ enum Refocus {
 pub struct Launcher {
     page: Page,
     page_serial: u64,
-    zoom: Zoom,
     inspector: Inspector,
     unfinished_saves: watch::Sender<usize>,
     blur_listeners: Vec<Subscription>,
@@ -246,7 +238,6 @@ impl Launcher {
         Self {
             page: Page::Browse,
             page_serial: 0,
-            zoom: Zoom::default(),
             inspector,
             unfinished_saves: watch::Sender::new(0),
             blur_listeners: Vec::new(),
@@ -280,6 +271,16 @@ impl Launcher {
             self.set_page(Page::Browse, cx);
         }
         self.blur_listeners = self.watch_fields(window, cx);
+        let mut was_active = window.is_window_active();
+        let activation = cx.observe_window_activation(window, move |this, window, cx| {
+            if window.is_window_active() {
+                was_active = true;
+            } else if was_active && matches!(this.page, Page::Browse | Page::Trash) {
+                this.commit_edits(cx);
+                this.close_window();
+            }
+        });
+        self.blur_listeners.push(activation);
         let launcher = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
             if launcher.update(cx, Self::commit_edits).is_err() {
@@ -481,7 +482,8 @@ impl Launcher {
         if let Some(index) = state.selected
             && (!is_same_item || state.selected != self.state.selected)
         {
-            self.scroll_to_card(index);
+            self.list_scroll
+                .scroll_to_item(index, ScrollStrategy::Nearest);
         }
         let has_new_context = self.shows_commands(cx) && state.detail != self.state.detail;
         self.state = state;
@@ -580,12 +582,14 @@ impl Launcher {
         }
     }
 
-    fn move_selection(&mut self, step: isize, window: &Window, cx: &mut Context<Self>) {
+    fn move_selection(&mut self, is_next: bool, window: &Window, cx: &mut Context<Self>) {
         let shows_commands = self.shows_commands(cx);
+        let step = if is_next { 1 } else { -1 };
         match &mut self.page {
-            Page::Browse if shows_commands && step < 0 => self.palette.select_previous(),
-            Page::Browse if shows_commands => self.palette.select_next(),
-            Page::Browse => self.item_action(RecallCommand::SelectStep(step), window, cx),
+            Page::Browse if shows_commands && is_next => self.palette.select_next(),
+            Page::Browse if shows_commands => self.palette.select_previous(),
+            Page::Browse if is_next => self.item_action(RecallCommand::SelectNext, window, cx),
+            Page::Browse => self.item_action(RecallCommand::SelectPrevious, window, cx),
             Page::Profiles(picker) => {
                 let last = self.profile_list.len().saturating_sub(1);
                 picker.select(picker.selected().saturating_add_signed(step).min(last));
@@ -602,32 +606,6 @@ impl Launcher {
             | Page::Classifier(_)
             | Page::Gardener(_) => {}
         }
-    }
-
-    fn move_row(&mut self, is_down: bool, window: &Window, cx: &mut Context<Self>) {
-        let is_grid = matches!(self.page, Page::Browse) && !self.shows_commands(cx);
-        let rows = if is_grid { self.zoom.columns() } else { 1 };
-        let step = isize::try_from(rows).unwrap_or(1);
-        self.move_selection(if is_down { step } else { -step }, window, cx);
-    }
-
-    fn move_card(&mut self, step: isize, window: &Window, cx: &mut Context<Self>) {
-        if self.shows_items(cx) {
-            self.move_selection(step, window, cx);
-        }
-    }
-
-    fn scroll_to_card(&self, index: usize) {
-        self.list_scroll
-            .scroll_to_item(index / self.zoom.columns(), ScrollStrategy::Nearest);
-    }
-
-    pub fn set_zoom(&mut self, zoom: Zoom, cx: &mut Context<Self>) {
-        self.zoom = zoom;
-        if let Some(index) = self.state.selected {
-            self.scroll_to_card(index);
-        }
-        cx.notify();
     }
 
     pub fn keep_image(&mut self, image: &Arc<Image>, window: &mut Window, cx: &mut App) {
@@ -676,7 +654,7 @@ impl Launcher {
             Page::Browse if self.shows_commands(cx) => {
                 commands::render(&self.palette_state, &self.commands_scroll, cx)
             }
-            Page::Browse => results::render(&self.state, self.zoom, &self.list_scroll, cx),
+            Page::Browse => results::render(&self.state, &self.list_scroll, cx),
             Page::Trash => trash::render(&self.state.trash, &self.trash_scroll, cx),
             Page::Capture(form) => form.render(window, cx),
             Page::Garden(review) => review.render(cx),
@@ -699,26 +677,30 @@ impl Launcher {
     }
 
     fn render_workspace(&self, message: Option<Div>, window: &Window, cx: &Context<Self>) -> Div {
-        let is_browsing = matches!(self.page, Page::Browse);
+        let shows_items = self.shows_items(cx);
         let top_bar = TopBar {
             route: self.page.route(),
             title: self.page.title(),
-            search: is_browsing.then_some(&self.search),
-            zoom: self.zoom,
+            search: matches!(self.page, Page::Browse).then_some(&self.search),
         };
         div()
             .flex()
             .flex_1()
             .min_h_0()
-            .gap_2()
             .child(self.render_rail(cx))
             .child(
                 div()
                     .relative()
                     .flex()
                     .flex_col()
-                    .flex_1()
                     .min_w_0()
+                    .map(|column| {
+                        if shows_items {
+                            column.flex_none().w(px(results::LIST_WIDTH))
+                        } else {
+                            column.flex_1()
+                        }
+                    })
                     .child(top_bar.render(cx))
                     .child(
                         div()
@@ -729,7 +711,7 @@ impl Launcher {
                     )
                     .children(message.map(|message| self.place_toast(message))),
             )
-            .children(is_browsing.then(|| self.render_detail(window, cx)))
+            .children(shows_items.then(|| self.render_detail(window, cx)))
     }
 
     fn place_toast(&self, message: Div) -> Div {
@@ -772,22 +754,10 @@ impl Launcher {
                 this.window_requests.send(WindowCommand::Quit);
             }))
             .on_action(cx.listener(|this, _: &SelectNext, window, cx| {
-                this.move_selection(1, window, cx);
+                this.move_selection(true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &SelectPrevious, window, cx| {
-                this.move_selection(-1, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &SelectDown, window, cx| {
-                this.move_row(true, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &SelectUp, window, cx| {
-                this.move_row(false, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &SelectRight, window, cx| {
-                this.move_card(1, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &SelectLeft, window, cx| {
-                this.move_card(-1, window, cx);
+                this.move_selection(false, window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusNext, window, cx| {
                 this.cycle(true, window, cx);

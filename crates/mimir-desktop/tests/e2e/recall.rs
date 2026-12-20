@@ -123,7 +123,7 @@ async fn selected_image_is_loaded_for_preview() {
 }
 
 #[tokio::test]
-async fn facets_and_grid_thumbnails_follow_the_vault() {
+async fn facets_and_list_thumbnails_follow_the_vault() {
     let server = LiveServer::start().await;
     let image = server.create_image(40).await;
     let preview = image.blobs[0].id.clone();
@@ -146,13 +146,16 @@ async fn facets_and_grid_thumbnails_follow_the_vault() {
     })
     .await;
 
-    recall.send(RecallCommand::SelectStep(2));
+    for _ in 0..5 {
+        recall.send(RecallCommand::SelectNext);
+    }
     wait_for(&recall, |state| state.selected == Some(2)).await;
-    recall.send(RecallCommand::SelectStep(-3));
-    recall.send(RecallCommand::SelectStep(-1));
+    for _ in 0..5 {
+        recall.send(RecallCommand::SelectPrevious);
+    }
+    wait_for(&recall, |state| state.selected == Some(0)).await;
+    recall.send(RecallCommand::SelectNext);
     wait_for(&recall, |state| state.selected == Some(1)).await;
-    recall.send(RecallCommand::SelectStep(9));
-    wait_for(&recall, |state| state.selected == Some(2)).await;
 
     select(&recall, &note).await;
     recall.send(RecallCommand::Delete);
