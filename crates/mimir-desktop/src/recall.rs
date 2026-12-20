@@ -5,7 +5,7 @@ use std::time::Instant;
 use gpui::Image;
 use mimir_platform::{AiClassifierSettings, Clipboard};
 use mimir_plugin_rt::PluginPreview;
-use mimir_protocol::{CollectionSummary, ItemDetail, ItemSummary, UpdateItemRequest};
+use mimir_protocol::{CollectionSummary, ItemDetail, ItemSummary, PluginInfo, UpdateItemRequest};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::capture::Capture;
@@ -99,6 +99,7 @@ pub struct RecallState {
     pub connection: ConnectionStatus,
     pub pending_delete: Option<String>,
     pub trash: TrashState,
+    pub plugins: Loadable<Arc<Vec<PluginInfo>>>,
     pub toast: Option<Toast>,
 }
 
@@ -141,6 +142,7 @@ pub enum RecallCommand {
     LoadTrash,
     Restore(String),
     Purge(String),
+    LoadPlugins,
 }
 
 type Reply<T = ()> = oneshot::Sender<DesktopResult<T>>;

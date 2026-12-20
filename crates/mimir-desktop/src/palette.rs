@@ -84,7 +84,7 @@ impl From<PluginCommand> for PaletteEntry {
     }
 }
 
-fn builtins() -> [PaletteEntry; 8] {
+fn builtins() -> [PaletteEntry; 9] {
     [
         PaletteEntry::builtin(
             "capture-clipboard",
@@ -110,6 +110,11 @@ fn builtins() -> [PaletteEntry; 8] {
             "taxonomy-gardener",
             "Taxonomy Gardener",
             PaletteAction::OpenGardener,
+        ),
+        PaletteEntry::builtin(
+            "plugins",
+            "Plugins",
+            PaletteAction::Navigate(Route::Settings(SettingsSection::Plugins)),
         ),
         PaletteEntry::builtin("trash", "Trash", PaletteAction::Navigate(Route::Trash)),
         PaletteEntry::builtin(

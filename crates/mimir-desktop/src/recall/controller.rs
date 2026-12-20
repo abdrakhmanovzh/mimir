@@ -8,7 +8,7 @@ use mimir_client_sdk::{ClientError, ClientResult, ListItemsParams, MimirClient};
 use mimir_platform::{Clipboard, open_url};
 use mimir_plugin_rt::{HookName, PluginPreview};
 use mimir_protocol::{
-    CollectionSummary, ItemDetail, ItemSummary, Page, ServerEvent, UpdateItemRequest,
+    CollectionSummary, ItemDetail, ItemSummary, Page, PluginInfo, ServerEvent, UpdateItemRequest,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinError, JoinSet};
@@ -157,6 +157,7 @@ enum Outcome {
         result: ClientResult<()>,
     },
     Trash(ClientResult<Vec<ItemSummary>>),
+    Plugins(ClientResult<Vec<PluginInfo>>),
     Restored {
         item_id: String,
         result: ClientResult<()>,
@@ -193,6 +194,7 @@ struct Controller {
     collections_task: Option<AbortHandle>,
     copy_task: Option<AbortHandle>,
     trash_task: Option<AbortHandle>,
+    plugins_task: Option<AbortHandle>,
     update_task: Option<AbortHandle>,
     pending_updates: VecDeque<PendingUpdate>,
 }
@@ -224,6 +226,7 @@ impl Controller {
             collections_task: None,
             copy_task: None,
             trash_task: None,
+            plugins_task: None,
             update_task: None,
             pending_updates: VecDeque::new(),
         }
@@ -259,6 +262,7 @@ impl Controller {
             RecallCommand::LoadTrash => self.load_trash(),
             RecallCommand::Restore(id) => self.restore(id),
             RecallCommand::Purge(id) => self.purge(id),
+            RecallCommand::LoadPlugins => self.load_plugins(),
         }
     }
 
@@ -356,6 +360,20 @@ impl Controller {
         self.trash_task = Some(
             self.tasks
                 .spawn(async move { Outcome::Trash(deleted_items(&client).await) }),
+        );
+    }
+
+    fn load_plugins(&mut self) {
+        cancel(&mut self.plugins_task);
+        self.state.send_modify(|state| {
+            if state.plugins.ready().is_none() {
+                state.plugins = Loadable::Loading;
+            }
+        });
+        let client = self.client.clone();
+        self.plugins_task = Some(
+            self.tasks
+                .spawn(async move { Outcome::Plugins(client.list_plugins().await) }),
         );
     }
 
@@ -722,6 +740,12 @@ impl Controller {
                 self.apply_update(result, reply);
             }
             Ok(Outcome::Trash(result)) => self.apply_trash(result),
+            Ok(Outcome::Plugins(result)) => self.state.send_modify(|state| {
+                state.plugins = match result {
+                    Ok(plugins) => Loadable::Ready(Arc::new(plugins)),
+                    Err(err) => Loadable::Failed(err.to_string()),
+                };
+            }),
             Ok(Outcome::Restored { item_id, result }) => {
                 if result.is_ok() {
                     self.schedule_refresh();

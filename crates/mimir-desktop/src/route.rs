@@ -10,10 +10,16 @@ pub enum SettingsSection {
     Classifier,
     Profiles,
     Gardener,
+    Plugins,
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 3] = [Self::Classifier, Self::Profiles, Self::Gardener];
+    pub const ALL: [Self; 4] = [
+        Self::Classifier,
+        Self::Profiles,
+        Self::Gardener,
+        Self::Plugins,
+    ];
 
     #[must_use]
     pub const fn label(self) -> &'static str {
@@ -21,6 +27,7 @@ impl SettingsSection {
             Self::Classifier => "Classifier",
             Self::Profiles => "Profiles",
             Self::Gardener => "Gardener",
+            Self::Plugins => "Plugins",
         }
     }
 }

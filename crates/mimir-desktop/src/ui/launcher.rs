@@ -21,7 +21,7 @@ use super::profiles::{PICKER_KEY_CONTEXT, ProfilePicker};
 use super::rail::Rail;
 use super::text_input::{InputEvent, TextInput};
 use super::theme::{self, Fonts};
-use super::{commands, rail, results, toast, trash};
+use super::{commands, plugins, rail, results, toast, trash};
 use crate::filters::active_kind;
 use crate::palette::{CommandEffect, PaletteHandle, PaletteState, command_input};
 use crate::profile::ProfileSummary;
@@ -119,6 +119,7 @@ enum Page {
     Profiles(ProfilePicker),
     ProfileForm(Box<ProfileForm>),
     Gardener(Box<GardenerForm>),
+    Plugins,
 }
 
 impl Page {
@@ -129,6 +130,7 @@ impl Page {
             Self::Classifier(_) => Route::Settings(SettingsSection::Classifier),
             Self::Profiles(_) | Self::ProfileForm(_) => Route::Settings(SettingsSection::Profiles),
             Self::Garden(_) | Self::Gardener(_) => Route::Settings(SettingsSection::Gardener),
+            Self::Plugins => Route::Settings(SettingsSection::Plugins),
         }
     }
 
@@ -141,7 +143,8 @@ impl Page {
             | Self::Classifier(_)
             | Self::Profiles(_)
             | Self::ProfileForm(_)
-            | Self::Gardener(_) => "Settings",
+            | Self::Gardener(_)
+            | Self::Plugins => "Settings",
         }
     }
 }
@@ -177,6 +180,7 @@ pub struct Launcher {
     commands_scroll: UniformListScrollHandle,
     trash_scroll: UniformListScrollHandle,
     rail_scroll: ScrollHandle,
+    plugins_scroll: ScrollHandle,
     images: RecentImages,
     has_stale_images: bool,
     fonts: Fonts,
@@ -258,6 +262,7 @@ impl Launcher {
             commands_scroll: UniformListScrollHandle::new(),
             trash_scroll: UniformListScrollHandle::new(),
             rail_scroll: ScrollHandle::new(),
+            plugins_scroll: ScrollHandle::new(),
             images: RecentImages::default(),
             has_stale_images: false,
             fonts: Fonts::detect(cx),
@@ -408,7 +413,15 @@ impl Launcher {
             Route::Settings(SettingsSection::Classifier) => self.open_ai_form(cx),
             Route::Settings(SettingsSection::Profiles) => self.pick_profile(cx),
             Route::Settings(SettingsSection::Gardener) => self.open_gardener_settings(cx),
+            Route::Settings(SettingsSection::Plugins) => {
+                self.reload_plugins();
+                self.set_page(Page::Plugins, cx);
+            }
         }
+    }
+
+    pub fn reload_plugins(&self) {
+        self.recall.send(RecallCommand::LoadPlugins);
     }
 
     fn toggle_route(&mut self, route: Route, cx: &mut Context<Self>) {
@@ -441,8 +454,10 @@ impl Launcher {
             self.has_stale_images = true;
             self.panes.close_detail();
             self.set_search("", cx);
-            if matches!(self.page, Page::Trash) {
-                self.recall.send(RecallCommand::LoadTrash);
+            match self.page {
+                Page::Trash => self.recall.send(RecallCommand::LoadTrash),
+                Page::Plugins => self.reload_plugins(),
+                _ => {}
             }
         } else if !is_same_item {
             self.commit_edits(cx);
@@ -509,7 +524,8 @@ impl Launcher {
             | Page::Profiles(_)
             | Page::Classifier(_)
             | Page::Garden(_)
-            | Page::Gardener(_) => self.navigate(Route::Browse, cx),
+            | Page::Gardener(_)
+            | Page::Plugins => self.navigate(Route::Browse, cx),
         }
     }
 
@@ -520,7 +536,7 @@ impl Launcher {
             }
             Page::Browse if self.shows_commands(cx) => self.run_command(cx),
             Page::Browse => self.recall.send(RecallCommand::Copy),
-            Page::Trash => {}
+            Page::Trash | Page::Plugins => {}
             Page::Capture(_) => self.save_capture(cx),
             Page::Profiles(_) => {
                 if let Some(name) = self.picked_profile() {
@@ -591,6 +607,7 @@ impl Launcher {
                 cx.notify();
             }
             Page::Trash
+            | Page::Plugins
             | Page::Capture(_)
             | Page::ProfileForm(_)
             | Page::Classifier(_)
@@ -619,7 +636,7 @@ impl Launcher {
             Page::ProfileForm(form) => form.focus_targets(cx),
             Page::Classifier(form) => form.focus_targets(cx),
             Page::Gardener(form) => form.focus_targets(cx),
-            Page::Trash | Page::Garden(_) | Page::Profiles(_) => return,
+            Page::Trash | Page::Plugins | Page::Garden(_) | Page::Profiles(_) => return,
         };
         let steps = if is_forward { 1 } else { targets.len() - 1 };
         focus_neighbor(&targets, steps, window, cx);
@@ -657,6 +674,7 @@ impl Launcher {
             Page::Profiles(picker) => picker.render(&self.profile_list, &self.state.profile, cx),
             Page::ProfileForm(form) => form.render(window, cx),
             Page::Gardener(form) => form.render(window, cx),
+            Page::Plugins => plugins::render(&self.state.plugins, &self.plugins_scroll, cx),
         }
     }
 
@@ -753,7 +771,7 @@ impl Focusable for Launcher {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         match &self.page {
             Page::Browse => self.search.focus_handle(cx),
-            Page::Trash => self.focus.clone(),
+            Page::Trash | Page::Plugins => self.focus.clone(),
             Page::Capture(form) => form.initial_input(cx).focus_handle(cx),
             Page::Garden(review) => review.focus.clone(),
             Page::Classifier(form) => form.initial_focus().clone(),
@@ -780,7 +798,7 @@ impl Render for Launcher {
         } else {
             self.render_workspace(window, cx)
         };
-        let keeps_focus = matches!(self.page, Page::Browse | Page::Trash);
+        let keeps_focus = matches!(self.page, Page::Browse | Page::Trash | Page::Plugins);
 
         div()
             .key_context(KEY_CONTEXT)

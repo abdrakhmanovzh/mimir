@@ -2,7 +2,7 @@ use std::fs;
 use std::sync::Arc;
 
 use image::{GenericImageView, ImageFormat};
-use mimir_client_sdk::UploadFile;
+use mimir_client_sdk::{ClientConfig, MimirClient, UploadFile};
 use mimir_desktop::edit::{Details, add_tags, preview_tags, remove_tag};
 use mimir_desktop::files::{attached, opened_path};
 use mimir_desktop::recall::{Loadable, RecallCommand, RecallState, Tone};
@@ -255,6 +255,44 @@ async fn trash_restores_items_and_purges_only_after_a_second_press() {
     wait_for(&recall, holds(&[&kept])).await;
     server.client.restore_item(&kept).await.unwrap();
     wait_for(&recall, holds(&[])).await;
+}
+
+#[tokio::test]
+async fn plugins_load_from_the_server_and_reload_in_place() {
+    let server = LiveServer::start_with_token("s3cret").await;
+    let intruder = ClientConfig::new(&server.url).with_bearer("wrong");
+    let rejected = start_recall(&MimirClient::new(intruder).unwrap());
+    rejected.send(RecallCommand::LoadPlugins);
+    wait_for(
+        &rejected,
+        |state| matches!(&state.plugins, Loadable::Failed(error) if !error.is_empty()),
+    )
+    .await;
+
+    let recall = start_recall(&server.client);
+    assert_eq!(recall.state().plugins, Loadable::Empty);
+    recall.send(RecallCommand::LoadPlugins);
+    let loaded = wait_for(&recall, |state| state.plugins.ready().is_some()).await;
+    let first = Arc::clone(loaded.plugins.ready().unwrap());
+    assert_eq!(*first, server.client.list_plugins().await.unwrap());
+    assert!(
+        first
+            .iter()
+            .any(|plugin| plugin.id == "auth-token" && plugin.enabled)
+    );
+
+    recall.send(RecallCommand::LoadPlugins);
+    let reloaded = wait_for(&recall, |state| {
+        state
+            .plugins
+            .ready()
+            .is_some_and(|plugins| !Arc::ptr_eq(plugins, &first))
+    })
+    .await;
+    assert_eq!(
+        reloaded.plugins.ready().unwrap().as_slice(),
+        first.as_slice()
+    );
 }
 
 #[tokio::test]

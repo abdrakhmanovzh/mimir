@@ -522,12 +522,13 @@ All endpoints are mounted under `/v1` and speak JSON (with multipart/binary stre
   - `mimir capture`, `mimir capture-screenshot`, and the tray menu save instantly in the background and confirm with a desktop notification; the launcher never opens.
   - `--note`, or the shortcuts inside the window, open the form instead → optional 1-line note/tag → Enter saves. The form opens inside the window when it is already open, and as a small overlay otherwise.
   - Drag & drop any file onto the window → saves as blob item.
-- **Workspace**: A rail, an index list, and an inspector. Every view is a route: Browse, Trash, or Settings (Classifier, Profiles, Gardener). From 720px the list and the inspector are always side by side; below that the inspector replaces the list until you go back. Esc goes back one step at a time: focused field, inspector (below 720px), then search. Other views return to Browse.
+- **Workspace**: A rail, an index list, and an inspector. Every view is a route: Browse, Trash, or Settings (Classifier, Profiles, Gardener, Plugins). From 720px the list and the inspector are always side by side; below that the inspector replaces the list until you go back. Esc goes back one step at a time: focused field, inspector (below 720px), then search. Other views return to Browse.
   - **Rail**: All, collections, kinds, Trash, and Settings. It has labels from 1280px, is a compact icon rail from 720px, and opens from the top bar below that. A kind writes `kind:<kind>` into the search box, which is the only place filters live.
   - **Search** (`/` or Ctrl+K): Type to live-search (`kind:screenshot rust`, free text, tags). `>` lists commands.
   - **Index list**: Up/Down moves the selection. Enter copies, Ctrl+O opens the link, Ctrl+R reprocesses, and Ctrl+D twice deletes.
   - **Inspector** (click a row, or Ctrl+E to edit the title): Title and note save when they lose focus. Your tags are bronze and automatic tags are teal; `+` accepts an automatic tag and `×` removes a tag for good, also after reprocessing. Click a tag, kind, or category to filter by it. Attached files open from a private runtime directory or save to a chosen path.
   - **Trash**: Restore an item, or click twice to delete it forever.
+  - **Plugins** (`Settings → Plugins`, or `Plugins` in the command palette): The server's plugins from `GET /v1/plugins`, with their version, status, hooks, and permissions. `Configure` opens the classifier or gardener settings.
 - **Taxonomy Gardener (Ctrl+Shift+G, or `Taxonomy Gardener` in the command palette)**:
   - Opens the settings form until the gardener is enabled, then the review. `Settings → Gardener` always opens the form, where `Run review` starts a review, saving any changes first.
   - Review list: Up/Down moves, Space or a click toggles a suggestion, Enter applies, Ctrl+Enter applies and reprocesses the matching items, Ctrl+R runs it again.

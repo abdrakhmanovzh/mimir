@@ -16,8 +16,8 @@ use crate::error::{DesktopError, DesktopResult};
 pub mod commands;
 pub mod draft;
 
-const GARDENER_PLUGIN: &str = "taxonomy-gardener";
-const CLASSIFIER_PLUGIN: &str = "classifier-system1";
+pub const GARDENER_PLUGIN: &str = "taxonomy-gardener";
+pub const CLASSIFIER_PLUGIN: &str = "classifier-system1";
 const PROPOSE_ACTION: &str = "propose";
 pub const NOTHING_TO_SUGGEST: &str = "Your taxonomy looks good — no changes suggested.";
 
