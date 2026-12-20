@@ -20,7 +20,7 @@ use crate::recall::{Loadable, RecallCommand, RecallState};
 pub const WIDTH: f32 = 400.;
 const GUTTER: f32 = 20.;
 const TITLE_ROWS: u8 = 4;
-const NOTE_ROWS: u8 = 2;
+const NOTE_ROWS: u8 = 1;
 const MAX_NOTE_ROWS: u8 = 24;
 const META_LINE_HEIGHT: f32 = 18.;
 const TAG_HEIGHT: f32 = 24.;
@@ -42,7 +42,9 @@ impl Inspector {
     pub fn new(cx: &mut App) -> Self {
         Self {
             title: cx.new(|cx| TextInput::single_line("", "", cx).growing(TITLE_ROWS)),
-            note: cx.new(|cx| TextInput::multiline("", "", NOTE_ROWS, cx).growing(MAX_NOTE_ROWS)),
+            note: cx.new(|cx| {
+                TextInput::multiline("Add a note...", "", NOTE_ROWS, cx).growing(MAX_NOTE_ROWS)
+            }),
             tag: cx.new(|cx| TextInput::single_line("tag", "", cx)),
             is_enlarged: false,
             item: None,
@@ -146,19 +148,19 @@ impl Inspector {
             .flex_none()
             .w(px(WIDTH))
             .h_full()
-            .border_l_1()
-            .border_color(rgb(theme::BORDER))
             .bg(rgb(theme::BACKGROUND));
         let Some(item) = self.item.as_deref() else {
             return pane;
         };
         let detail = state.selected_detail();
         let custom = state.custom_preview.as_deref();
+        let note_active =
+            self.note.focus_handle(cx).is_focused(window) || !self.note.read(cx).is_empty();
         let content = column()
             .flex()
             .flex_col()
             .gap_4()
-            .pt(px((theme::BAR_HEIGHT - META_LINE_HEIGHT) / 2.))
+            .pt_4()
             .pb_4()
             .child(self.render_header(item, cx))
             .child(self.render_tags(item, window, cx))
@@ -178,13 +180,15 @@ impl Inspector {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(label_text("Note"))
+                    .children(note_active.then(|| label_text("Note")))
                     .child(
                         div()
-                            .px_2()
                             .rounded(px(theme::CONTROL_RADIUS))
-                            .bg(rgb(theme::SURFACE))
                             .line_height(px(20.))
+                            .when(note_active, |field| field.px_2().bg(rgb(theme::SURFACE)))
+                            .when(!note_active, |field| {
+                                field.hover(|field| field.bg(rgb(theme::SURFACE)))
+                            })
                             .child(self.note.clone()),
                     ),
             )
@@ -511,8 +515,7 @@ fn render_actions(is_deleting: bool, cx: &Context<Launcher>) -> Div {
         .flex()
         .flex_none()
         .items_center()
-        .h(px(theme::BAR_HEIGHT))
-        .border_t_1()
-        .border_color(rgb(theme::BORDER))
+        .pt_1()
+        .pb_3()
         .child(actions)
 }

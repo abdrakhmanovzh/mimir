@@ -14,7 +14,6 @@ use crate::presentation::{self, Tag};
 use crate::recall::{ConnectionStatus, RecallState};
 
 const GAP: f32 = 8.;
-const GRID_INSET: f32 = 12.;
 const CAPTION_OPACITY: f32 = 0.68;
 const PREFETCH_ROWS: usize = 3;
 
@@ -152,8 +151,8 @@ pub fn render(
         rows.track_scroll(scroll)
             .flex_1()
             .px_3()
-            .pt_3()
-            .pb(px(GRID_INSET - GAP)),
+            .pt_2()
+            .pb(px(16. - GAP)),
     )
 }
 
@@ -182,16 +181,12 @@ impl Card<'_> {
     }
 
     fn render_image(&self, frame: Stateful<Div>, image: &Arc<Image>) -> Stateful<Div> {
-        let (caption, ink) = if self.is_selected {
-            (Hsla::from(rgb(theme::TEXT)), theme::BACKGROUND)
-        } else {
-            (gpui::black().opacity(CAPTION_OPACITY), theme::TEXT)
-        };
+        let title = presentation::meaningful_title(self.item);
         let frame = if self.is_selected {
-            frame.border_color(rgb(theme::TEXT))
+            frame.border_color(rgb(theme::BRONZE))
         } else {
             frame
-                .border_color(rgb(theme::BORDER))
+                .border_color(rgb(theme::SURFACE))
                 .hover(|card| card.border_color(rgb(theme::TEXT_FAINT)))
         };
         frame
@@ -203,7 +198,7 @@ impl Card<'_> {
                     .object_fit(ObjectFit::Cover)
                     .with_fallback(|| div().into_any_element()),
             )
-            .child(
+            .children(title.map(|title| {
                 div()
                     .absolute()
                     .left_0()
@@ -211,30 +206,40 @@ impl Card<'_> {
                     .bottom_0()
                     .px_2()
                     .py(px(5.))
-                    .bg(caption)
+                    .bg(gpui::black().opacity(CAPTION_OPACITY))
                     .text_size(px(12.))
                     .line_height(px(16.))
-                    .text_color(rgb(ink))
+                    .text_color(rgb(theme::TEXT))
                     .when(self.is_selected, |caption| {
                         caption.font_weight(FontWeight::MEDIUM)
                     })
                     .truncate()
-                    .child(presentation::headline(&presentation::title(self.item))),
-            )
+                    .child(presentation::headline(&title))
+            }))
+            .when(self.is_selected, |card| {
+                card.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(theme::CARD_RADIUS - 1.))
+                        .border_2()
+                        .border_color(rgb(theme::BRONZE)),
+                )
+            })
     }
 
     fn render_text(&self, frame: Stateful<Div>) -> Stateful<Div> {
-        let (fill, ink, excerpt) = if self.is_selected {
-            (theme::TEXT, theme::BACKGROUND, theme::INK_ON_TEXT)
+        let (fill, border) = if self.is_selected {
+            (theme::ACTIVE, theme::BRONZE)
         } else {
-            (theme::RAISED, theme::TEXT, theme::TEXT_MUTED)
+            (theme::RAISED, theme::RAISED)
         };
         frame
             .flex()
             .flex_col()
             .gap(px(6.))
             .p_3()
-            .border_color(rgb(fill))
+            .border_color(rgb(border))
             .bg(rgb(fill))
             .when(!self.is_selected, |card| {
                 card.hover(|card| card.border_color(rgb(theme::TEXT_FAINT)))
@@ -248,7 +253,7 @@ impl Card<'_> {
                     .child(icon(
                         icons::for_kind(&self.item.resolved_kind),
                         13.,
-                        excerpt,
+                        theme::TEXT_MUTED,
                     ))
                     .child(
                         div()
@@ -258,7 +263,7 @@ impl Card<'_> {
                             .text_size(px(13.))
                             .line_height(px(18.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(ink))
+                            .text_color(rgb(theme::TEXT))
                             .child(presentation::headline(&presentation::title(self.item))),
                     ),
             )
@@ -269,7 +274,7 @@ impl Card<'_> {
                     .line_height(px(17.))
                     .line_clamp(self.zoom.excerpt_lines())
                     .text_ellipsis()
-                    .text_color(rgb(excerpt))
+                    .text_color(rgb(theme::TEXT_MUTED))
                     .child(presentation::excerpt(self.item)),
             )
     }

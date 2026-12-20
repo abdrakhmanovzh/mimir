@@ -2,7 +2,6 @@ use gpui::{Context, Div, Entity, FontWeight, Stateful, div, prelude::*, px, rgb}
 
 use super::icons::{self, icon};
 use super::launcher::Launcher;
-use super::rail::tooltip;
 use super::results::Zoom;
 use super::text_input::TextInput;
 use super::theme;
@@ -17,7 +16,6 @@ pub struct TopBar<'a> {
     pub title: &'static str,
     pub search: Option<&'a Entity<TextInput>>,
     pub zoom: Zoom,
-    pub can_capture: bool,
 }
 
 impl TopBar<'_> {
@@ -27,11 +25,10 @@ impl TopBar<'_> {
             .flex_none()
             .items_center()
             .gap_2()
-            .h(px(theme::BAR_HEIGHT))
             .px_3()
-            .border_b_1()
-            .border_color(rgb(theme::BORDER));
-        let bar = match (self.search, self.route) {
+            .pt_4()
+            .pb_2();
+        match (self.search, self.route) {
             (Some(search), _) => bar
                 .child(search_box(search))
                 .child(zoom_pill(self.zoom, cx)),
@@ -41,15 +38,13 @@ impl TopBar<'_> {
             (None, _) => bar.child(
                 div()
                     .flex_1()
+                    .h(px(theme::CONTROL_HEIGHT))
+                    .flex()
+                    .items_center()
                     .font_weight(FontWeight::MEDIUM)
                     .child(self.title),
             ),
-        };
-        bar.children(self.can_capture.then(|| {
-            icon_button("capture", icons::PLUS)
-                .tooltip(tooltip("Capture clipboard"))
-                .on_click(cx.listener(|launcher, _, _, _| launcher.request_capture()))
-        }))
+        }
     }
 }
 
@@ -155,19 +150,4 @@ fn tab(section: SettingsSection, is_active: bool, cx: &Context<Launcher>) -> Sta
             launcher.navigate(Route::Settings(section), cx);
         }))
         .child(section.label())
-}
-
-fn icon_button(id: &'static str, path: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(px(theme::CONTROL_HEIGHT))
-        .rounded(px(theme::CONTROL_RADIUS))
-        .cursor_pointer()
-        .hover(|button| button.bg(rgb(theme::RAISED)))
-        .active(|button| button.bg(rgb(theme::PRESSED)))
-        .child(icon(path, 16., theme::TEXT_FAINT))
 }

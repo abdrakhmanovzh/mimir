@@ -388,7 +388,7 @@ fn overlay_kind() -> WindowKind {
     WindowKind::LayerShell(LayerShellOptions {
         namespace: APP_ID.to_string(),
         layer: Layer::Overlay,
-        keyboard_interactivity: KeyboardInteractivity::Exclusive,
+        keyboard_interactivity: KeyboardInteractivity::OnDemand,
         ..LayerShellOptions::default()
     })
 }

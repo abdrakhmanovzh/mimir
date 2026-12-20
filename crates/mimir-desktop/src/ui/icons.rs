@@ -1,16 +1,7 @@
 use std::borrow::Cow;
 
-use gpui::{AssetSource, Div, SharedString, Svg, div, prelude::*, px, rgb, svg};
+use gpui::{AssetSource, SharedString, Svg, prelude::*, px, rgb, svg};
 
-use super::theme;
-
-const MARK: &str = "icons/mimir-mark.svg";
-const MARK_DIAMOND: &str = "icons/mimir-mark-diamond.svg";
-pub const ALL: &str = "icons/all.svg";
-pub const CLOSE: &str = "icons/close.svg";
-pub const COLLECTION: &str = "icons/collection.svg";
-pub const PLUS: &str = "icons/plus.svg";
-pub const RAIL: &str = "icons/rail.svg";
 pub const SEARCH: &str = "icons/search.svg";
 pub const SETTINGS: &str = "icons/settings.svg";
 pub const TRASH: &str = "icons/trash.svg";
@@ -41,26 +32,7 @@ macro_rules! strokes {
     };
 }
 
-const ICONS: [(&str, &[u8]); 19] = [
-    (
-        MARK,
-        strokes!(
-            "M5 3V21M19 3V21M5 3L19 12M19 3L5 12",
-            "M12 13.5L14.25 16.5L12 19.5L9.75 16.5Z"
-        ),
-    ),
-    (
-        MARK_DIAMOND,
-        strokes!("", "M12 13.5L14.25 16.5L12 19.5L9.75 16.5Z"),
-    ),
-    (ALL, strokes!("M4 6H20M4 12H20M4 18H20")),
-    (CLOSE, strokes!("M6 6L18 18M18 6L6 18")),
-    (
-        COLLECTION,
-        strokes!("M12 4L20 9L12 14L4 9ZM4 14L12 19L20 14"),
-    ),
-    (PLUS, strokes!("M12 5V19M5 12H19")),
-    (RAIL, strokes!("M4 5H20V19H4ZM9 5V19")),
+const ICONS: [(&str, &[u8]); 12] = [
     (SEARCH, strokes!("M10 3L17 10L10 17L3 10ZM13.5 13.5L21 21")),
     (
         SETTINGS,
@@ -120,13 +92,4 @@ pub fn icon(path: &'static str, size: f32, color: u32) -> Svg {
         .flex_none()
         .size(px(size))
         .text_color(rgb(color))
-}
-
-pub fn mark(size: f32) -> Div {
-    div()
-        .relative()
-        .flex_none()
-        .size(px(size))
-        .child(icon(MARK, size, theme::TEXT))
-        .child(icon(MARK_DIAMOND, size, theme::BRONZE).absolute().inset_0())
 }

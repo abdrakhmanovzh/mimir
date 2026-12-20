@@ -1,33 +1,22 @@
 use gpui::{
-    AnyElement, AnyView, App, Context, Div, ElementId, FontWeight, ScrollHandle, SharedString,
-    Stateful, Window, div, prelude::*, px, rgb,
+    AnyElement, AnyView, App, Context, Div, ElementId, FontWeight, Hsla, ScrollHandle,
+    SharedString, Stateful, Window, div, prelude::*, px, rgb,
 };
 use mimir_protocol::SearchFilter;
 
-use super::icons::{self, icon, mark};
+use super::icons::{self, icon};
 use super::launcher::Launcher;
 use super::theme;
 use crate::filters::{active_category, active_kind, active_tag, has_topic};
 use crate::recall::RecallState;
 use crate::route::{Route, SettingsSection};
 
-pub const WIDTH: f32 = 204.;
-const ROW_HEIGHT: f32 = 28.;
+pub const WIDTH: f32 = 212.;
+const ROW_HEIGHT: f32 = 34.;
 const ROW_RADIUS: f32 = 6.;
-const ROW_INSET: f32 = 16.;
 const LEAD_SIZE: f32 = 14.;
 const DOT_SIZE: f32 = 8.;
-const MARK_SIZE: f32 = 18.;
-const MARK_OVERHANG: f32 = (MARK_SIZE - LEAD_SIZE) / 2.;
 const MAX_TAGS: usize = 10;
-const KINDS: [(&str, &str); 6] = [
-    ("article", "Articles"),
-    ("screenshot", "Screenshots"),
-    ("image", "Images"),
-    ("snippet", "Snippets"),
-    ("note", "Notes"),
-    ("file", "Files"),
-];
 
 pub struct Rail<'a> {
     pub state: &'a RecallState,
@@ -50,10 +39,7 @@ impl Rail<'_> {
             .flex_none()
             .h_full()
             .w(px(WIDTH))
-            .border_r_1()
-            .border_color(rgb(theme::BORDER))
             .bg(rgb(theme::BACKGROUND))
-            .child(self.render_header(cx))
             .child(
                 div()
                     .id("rail-topics")
@@ -61,57 +47,29 @@ impl Rail<'_> {
                     .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .gap(px(1.))
-                    .p_2()
+                    .gap(px(2.))
+                    .pl_4()
+                    .pr_2()
+                    .pt_4()
+                    .pb_2()
                     .overflow_y_scroll()
                     .track_scroll(self.scroll)
                     .child(self.render_all(cx))
                     .children(self.render_categories(cx))
                     .children(self.render_tags(cx))
-                    .children(self.render_collections(cx))
-                    .children(self.render_kinds(cx)),
+                    .children(self.render_collections(cx)),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .flex_none()
-                    .gap(px(1.))
-                    .p_2()
-                    .border_t_1()
-                    .border_color(rgb(theme::BORDER))
+                    .gap(px(2.))
+                    .pl_4()
+                    .pr_2()
+                    .pt_2()
+                    .pb_4()
                     .children(self.render_destinations(cx)),
-            )
-    }
-
-    fn render_header(&self, cx: &Context<Launcher>) -> Stateful<Div> {
-        div()
-            .id("active-profile")
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(8. - MARK_OVERHANG))
-            .h(px(theme::BAR_HEIGHT))
-            .pl(px(ROW_INSET - MARK_OVERHANG))
-            .pr(px(ROW_INSET))
-            .rounded_tl(px(theme::OVERLAY_INNER_RADIUS))
-            .border_b_1()
-            .border_color(rgb(theme::BORDER))
-            .cursor_pointer()
-            .hover(|header| header.bg(rgb(theme::SURFACE)))
-            .active(|header| header.bg(rgb(theme::RAISED)))
-            .tooltip(tooltip(self.state.profile.clone()))
-            .on_click(cx.listener(|launcher, _, _, cx| {
-                launcher.navigate(Route::Settings(SettingsSection::Profiles), cx);
-            }))
-            .child(mark(MARK_SIZE))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Mimir"),
             )
     }
 
@@ -201,35 +159,6 @@ impl Rail<'_> {
         )
     }
 
-    fn render_kinds(&self, cx: &Context<Launcher>) -> Vec<AnyElement> {
-        let counted: Vec<(String, Option<u64>)> = self
-            .state
-            .facets
-            .kinds
-            .iter()
-            .filter(|kind| kind.count > 0)
-            .map(|kind| (kind.name.clone(), Some(kind.count)))
-            .collect();
-        let kinds = if counted.is_empty() {
-            KINDS
-                .iter()
-                .map(|(kind, _)| ((*kind).to_string(), None))
-                .collect()
-        } else {
-            counted
-        };
-        section(
-            "Kinds",
-            kinds.into_iter().map(|(kind, count)| {
-                let id = SharedString::from(format!("kind-{kind}"));
-                let lead = Lead::Glyph(icons::for_kind(&kind));
-                let label = kind_label(&kind);
-                let topic = SearchFilter::Kind(kind);
-                self.topic_row(id, lead, label, count, topic, cx)
-            }),
-        )
-    }
-
     fn render_destinations(&self, cx: &Context<Launcher>) -> [Stateful<Div>; 2] {
         let settings = match self.route {
             Route::Settings(section) => Route::Settings(section),
@@ -256,12 +185,9 @@ fn section(
     }
     let heading = div()
         .flex_none()
-        .mt_2()
+        .mt_3()
         .px_2()
-        .pt_3()
         .pb_1()
-        .border_t_1()
-        .border_color(rgb(theme::BORDER))
         .text_size(px(11.))
         .text_color(rgb(theme::TEXT_FAINT))
         .child(label)
@@ -277,7 +203,7 @@ fn row(
     is_active: bool,
 ) -> Stateful<Div> {
     let (ink, faint) = if is_active {
-        (theme::BACKGROUND, theme::BACKGROUND)
+        (theme::TEXT, theme::TEXT_MUTED)
     } else {
         (theme::TEXT_MUTED, theme::TEXT_FAINT)
     };
@@ -285,7 +211,7 @@ fn row(
         Lead::Dot(color) => div()
             .size(px(DOT_SIZE))
             .rounded(px(2.))
-            .bg(rgb(if is_active { theme::BACKGROUND } else { color }))
+            .bg(rgb(color))
             .into_any_element(),
         Lead::Glyph(path) => icon(path, LEAD_SIZE, ink).into_any_element(),
     };
@@ -302,9 +228,15 @@ fn row(
         .text_color(rgb(ink))
         .map(|row| {
             if is_active {
-                row.bg(rgb(theme::TEXT))
+                row.bg(rgb(theme::ACTIVE))
             } else {
-                row.hover(|row| row.bg(rgb(theme::RAISED)).text_color(rgb(theme::TEXT)))
+                row.border_b_1()
+                    .border_color(Hsla::from(rgb(theme::BORDER)).opacity(0.4))
+                    .hover(|row| {
+                        row.bg(rgb(theme::RAISED))
+                            .border_color(Hsla::from(rgb(theme::RAISED)).opacity(0.))
+                            .text_color(rgb(theme::TEXT))
+                    })
                     .active(|row| row.bg(rgb(theme::PRESSED)))
             }
         })
@@ -333,18 +265,6 @@ fn row(
                 .text_color(rgb(faint))
                 .child(count.to_string())
         }))
-}
-
-fn kind_label(kind: &str) -> String {
-    KINDS.iter().find(|(name, _)| *name == kind).map_or_else(
-        || {
-            let mut chars = kind.chars();
-            chars.next().map_or_else(String::new, |first| {
-                first.to_uppercase().chain(chars).collect()
-            })
-        },
-        |(_, label)| (*label).to_string(),
-    )
 }
 
 struct Tooltip(SharedString);

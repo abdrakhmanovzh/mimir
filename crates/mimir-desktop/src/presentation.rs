@@ -27,6 +27,17 @@ pub fn title(item: &ItemSummary) -> String {
         .to_string()
 }
 
+pub fn meaningful_title(item: &ItemSummary) -> Option<String> {
+    let resolved =
+        present(item.resolved_title.as_deref()).filter(|title| !is_capture_filename(title));
+    present(item.user_title.as_deref())
+        .or(resolved)
+        .or_else(|| first_line(item.user_note.as_deref()))
+        .or_else(|| present(item.source_url.as_deref()))
+        .or_else(|| first_line(item.raw_text.as_deref()))
+        .map(str::to_string)
+}
+
 fn is_capture_filename(title: &str) -> bool {
     [SCREENSHOT_FILENAME, CLIPBOARD_IMAGE_FILENAME]
         .iter()

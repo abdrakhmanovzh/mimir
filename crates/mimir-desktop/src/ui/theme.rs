@@ -5,13 +5,13 @@ use gpui::{App, FontFeatures, SharedString};
 pub const BACKGROUND: u32 = 0x000e_1113;
 pub const SURFACE: u32 = 0x0015_191c;
 pub const RAISED: u32 = 0x001c_2125;
+pub const ACTIVE: u32 = 0x0025_2c31;
 pub const SELECTED: u32 = RAISED;
 pub const RADIUS: f32 = 4.;
 pub const CARD_RADIUS: f32 = 6.;
 pub const CONTROL_RADIUS: f32 = 6.;
 pub const CONTROL_HEIGHT: f32 = 32.;
 pub const BUTTON_HEIGHT: f32 = 28.;
-pub const BAR_HEIGHT: f32 = 48.;
 pub const OVERLAY_RADIUS: f32 = 10.;
 pub const OVERLAY_INNER_RADIUS: f32 = OVERLAY_RADIUS - 1.;
 pub const HOVERED: u32 = SURFACE;
@@ -26,7 +26,6 @@ pub const ACCENT: u32 = BRONZE;
 pub const SUCCESS: u32 = TEAL;
 pub const WARNING: u32 = BRONZE;
 pub const DANGER: u32 = 0x00d9_776a;
-pub const INK_ON_TEXT: u32 = 0x002c_3033;
 const TOPIC_COLORS: [u32; 7] = [
     BRONZE,
     TEAL,

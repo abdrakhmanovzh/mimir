@@ -705,12 +705,12 @@ impl Launcher {
             title: self.page.title(),
             search: is_browsing.then_some(&self.search),
             zoom: self.zoom,
-            can_capture: !matches!(self.page, Page::Capture(_)),
         };
         div()
             .flex()
             .flex_1()
             .min_h_0()
+            .gap_2()
             .child(self.render_rail(cx))
             .child(
                 div()

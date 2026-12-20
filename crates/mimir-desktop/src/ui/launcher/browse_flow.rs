@@ -6,7 +6,6 @@ use crate::filters::{has_topic, with_filter, with_topic};
 use crate::palette::command_input;
 use crate::recall::RecallCommand;
 use crate::route::Route;
-use crate::services::WindowCommand;
 
 impl Launcher {
     pub fn send(&self, command: RecallCommand) {
@@ -23,10 +22,6 @@ impl Launcher {
 
     pub fn purge_item(&self, id: String) {
         self.recall.send(RecallCommand::Purge(id));
-    }
-
-    pub fn request_capture(&self) {
-        self.window_requests.send(WindowCommand::Capture);
     }
 
     pub fn open_item(&mut self, id: String, cx: &mut Context<Self>) {
