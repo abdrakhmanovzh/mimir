@@ -1,10 +1,10 @@
 use std::time::Duration;
 
-use mimir_client_sdk::protocol::{Actor, ActorRole, PluginActionResponse};
+use mimir_client_sdk::protocol::{Actor, ActorRole, FacetCount, PluginActionResponse, VaultFacets};
 use mimir_client_sdk::{ClientAuth, ClientConfig, ClientError, MimirClient};
 use serde_json::{Value, json};
 
-use crate::common::{API_TOKEN, LiveServer, action_plugin, create_text};
+use crate::common::{API_TOKEN, LiveServer, action_plugin, create_text, tagged_item};
 
 async fn token_server() -> LiveServer {
     LiveServer::builder()
@@ -165,4 +165,38 @@ async fn run_plugin_action_round_trips_input_and_encodes_path_segments() {
         .run_plugin_action("test-action", "count", &json!({ "q": "quokka" }))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn facets_round_trip_vault_counts() {
+    let server = LiveServer::start().await;
+    let client = server.client();
+    client
+        .create_item(&tagged_item("kept", &["rust"]))
+        .await
+        .unwrap();
+    let trashed = client
+        .create_item(&tagged_item("trashed", &["rust", "old"]))
+        .await
+        .unwrap();
+    client.delete_item(&trashed.summary.id).await.unwrap();
+
+    let facets = client.facets().await.unwrap();
+
+    assert_eq!(
+        facets,
+        VaultFacets {
+            total: 1,
+            trash: 1,
+            categories: Vec::new(),
+            tags: vec![FacetCount {
+                name: "rust".to_string(),
+                count: 1,
+            }],
+            kinds: vec![FacetCount {
+                name: "unknown".to_string(),
+                count: 1,
+            }],
+        }
+    );
 }

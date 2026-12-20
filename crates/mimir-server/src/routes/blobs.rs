@@ -1,5 +1,5 @@
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
@@ -13,8 +13,10 @@ pub async fn download(
     State(state): State<AppState>,
     AuthenticatedActor(actor): AuthenticatedActor,
     Path(id): Path<String>,
+    RawQuery(query): RawQuery,
     request_headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    let disposition = disposition_from_query(query.as_deref())?;
     let Some(stored) = state.items.get_blob_meta(&actor.id, &id).await? else {
         return Err(ApiError::not_found(format!("blob {id}")));
     };
@@ -58,13 +60,8 @@ pub async fn download(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static("sandbox"),
     );
-    if let Some(disposition) = stored
-        .summary
-        .filename
-        .as_deref()
-        .and_then(content_disposition)
-    {
-        headers.insert(header::CONTENT_DISPOSITION, disposition);
+    if let Some(value) = content_disposition(disposition, stored.summary.filename.as_deref()) {
+        headers.insert(header::CONTENT_DISPOSITION, value);
     }
 
     Ok(response)
@@ -82,7 +79,44 @@ fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
         })
 }
 
-fn content_disposition(filename: &str) -> Option<HeaderValue> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Disposition {
+    Inline,
+    Attachment,
+}
+
+fn disposition_from_query(query: Option<&str>) -> Result<Disposition, ApiError> {
+    let Some(query) = query else {
+        return Ok(Disposition::Inline);
+    };
+    url::form_urlencoded::parse(query.as_bytes())
+        .filter(|(key, _)| key == "download")
+        .last()
+        .map_or(Ok(Disposition::Inline), |(_, value)| match value.as_ref() {
+            "1" | "true" => Ok(Disposition::Attachment),
+            "0" | "false" => Ok(Disposition::Inline),
+            other => Err(ApiError::bad_request(format!(
+                "download must be 1, true, 0, or false, got {other:?}"
+            ))),
+        })
+}
+
+fn content_disposition(disposition: Disposition, filename: Option<&str>) -> Option<HeaderValue> {
+    let sanitized = filename.and_then(sanitize_filename);
+    let value = match (disposition, sanitized) {
+        (Disposition::Inline, None) => return None,
+        (Disposition::Inline, Some(name)) => format!("inline; filename=\"{name}\""),
+        (Disposition::Attachment, name) => {
+            format!(
+                "attachment; filename=\"{}\"",
+                name.as_deref().unwrap_or("blob")
+            )
+        }
+    };
+    HeaderValue::from_str(&value).ok()
+}
+
+fn sanitize_filename(filename: &str) -> Option<String> {
     let sanitized: String = filename
         .chars()
         .map(|c| {
@@ -94,10 +128,7 @@ fn content_disposition(filename: &str) -> Option<HeaderValue> {
         })
         .collect();
     let trimmed = sanitized.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    HeaderValue::from_str(&format!("inline; filename=\"{trimmed}\"")).ok()
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 #[cfg(test)]
@@ -106,7 +137,8 @@ mod tests {
 
     #[test]
     fn content_disposition_replaces_quotes_and_non_ascii() {
-        let value = content_disposition("my \"shot\"\r\n\u{e9}.png").unwrap();
+        let value =
+            content_disposition(Disposition::Inline, Some("my \"shot\"\r\n\u{e9}.png")).unwrap();
         assert_eq!(
             value.to_str().unwrap(),
             "inline; filename=\"my _shot____.png\""

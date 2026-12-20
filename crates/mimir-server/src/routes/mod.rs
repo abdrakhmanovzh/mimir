@@ -2,6 +2,7 @@ mod blobs;
 mod collections;
 mod events;
 mod items;
+mod session;
 mod system;
 
 use axum::Router;
@@ -19,6 +20,8 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/v1/health", get(system::health))
         .route("/v1/me", get(system::me))
+        .route("/v1/session", post(session::create).delete(session::remove))
+        .route("/v1/facets", get(system::facets))
         .route("/v1/plugins", get(system::plugins))
         .route(
             "/v1/plugins/{id}/actions/{action}",

@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use mimir_protocol::{
     BlobRole, BlobSummary, CollectionKind, CollectionSummary, ItemDetail, ItemStatus, ItemSummary,
-    JobStage, JobStatus, Page, PatchField, SearchQuery, Visibility,
+    JobStage, JobStatus, Page, PatchField, SearchQuery, VaultFacets, Visibility,
 };
 use serde_json::Value;
 
@@ -163,6 +163,7 @@ pub trait ItemStore: Send + Sync {
         now_ms: i64,
     ) -> CoreResult<ItemSummary>;
     async fn search(&self, owner_id: &str, query: SearchQuery) -> CoreResult<Page<ItemSummary>>;
+    async fn facets(&self, owner_id: &str) -> CoreResult<VaultFacets>;
     async fn create_blob_meta(&self, blob: NewBlob) -> CoreResult<StoredBlob>;
     async fn get_blob_meta(&self, owner_id: &str, id: &str) -> CoreResult<Option<StoredBlob>>;
     async fn find_blob_by_sha(&self, owner_id: &str, sha256: &str) -> CoreResult<Option<String>>;

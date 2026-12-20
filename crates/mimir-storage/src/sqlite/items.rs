@@ -5,17 +5,41 @@ use mimir_core::{
     StoredBlob, UserOverrides, normalize_tags, resolve_enrichments,
 };
 use mimir_protocol::{
-    BlobRole, BlobSummary, CollectionKind, EnrichmentRecord, FilterTerm, ItemDetail, ItemStatus,
-    ItemSummary, JobStage, Page, PatchField, SearchFilter, SearchQuery, Visibility,
-    parse_search_query,
+    BlobRole, BlobSummary, CollectionKind, EnrichmentRecord, FacetCount, FilterTerm, ItemDetail,
+    ItemStatus, ItemSummary, JobStage, Page, PatchField, SearchFilter, SearchQuery, VaultFacets,
+    Visibility, parse_search_query,
 };
 use serde_json::Value;
-use sqlx::{QueryBuilder, Row, Sqlite, Transaction, sqlite::SqliteRow};
+use sqlx::{QueryBuilder, Row, Sqlite, SqliteConnection, Transaction, sqlite::SqliteRow};
 
 use crate::sqlite::{SqliteStorage, decode_json, encode_json, map_sqlx_err};
 
 const DEFAULT_LIMIT: u32 = 50;
 const MAX_LIMIT: u32 = 200;
+
+const FACET_TOTALS: &str = "SELECT COALESCE(SUM(deleted_at IS NULL), 0) AS total,
+            COALESCE(SUM(deleted_at IS NOT NULL), 0) AS trash
+     FROM items WHERE owner_id = ?";
+
+const FACET_CATEGORIES: &str = "SELECT resolved_category AS name, COUNT(*) AS count
+     FROM items
+     WHERE owner_id = ? AND deleted_at IS NULL
+       AND resolved_category IS NOT NULL AND resolved_category != ''
+     GROUP BY resolved_category
+     ORDER BY count DESC, name ASC";
+
+const FACET_KINDS: &str = "SELECT resolved_kind AS name, COUNT(*) AS count
+     FROM items
+     WHERE owner_id = ? AND deleted_at IS NULL AND resolved_kind != ''
+     GROUP BY resolved_kind
+     ORDER BY count DESC, name ASC";
+
+const FACET_TAGS: &str = "SELECT tag.value AS name, COUNT(DISTINCT i.id) AS count
+     FROM items i, json_each(i.resolved_tags_json) tag
+     WHERE i.owner_id = ? AND i.deleted_at IS NULL
+       AND tag.type = 'text' AND tag.value != ''
+     GROUP BY tag.value
+     ORDER BY count DESC, name ASC";
 
 macro_rules! select_active_item {
     ($condition:literal) => {
@@ -494,6 +518,32 @@ impl ItemStore for SqliteStorage {
         Ok(summary)
     }
 
+    async fn facets(&self, owner_id: &str) -> CoreResult<VaultFacets> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+
+        let totals = sqlx::query(FACET_TOTALS)
+            .bind(owner_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        let total = facet_count(totals.try_get("total").map_err(map_sqlx_err)?)?;
+        let trash = facet_count(totals.try_get("trash").map_err(map_sqlx_err)?)?;
+
+        let categories = fetch_facet_counts(&mut tx, FACET_CATEGORIES, owner_id).await?;
+        let tags = fetch_facet_counts(&mut tx, FACET_TAGS, owner_id).await?;
+        let kinds = fetch_facet_counts(&mut tx, FACET_KINDS, owner_id).await?;
+
+        tx.commit().await.map_err(map_sqlx_err)?;
+
+        Ok(VaultFacets {
+            total,
+            trash,
+            categories,
+            tags,
+            kinds,
+        })
+    }
+
     async fn search(&self, owner_id: &str, query: SearchQuery) -> CoreResult<Page<ItemSummary>> {
         let mut text_terms = query.text;
         let mut filters = query.filters;
@@ -700,6 +750,30 @@ async fn resolve_collection_scope(
             ))
         }
     }
+}
+
+async fn fetch_facet_counts(
+    conn: &mut SqliteConnection,
+    sql: &str,
+    owner_id: &str,
+) -> CoreResult<Vec<FacetCount>> {
+    let rows = sqlx::query(sql)
+        .bind(owner_id)
+        .fetch_all(conn)
+        .await
+        .map_err(map_sqlx_err)?;
+    rows.iter()
+        .map(|row| {
+            Ok(FacetCount {
+                name: row.try_get("name").map_err(map_sqlx_err)?,
+                count: facet_count(row.try_get("count").map_err(map_sqlx_err)?)?,
+            })
+        })
+        .collect()
+}
+
+fn facet_count(raw: i64) -> CoreResult<u64> {
+    u64::try_from(raw).map_err(|_| CoreError::Storage(format!("negative facet count: {raw}")))
 }
 
 fn apply_patch_field(target: &mut Option<String>, patch: PatchField<String>) {

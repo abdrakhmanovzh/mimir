@@ -116,6 +116,21 @@ pub struct PluginActionResponse {
     pub result: Value,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FacetCount {
+    pub name: String,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultFacets {
+    pub total: u64,
+    pub trash: u64,
+    pub categories: Vec<FacetCount>,
+    pub tags: Vec<FacetCount>,
+    pub kinds: Vec<FacetCount>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthResponse {
     pub status: String,

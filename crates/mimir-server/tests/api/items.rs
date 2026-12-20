@@ -304,6 +304,67 @@ async fn blob_download_returns_bytes_and_cache_headers() {
 }
 
 #[tokio::test]
+async fn blob_download_query_switches_to_attachment_with_fallback_filename() {
+    let app = TestApp::new().await;
+    let named = upload_png(&app).await.blobs[0].id.clone();
+    let unnamed: ItemDetail = app
+        .multipart(
+            "/v1/items",
+            &[Part::File {
+                name: "file",
+                filename: "",
+                content_type: "image/png",
+                bytes: b"anonymous-bytes",
+            }],
+        )
+        .await
+        .json();
+    let unnamed = unnamed.blobs[0].id.clone();
+
+    let mut dispositions = Vec::new();
+    for path in [
+        format!("/v1/blobs/{named}?download=1"),
+        format!("/v1/blobs/{named}?download=true"),
+        format!("/v1/blobs/{named}?download=0"),
+        format!("/v1/blobs/{named}?download=false"),
+        format!("/v1/blobs/{unnamed}?download=1"),
+        format!("/v1/blobs/{unnamed}"),
+    ] {
+        let response = app.get(&path).await;
+        dispositions.push((
+            response.status,
+            response
+                .header(header::CONTENT_DISPOSITION)
+                .map(str::to_string),
+        ));
+    }
+    let invalid = app
+        .get(&format!("/v1/blobs/{named}?download=yes"))
+        .await
+        .status;
+
+    let attachment = Some("attachment; filename=\"r_sum_ (final).png\"".to_string());
+    let inline = Some("inline; filename=\"r_sum_ (final).png\"".to_string());
+    assert_eq!(
+        (dispositions, invalid),
+        (
+            vec![
+                (StatusCode::OK, attachment.clone()),
+                (StatusCode::OK, attachment),
+                (StatusCode::OK, inline.clone()),
+                (StatusCode::OK, inline),
+                (
+                    StatusCode::OK,
+                    Some("attachment; filename=\"blob\"".to_string())
+                ),
+                (StatusCode::OK, None),
+            ],
+            StatusCode::BAD_REQUEST,
+        )
+    );
+}
+
+#[tokio::test]
 async fn blob_download_honors_if_none_match() {
     let app = TestApp::new().await;
     let detail = upload_png(&app).await;

@@ -3,7 +3,7 @@ use axum::extract::{Path, State};
 use bytes::Bytes;
 use mimir_plugin_rt::{HookName, PluginActionContext};
 use mimir_protocol::{
-    Actor, HealthResponse, PluginActionRequest, PluginActionResponse, PluginInfo,
+    Actor, HealthResponse, PluginActionRequest, PluginActionResponse, PluginInfo, VaultFacets,
 };
 
 use crate::auth::AuthenticatedActor;
@@ -23,6 +23,13 @@ pub async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
 
 pub async fn me(AuthenticatedActor(actor): AuthenticatedActor) -> Json<Actor> {
     Json(actor)
+}
+
+pub async fn facets(
+    State(state): State<AppState>,
+    AuthenticatedActor(actor): AuthenticatedActor,
+) -> Result<Json<VaultFacets>, ApiError> {
+    Ok(Json(state.items.facets(&actor.id).await?))
 }
 
 pub async fn plugins(

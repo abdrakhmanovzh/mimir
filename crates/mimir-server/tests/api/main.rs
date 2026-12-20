@@ -6,6 +6,8 @@ mod collections;
 mod common;
 mod events;
 mod extractor;
+mod facets;
 mod gardener;
 mod items;
 mod pipeline;
+mod session;

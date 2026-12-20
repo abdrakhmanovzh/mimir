@@ -5,7 +5,7 @@ use std::time::Duration;
 use mimir_protocol::{
     Actor, AddCollectionItemRequest, CollectionSummary, CreateCollectionRequest, CreateItemRequest,
     HealthResponse, ItemDetail, ItemSummary, Page, PluginActionRequest, PluginActionResponse,
-    PluginInfo, ReprocessRequest, UpdateCollectionRequest, UpdateItemRequest,
+    PluginInfo, ReprocessRequest, UpdateCollectionRequest, UpdateItemRequest, VaultFacets,
 };
 use reqwest::header::{
     ACCEPT, CONTENT_DISPOSITION, CONTENT_TYPE, ETAG, HeaderMap, HeaderValue, IF_NONE_MATCH,
@@ -97,6 +97,11 @@ impl MimirClient {
 
     pub async fn me(&self) -> ClientResult<Actor> {
         let url = self.endpoint(&["v1", "me"])?;
+        send_json(self.request(Method::GET, url)).await
+    }
+
+    pub async fn facets(&self) -> ClientResult<VaultFacets> {
+        let url = self.endpoint(&["v1", "facets"])?;
         send_json(self.request(Method::GET, url)).await
     }
 
