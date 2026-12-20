@@ -1,24 +1,60 @@
 use std::mem::discriminant;
 
-use mimir_protocol::{FilterTerm, SearchFilter, parse_search_query, search_terms};
+use mimir_protocol::{SearchFilter, parse_search_query, search_terms};
 
 #[must_use]
 pub fn active_kind(query: &str) -> Option<String> {
-    let filters = parse_search_query(query).filters;
-    filters.into_iter().find_map(|term| match term {
-        FilterTerm {
-            negated: false,
-            filter: SearchFilter::Kind(kind),
-        } => Some(kind),
+    positive_filters(query).find_map(|filter| match filter {
+        SearchFilter::Kind(kind) => Some(kind),
+        _ => None,
+    })
+}
+
+#[must_use]
+pub fn active_category(query: &str) -> Option<String> {
+    positive_filters(query).find_map(|filter| match filter {
+        SearchFilter::Category(category) => Some(category),
+        _ => None,
+    })
+}
+
+#[must_use]
+pub fn active_tag(query: &str) -> Option<String> {
+    positive_filters(query).find_map(|filter| match filter {
+        SearchFilter::Tag(tag) => Some(tag),
         _ => None,
     })
 }
 
 #[must_use]
 pub fn without_kind(query: &str) -> String {
-    let mut terms = search_terms(query);
-    terms.retain(|term| active_kind(term).is_none());
-    terms.join(" ")
+    without(query, |filter| matches!(filter, SearchFilter::Kind(_)))
+}
+
+#[must_use]
+pub fn without_category(query: &str) -> String {
+    without(query, |filter| matches!(filter, SearchFilter::Category(_)))
+}
+
+#[must_use]
+pub fn without_tag(query: &str) -> String {
+    without(query, |filter| matches!(filter, SearchFilter::Tag(_)))
+}
+
+#[must_use]
+pub fn has_topic(query: &str, topic: &SearchFilter) -> bool {
+    let topic = normalized(topic);
+    positive_filters(query).any(|filter| filter == topic)
+}
+
+#[must_use]
+pub fn with_topic(query: &str, topic: &SearchFilter) -> String {
+    if has_topic(query, topic) {
+        let topic = normalized(topic);
+        return without(query, |filter| *filter == topic);
+    }
+    let rest = without(query, is_topic);
+    with_filter(&rest, topic)
 }
 
 #[must_use]
@@ -28,6 +64,35 @@ pub fn with_filter(query: &str, filter: &SearchFilter) -> String {
     let added = written(filter);
     terms.push(&added);
     terms.join(" ")
+}
+
+fn positive_filters(query: &str) -> impl Iterator<Item = SearchFilter> {
+    parse_search_query(query)
+        .filters
+        .into_iter()
+        .filter(|term| !term.negated)
+        .map(|term| term.filter)
+}
+
+fn without(query: &str, removes: impl Fn(&SearchFilter) -> bool) -> String {
+    let mut terms = search_terms(query);
+    terms.retain(|term| !positive_filters(term).any(|filter| removes(&filter)));
+    terms.join(" ")
+}
+
+const fn is_topic(filter: &SearchFilter) -> bool {
+    matches!(
+        filter,
+        SearchFilter::Kind(_) | SearchFilter::Category(_) | SearchFilter::Tag(_)
+    )
+}
+
+fn normalized(filter: &SearchFilter) -> SearchFilter {
+    parse_search_query(&written(filter))
+        .filters
+        .into_iter()
+        .next()
+        .map_or_else(|| filter.clone(), |term| term.filter)
 }
 
 fn is_replaced(term: &str, filter: &SearchFilter) -> bool {
@@ -60,12 +125,24 @@ fn written(filter: &SearchFilter) -> String {
 
 #[cfg(test)]
 mod tests {
+    use mimir_protocol::FilterTerm;
+
     use super::*;
+
+    fn kind(kind: &str) -> SearchFilter {
+        SearchFilter::Kind(kind.to_string())
+    }
+
+    fn tag(tag: &str) -> SearchFilter {
+        SearchFilter::Tag(tag.to_string())
+    }
+
+    fn category(category: &str) -> SearchFilter {
+        SearchFilter::Category(category.to_string())
+    }
 
     #[test]
     fn written_filters_replace_conflicting_ones_and_parse_back() {
-        let kind = |kind: &str| SearchFilter::Kind(kind.to_string());
-        let tag = |tag: &str| SearchFilter::Tag(tag.to_string());
         let cases = [
             ("", kind("note"), "kind:note"),
             (
@@ -97,9 +174,48 @@ mod tests {
             let parsed = parse_search_query(&written);
             assert_eq!(parsed.filters.last(), Some(&added), "{query:?}");
         }
+    }
 
-        assert_eq!(without_kind("a kind:note -kind:image b"), "a -kind:image b");
-        assert_eq!(active_kind("-kind:image kind:Note"), Some("note".into()));
+    #[test]
+    fn positive_filters_are_found_and_removed_by_type() {
+        let query = r#"a kind:Note -kind:image category:"Deep Work" -tag:x tag:Rust b"#;
+        assert_eq!(active_kind(query), Some("note".into()));
+        assert_eq!(active_category(query), Some("deep work".into()));
+        assert_eq!(active_tag(query), Some("rust".into()));
+        assert_eq!(
+            without_kind(query),
+            r#"a -kind:image category:"Deep Work" -tag:x tag:Rust b"#
+        );
+        assert_eq!(
+            without_category(query),
+            "a kind:Note -kind:image -tag:x tag:Rust b"
+        );
+        assert_eq!(
+            without_tag(query),
+            r#"a kind:Note -kind:image category:"Deep Work" -tag:x b"#
+        );
         assert_eq!(active_kind("-kind:image"), None);
+    }
+
+    #[test]
+    fn rail_topics_are_exclusive_toggles_that_keep_free_text() {
+        let steps = [
+            ("rust", category("Recipes"), "rust category:Recipes"),
+            ("rust category:recipes", category("Recipes"), "rust"),
+            (
+                "rust kind:note tag:ai -tag:old category:x",
+                category("Deep Work"),
+                r#"rust -tag:old category:"Deep Work""#,
+            ),
+            ("category:x tag:ai", tag("ai"), "category:x"),
+            ("category:x tag:ai", kind("image"), "kind:image"),
+            ("", tag("rust"), "tag:rust"),
+        ];
+        for (query, topic, expected) in steps {
+            let switched = with_topic(query, &topic);
+            assert_eq!(switched, expected, "{query:?} {topic:?}");
+            let is_on = has_topic(&switched, &topic);
+            assert_eq!(is_on, !has_topic(query, &topic), "{query:?} {topic:?}");
+        }
     }
 }

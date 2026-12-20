@@ -52,7 +52,7 @@ pub fn render(
                 .collect::<Vec<_>>()
         },
     );
-    pane.child(rows.track_scroll(scroll).flex_1().py_1())
+    pane.child(rows.track_scroll(scroll).flex_1().py_2())
 }
 
 fn row(entry: &PaletteEntry, is_selected: bool) -> Div {
@@ -61,7 +61,7 @@ fn row(entry: &PaletteEntry, is_selected: bool) -> Div {
     } else {
         theme::HOVERED
     };
-    div().h(px(ROW_HEIGHT)).w_full().px_2().child(
+    div().h(px(ROW_HEIGHT)).w_full().px_3().child(
         div()
             .size_full()
             .flex()

@@ -54,6 +54,7 @@ pub fn render((color, message): (u32, SharedString)) -> Div {
             div()
                 .max_w(px(560.))
                 .line_clamp(3)
+                .text_ellipsis()
                 .px_3()
                 .py_2()
                 .rounded(px(theme::CARD_RADIUS))
@@ -61,6 +62,7 @@ pub fn render((color, message): (u32, SharedString)) -> Div {
                 .border_color(rgb(theme::BORDER))
                 .bg(rgb(theme::RAISED))
                 .text_size(px(12.))
+                .line_height(px(18.))
                 .text_color(rgb(color))
                 .child(message),
         )

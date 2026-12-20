@@ -9,6 +9,8 @@ use super::theme;
 
 pub const CHOICE_KEY_CONTEXT: &str = "Choice";
 const PAGE_WIDTH: f32 = 680.;
+const CHOICE_INSET: f32 = 3.;
+const CHOICE_HEIGHT: f32 = theme::CONTROL_HEIGHT - 2. * CHOICE_INSET;
 
 pub fn field(label: &'static str, input: &Entity<TextInput>, window: &Window, cx: &App) -> Div {
     let is_focused = input.focus_handle(cx).is_focused(window);
@@ -31,8 +33,8 @@ pub fn field(label: &'static str, input: &Entity<TextInput>, window: &Window, cx
         .child(
             div()
                 .px_3()
-                .py_1()
-                .rounded(px(theme::RADIUS))
+                .py(px(1.))
+                .rounded(px(theme::CONTROL_RADIUS))
                 .border_1()
                 .border_color(rgb(border))
                 .bg(rgb(theme::SURFACE))
@@ -56,18 +58,44 @@ pub fn button(
     label: impl Into<SharedString>,
     color: u32,
 ) -> Stateful<Div> {
+    pressable(id, color).child(label.into())
+}
+
+pub fn steady_button(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    labels: &[&'static str],
+    color: u32,
+) -> Stateful<Div> {
+    let reserved = labels
+        .iter()
+        .map(|label| div().h_0().overflow_hidden().invisible().child(*label));
+    pressable(id, color).child(
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .children(reserved)
+            .child(label),
+    )
+}
+
+fn pressable(id: impl Into<ElementId>, color: u32) -> Stateful<Div> {
     div()
         .id(id)
+        .flex()
         .flex_none()
+        .items_center()
+        .justify_center()
+        .h(px(theme::BUTTON_HEIGHT))
         .px_3()
-        .py(px(4.))
         .rounded(px(theme::RADIUS))
         .cursor_pointer()
         .text_size(px(12.))
         .text_color(rgb(color))
         .bg(rgb(theme::SURFACE))
         .hover(|button| button.bg(rgb(theme::SELECTED)))
-        .child(label.into())
+        .active(|button| button.bg(rgb(theme::PRESSED)))
 }
 
 pub fn heading(title: impl Into<SharedString>) -> Div {
@@ -148,6 +176,8 @@ pub fn choices<C: Copy + PartialEq + 'static, const N: usize>(
                 theme::TEXT_MUTED
             },
         )
+        .h(px(CHOICE_HEIGHT))
+        .rounded(px(theme::CONTROL_RADIUS - CHOICE_INSET))
         .when(is_selected, |pill| pill.bg(rgb(theme::RAISED)))
         .on_click(cx.listener(move |launcher, _, window, cx| {
             on_choose(launcher, choice, window, cx);
@@ -174,8 +204,8 @@ pub fn choices<C: Copy + PartialEq + 'static, const N: usize>(
                 .flex()
                 .flex_wrap()
                 .gap_1()
-                .p(px(2.))
-                .rounded(px(theme::RADIUS))
+                .p(px(CHOICE_INSET - 1.))
+                .rounded(px(theme::CONTROL_RADIUS))
                 .border_1()
                 .border_color(rgb(border))
                 .children(pills),

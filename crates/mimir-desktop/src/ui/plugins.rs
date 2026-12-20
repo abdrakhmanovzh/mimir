@@ -85,7 +85,6 @@ fn row(index: usize, plugin: &PluginInfo, cx: &Context<Launcher>) -> Stateful<Di
         .px_3()
         .py_2()
         .rounded(px(theme::RADIUS))
-        .hover(|row| row.bg(rgb(theme::HOVERED)))
         .child(
             div()
                 .flex()

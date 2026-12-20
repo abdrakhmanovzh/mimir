@@ -9,7 +9,6 @@ pub mod screenshot;
 pub mod server;
 pub mod server_config;
 pub mod tray;
-pub mod window_focus;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod command;
@@ -33,4 +32,3 @@ pub use server_config::{
     normalize_labels, save_ai_settings, save_gardener_settings,
 };
 pub use tray::{TrayEvent, TrayHandle};
-pub use window_focus::{FocusState, focus_niri_window_by_pid};

@@ -1,5 +1,6 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
+use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,6 +10,7 @@ use mimir_platform::{Clipboard, open_url};
 use mimir_plugin_rt::{HookName, PluginPreview};
 use mimir_protocol::{
     CollectionSummary, ItemDetail, ItemSummary, Page, PluginInfo, ServerEvent, UpdateItemRequest,
+    VaultFacets,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinError, JoinSet};
@@ -32,6 +34,7 @@ const PAGE_SIZE: u32 = 50;
 const PREFETCH_DISTANCE: usize = 10;
 const NOT_IN_TRASH: &str = "This item is no longer in the trash";
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);
+const THUMBNAIL_CONCURRENCY: usize = 6;
 
 pub struct RecallDriver {
     messages: mpsc::UnboundedReceiver<Message>,
@@ -143,7 +146,12 @@ enum Outcome {
         serial: u64,
         preview: Option<PluginPreview>,
     },
+    Thumbnail {
+        blob_id: String,
+        result: ClientResult<Arc<CachedBlob>>,
+    },
     Collections(ClientResult<Vec<CollectionSummary>>),
+    Facets(ClientResult<VaultFacets>),
     Captured {
         result: ClientResult<()>,
         reply: Reply,
@@ -192,6 +200,11 @@ struct Controller {
     custom_preview_task: Option<AbortHandle>,
     custom_preview_serial: u64,
     collections_task: Option<AbortHandle>,
+    facets_task: Option<AbortHandle>,
+    has_stale_facets: bool,
+    thumbnail_queue: VecDeque<(String, String)>,
+    thumbnails_requested: HashSet<String>,
+    thumbnails_in_flight: usize,
     copy_task: Option<AbortHandle>,
     trash_task: Option<AbortHandle>,
     plugins_task: Option<AbortHandle>,
@@ -224,6 +237,11 @@ impl Controller {
             custom_preview_task: None,
             custom_preview_serial: 0,
             collections_task: None,
+            facets_task: None,
+            has_stale_facets: true,
+            thumbnail_queue: VecDeque::new(),
+            thumbnails_requested: HashSet::new(),
+            thumbnails_in_flight: 0,
             copy_task: None,
             trash_task: None,
             plugins_task: None,
@@ -247,6 +265,12 @@ impl Controller {
             RecallCommand::SelectPrevious => {
                 self.select(|state| {
                     Some(state.selected.map_or(0, |index| index.saturating_sub(1)))
+                });
+            }
+            RecallCommand::SelectStep(step) => {
+                self.select(|state| match state.selected {
+                    Some(index) => index.checked_add_signed(step),
+                    None => Some(0),
                 });
             }
             RecallCommand::Select(id) => {
@@ -413,12 +437,99 @@ impl Controller {
         );
     }
 
+    fn load_facets(&mut self) {
+        cancel(&mut self.facets_task);
+        let client = self.client.clone();
+        self.facets_task = Some(
+            self.tasks
+                .spawn(async move { Outcome::Facets(client.facets().await) }),
+        );
+    }
+
+    fn queue_thumbnails(&mut self) {
+        let wanted: Vec<(String, String)> = {
+            let state = self.state.borrow();
+            state
+                .items
+                .iter()
+                .filter_map(|item| Some((item.id.clone(), item.preview_blob_id.clone()?)))
+                .collect()
+        };
+        for (_, blob_id) in self.thumbnail_queue.drain(..) {
+            self.thumbnails_requested.remove(&blob_id);
+        }
+        let current: HashSet<&str> = wanted.iter().map(|(_, blob)| blob.as_str()).collect();
+        self.thumbnails_requested
+            .retain(|blob| current.contains(blob.as_str()));
+        self.state.send_if_modified(|state| {
+            let stale = state
+                .thumbnails
+                .keys()
+                .any(|blob| !current.contains(blob.as_str()));
+            if stale {
+                Arc::make_mut(&mut state.thumbnails)
+                    .retain(|blob, _| current.contains(blob.as_str()));
+            }
+            stale
+        });
+        for (item_id, blob_id) in wanted {
+            if self.thumbnails_requested.insert(blob_id.clone()) {
+                self.thumbnail_queue.push_back((item_id, blob_id));
+            }
+        }
+        self.pump_thumbnails();
+    }
+
+    fn pump_thumbnails(&mut self) {
+        while self.thumbnails_in_flight < THUMBNAIL_CONCURRENCY
+            && let Some((item_id, blob_id)) = self.thumbnail_queue.pop_front()
+        {
+            self.thumbnails_in_flight += 1;
+            let (client, blobs) = (self.client.clone(), Arc::clone(&self.blobs));
+            self.tasks.spawn(async move {
+                let result = blobs.fetch(&client, &item_id, &blob_id).await;
+                Outcome::Thumbnail { blob_id, result }
+            });
+        }
+    }
+
+    fn apply_thumbnail(&mut self, blob_id: String, result: ClientResult<Arc<CachedBlob>>) {
+        self.thumbnails_in_flight = self.thumbnails_in_flight.saturating_sub(1);
+        let image = match result {
+            Ok(blob) => blob.image.clone(),
+            Err(err) => {
+                tracing::debug!(error = %err, blob_id, "failed to load a thumbnail");
+                self.thumbnails_requested.remove(&blob_id);
+                None
+            }
+        };
+        if let Some(image) = image
+            && self.thumbnails_requested.contains(&blob_id)
+        {
+            self.state.send_if_modified(|state| {
+                let is_same = state
+                    .thumbnails
+                    .get(&blob_id)
+                    .is_some_and(|current| Arc::ptr_eq(current, &image));
+                if !is_same {
+                    Arc::make_mut(&mut state.thumbnails).insert(blob_id, image);
+                }
+                !is_same
+            });
+        }
+        self.pump_thumbnails();
+    }
+
     fn schedule_refresh(&mut self) {
+        self.has_stale_facets = true;
         self.search_due
             .get_or_insert_with(|| Instant::now() + SEARCH_DEBOUNCE);
     }
 
     fn search(&mut self) {
+        if mem::take(&mut self.has_stale_facets) {
+            self.load_facets();
+        }
         if is_running(self.search_task.as_ref()) {
             self.search_due = Some(Instant::now() + SEARCH_DEBOUNCE);
             return;
@@ -733,7 +844,9 @@ impl Controller {
             {
                 self.apply_custom_preview(preview);
             }
+            Ok(Outcome::Thumbnail { blob_id, result }) => self.apply_thumbnail(blob_id, result),
             Ok(Outcome::Collections(result)) => self.apply_collections(result),
+            Ok(Outcome::Facets(result)) => self.apply_facets(result),
             Ok(Outcome::Captured { result, reply }) => self.apply_capture(result, reply),
             Ok(Outcome::Updated { result, reply }) => {
                 self.start_next_update();
@@ -755,6 +868,7 @@ impl Controller {
             Ok(Outcome::Purged { item_id, result }) => {
                 if matches!(result, Ok(true)) {
                     self.blobs.invalidate_item(&item_id);
+                    self.load_facets();
                 }
                 self.leave_trash(&item_id, result, "Item deleted forever");
             }
@@ -796,6 +910,19 @@ impl Controller {
             .send_modify(|state| state.collections = Arc::new(collections));
         if is_active_missing {
             self.set_collection(None);
+        }
+    }
+
+    fn apply_facets(&self, result: ClientResult<VaultFacets>) {
+        match result {
+            Ok(facets) => {
+                self.state.send_if_modified(|state| {
+                    let is_changed = state.facets != facets;
+                    state.facets = facets;
+                    is_changed
+                });
+            }
+            Err(err) => tracing::warn!(error = %err, "failed to load facets"),
         }
     }
 
@@ -900,17 +1027,21 @@ impl Controller {
             }
         });
         self.sync_detail(previous.as_deref());
+        self.queue_thumbnails();
         if is_collection_missing {
             self.load_collections();
         }
     }
 
-    fn apply_next_page(&self, result: ClientResult<Page<ItemSummary>>) {
+    fn apply_next_page(&mut self, result: ClientResult<Page<ItemSummary>>) {
         match result {
-            Ok(page) => self.state.send_modify(|state| {
-                Arc::make_mut(&mut state.items).extend(page.items);
-                state.next_cursor = page.next_cursor;
-            }),
+            Ok(page) => {
+                self.state.send_modify(|state| {
+                    Arc::make_mut(&mut state.items).extend(page.items);
+                    state.next_cursor = page.next_cursor;
+                });
+                self.queue_thumbnails();
+            }
             Err(err) => tracing::warn!(error = %err, "failed to load more items"),
         }
     }

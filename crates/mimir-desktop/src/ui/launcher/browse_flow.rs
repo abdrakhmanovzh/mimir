@@ -2,7 +2,7 @@ use gpui::{Context, Focusable, Window};
 use mimir_protocol::SearchFilter;
 
 use super::{Launcher, Page};
-use crate::filters::{active_kind, with_filter, without_kind};
+use crate::filters::{has_topic, with_filter, with_topic};
 use crate::palette::command_input;
 use crate::recall::RecallCommand;
 use crate::route::Route;
@@ -31,7 +31,6 @@ impl Launcher {
 
     pub fn open_item(&mut self, id: String, cx: &mut Context<Self>) {
         self.recall.send(RecallCommand::Select(id));
-        self.panes.open_detail();
         cx.notify();
     }
 
@@ -42,24 +41,22 @@ impl Launcher {
     }
 
     pub fn show_collection(&mut self, id: String, cx: &mut Context<Self>) {
-        self.recall.send(RecallCommand::SetCollection(Some(id)));
+        let is_active =
+            matches!(self.page, Page::Browse) && self.state.active_collection.as_ref() == Some(&id);
+        self.recall
+            .send(RecallCommand::SetCollection((!is_active).then_some(id)));
         self.leave_commands(cx);
         self.navigate(Route::Browse, cx);
     }
 
-    pub fn leave_collection(&self) {
-        self.recall.send(RecallCommand::SetCollection(None));
-    }
-
-    pub fn toggle_kind(&mut self, kind: &str, cx: &mut Context<Self>) {
+    pub fn show_topic(&mut self, topic: &SearchFilter, cx: &mut Context<Self>) {
         self.leave_commands(cx);
         let search = self.search.read(cx).text().to_string();
-        let is_active = matches!(self.page, Page::Browse)
-            && active_kind(&search).is_some_and(|active| active == kind);
-        let search = if is_active {
-            without_kind(&search)
+        let keeps_topic = !matches!(self.page, Page::Browse) && has_topic(&search, topic);
+        let search = if keeps_topic {
+            search
         } else {
-            with_filter(&search, &SearchFilter::Kind(kind.to_string()))
+            with_topic(&search, topic)
         };
         self.set_search(&search, cx);
         self.navigate(Route::Browse, cx);
@@ -69,7 +66,6 @@ impl Launcher {
         self.leave_commands(cx);
         let search = with_filter(self.search.read(cx).text(), filter);
         self.set_search(&search, cx);
-        self.panes.close_detail();
         cx.notify();
     }
 
@@ -86,24 +82,9 @@ impl Launcher {
         if !matches!(self.page, Page::Browse) {
             self.navigate(Route::Browse, cx);
         }
-        self.panes.close_drawer();
-        self.panes.close_detail();
         self.search
             .update(cx, |search, cx| search.select_all(window, cx));
         window.focus(&self.search.focus_handle(cx), cx);
-        cx.notify();
-    }
-
-    pub fn toggle_rail(&mut self, cx: &mut Context<Self>) {
-        self.panes.is_rail_toggled = !self.panes.is_rail_toggled;
-        cx.notify();
-    }
-
-    pub fn close_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.panes.close_detail();
-        if self.inspector.has_focus(window, cx) {
-            window.focus(&self.focus, cx);
-        }
         cx.notify();
     }
 
@@ -119,11 +100,11 @@ impl Launcher {
             self.recall.send(RecallCommand::CancelDelete);
         } else if self.inspector.has_focus(window, cx) {
             self.leave_field(window, cx);
-        } else if self.covers_list(cx) {
-            self.close_detail(window, cx);
         } else if !self.search.read(cx).is_empty() {
             self.search
                 .update(cx, |search, cx| search.clear(window, cx));
+        } else {
+            self.close_window();
         }
     }
 }

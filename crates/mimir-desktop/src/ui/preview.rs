@@ -8,15 +8,13 @@ use gpui::{
 use mimir_plugin_rt::{PluginPreview, PreviewBlock, PreviewKeyValue, PreviewTone};
 use mimir_protocol::ItemDetail;
 
-use super::canvas::Layout;
 use super::results::{centered, pill};
 use super::theme;
 use crate::presentation;
 use crate::recall::Loadable;
 
-const MAX_DECODED_IMAGES: usize = 8;
-const IMAGE_HEIGHT: f32 = 420.;
-const NARROW_IMAGE_HEIGHT: f32 = 260.;
+const MAX_DECODED_IMAGES: usize = 48;
+const IMAGE_HEIGHT: f32 = 260.;
 const KEY_COLUMN_WIDTH: f32 = 140.;
 
 #[derive(Default)]
@@ -138,11 +136,8 @@ fn code_card(mono: &SharedString) -> Div {
         .text_color(rgb(theme::TEXT))
 }
 
-pub fn image(preview: &Loadable<Arc<Image>>, layout: Layout) -> Option<Div> {
-    let height = match layout {
-        Layout::Wide | Layout::Medium => IMAGE_HEIGHT,
-        Layout::Narrow => NARROW_IMAGE_HEIGHT,
-    };
+pub fn image(preview: &Loadable<Arc<Image>>) -> Option<Div> {
+    let height = IMAGE_HEIGHT;
     let message = match preview {
         Loadable::Empty => return None,
         Loadable::Ready(image) => return Some(thumbnail(image, height)),

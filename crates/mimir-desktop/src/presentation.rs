@@ -1,4 +1,4 @@
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Datelike, Local, TimeZone};
 use mimir_protocol::{EnrichmentRecord, ItemDetail, ItemStatus, ItemSummary};
 use url::Url;
 
@@ -6,6 +6,7 @@ use crate::capture::{CLIPBOARD_IMAGE_FILENAME, SCREENSHOT_FILENAME};
 
 const MAX_BODY_CHARS: usize = 20_000;
 const MAX_HEADLINE_CHARS: usize = 300;
+const MAX_EXCERPT_CHARS: usize = 360;
 const TRACEBACK_MARKER: &str = "stack traceback:";
 const MINUTE_MS: i64 = 60_000;
 const HOUR_MS: i64 = 60 * MINUTE_MS;
@@ -74,15 +75,63 @@ pub fn tags(item: &ItemSummary) -> Vec<Tag<'_>> {
 }
 
 pub fn age(created_at: i64, now: i64) -> String {
+    age_in(&Local, created_at, now)
+}
+
+fn age_in<Tz: TimeZone>(zone: &Tz, created_at: i64, now: i64) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
     match now.saturating_sub(created_at) {
         elapsed if elapsed < MINUTE_MS => "just now".to_string(),
         elapsed if elapsed < HOUR_MS => format!("{}m ago", elapsed / MINUTE_MS),
         elapsed if elapsed < DAY_MS => format!("{}h ago", elapsed / HOUR_MS),
         elapsed if elapsed < 7 * DAY_MS => format!("{}d ago", elapsed / DAY_MS),
-        _ => DateTime::from_timestamp_millis(created_at).map_or_else(String::new, |date| {
-            date.with_timezone(&Local).format("%b %-d, %Y").to_string()
-        }),
+        _ => calendar_date(zone, created_at, now, ""),
     }
+}
+
+pub fn timestamp(created_at: i64, now: i64) -> String {
+    timestamp_in(&Local, created_at, now)
+}
+
+fn timestamp_in<Tz: TimeZone>(zone: &Tz, created_at: i64, now: i64) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    calendar_date(zone, created_at, now, " · %H:%M")
+}
+
+fn calendar_date<Tz: TimeZone>(zone: &Tz, created_at: i64, now: i64, time: &str) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let local =
+        |millis| DateTime::from_timestamp_millis(millis).map(|date| date.with_timezone(zone));
+    let Some(date) = local(created_at) else {
+        return String::new();
+    };
+    let is_this_year = local(now).is_some_and(|today| today.year() == date.year());
+    let day = if is_this_year { "%b %-d" } else { "%b %-d, %Y" };
+    date.format(&format!("{day}{time}")).to_string()
+}
+
+pub fn excerpt(item: &ItemSummary) -> String {
+    let title = single_line(&title(item));
+    let text = [
+        item.resolved_summary.as_deref(),
+        item.user_note.as_deref(),
+        item.raw_text.as_deref(),
+    ]
+    .into_iter()
+    .filter_map(present)
+    .map(single_line)
+    .find(|text| *text != title);
+    let mut excerpt = text
+        .or_else(|| domain(item))
+        .unwrap_or_else(|| item.resolved_kind.clone());
+    truncate_chars(&mut excerpt, MAX_EXCERPT_CHARS);
+    excerpt
 }
 
 pub fn body(detail: &ItemDetail) -> Option<String> {
@@ -177,6 +226,42 @@ mod tests {
             "updated_at": 0,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn dates_turn_absolute_after_a_week_and_show_the_year_only_when_it_differs() {
+        let at = |year, month, day, hour, minute| {
+            chrono::Utc
+                .with_ymd_and_hms(year, month, day, hour, minute, 0)
+                .unwrap()
+                .timestamp_millis()
+        };
+        let now = at(2026, 6, 15, 12, 0);
+        let ages = [
+            (now, "just now"),
+            (now - 59_000, "just now"),
+            (now + HOUR_MS, "just now"),
+            (now - 5 * MINUTE_MS, "5m ago"),
+            (now - 3 * HOUR_MS, "3h ago"),
+            (now - 6 * DAY_MS, "6d ago"),
+            (now - 7 * DAY_MS, "Jun 8"),
+            (at(2026, 1, 1, 0, 0), "Jan 1"),
+            (at(2025, 12, 4, 14, 2), "Dec 4, 2025"),
+        ];
+        for (created_at, expected) in ages {
+            assert_eq!(
+                age_in(&chrono::Utc, created_at, now),
+                expected,
+                "{created_at}"
+            );
+        }
+        let stamps = [
+            (at(2026, 6, 8, 9, 5), "Jun 8 · 09:05"),
+            (at(2025, 12, 4, 14, 2), "Dec 4, 2025 · 14:02"),
+        ];
+        for (created_at, expected) in stamps {
+            assert_eq!(timestamp_in(&chrono::Utc, created_at, now), expected);
+        }
     }
 
     #[test]

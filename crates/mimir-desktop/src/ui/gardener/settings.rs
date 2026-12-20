@@ -2,7 +2,7 @@ use gpui::{App, Context, Div, Entity, FocusHandle, Focusable, Window, div, prelu
 use mimir_platform::{DEFAULT_GARDENER_BASE_URL, DEFAULT_GARDENER_MODEL, GardenerSettings};
 
 use super::super::ai_form::{KEY_KINDS, STATES, key_label};
-use super::super::form::{button, choices, field, neighbor, page};
+use super::super::form::{button, choices, field, neighbor, page, steady_button};
 use super::super::launcher::Launcher;
 use super::super::results::{banner, pill};
 use super::super::text_input::TextInput;
@@ -270,10 +270,11 @@ impl GardenerForm {
     }
 
     fn render_buttons(&self, cx: &Context<Launcher>) -> Div {
+        let (run_only, save_and_run) = ("Run review", "Save & Run");
         let run = if self.is_ready_to_run(cx) {
-            "Run review"
+            run_only
         } else {
-            "Save & Run"
+            save_and_run
         };
         div()
             .flex()
@@ -286,8 +287,13 @@ impl GardenerForm {
                     .on_click(cx.listener(|launcher, _, _, cx| launcher.save_gardener(false, cx))),
             )
             .child(
-                button("run-gardener", run, theme::ACCENT)
-                    .on_click(cx.listener(|launcher, _, _, cx| launcher.save_gardener(true, cx))),
+                steady_button(
+                    "run-gardener",
+                    run,
+                    &[run_only, save_and_run],
+                    theme::ACCENT,
+                )
+                .on_click(cx.listener(|launcher, _, _, cx| launcher.save_gardener(true, cx))),
             )
     }
 }

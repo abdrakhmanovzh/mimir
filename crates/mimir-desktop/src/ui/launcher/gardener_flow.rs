@@ -15,7 +15,6 @@ use crate::services::ProfileSwitcher;
 impl Launcher {
     pub(super) fn open_garden(&mut self, cx: &mut Context<Self>) {
         self.recall.send(RecallCommand::CancelDelete);
-        self.panes.close_drawer();
         let Some(saved) = self.gardener_settings(cx) else {
             return;
         };

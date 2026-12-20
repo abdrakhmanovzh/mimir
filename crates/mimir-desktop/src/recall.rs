@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -5,7 +6,9 @@ use std::time::Instant;
 use gpui::Image;
 use mimir_platform::{AiClassifierSettings, Clipboard};
 use mimir_plugin_rt::PluginPreview;
-use mimir_protocol::{CollectionSummary, ItemDetail, ItemSummary, PluginInfo, UpdateItemRequest};
+use mimir_protocol::{
+    CollectionSummary, ItemDetail, ItemSummary, PluginInfo, UpdateItemRequest, VaultFacets,
+};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::capture::Capture;
@@ -96,6 +99,8 @@ pub struct RecallState {
     pub detail: Loadable<Arc<ItemDetail>>,
     pub preview: Loadable<Arc<Image>>,
     pub custom_preview: Option<Arc<PluginPreview>>,
+    pub facets: VaultFacets,
+    pub thumbnails: Arc<HashMap<String, Arc<Image>>>,
     pub connection: ConnectionStatus,
     pub pending_delete: Option<String>,
     pub trash: TrashState,
@@ -115,6 +120,12 @@ impl RecallState {
     }
 
     #[must_use]
+    pub fn thumbnail(&self, item: &ItemSummary) -> Option<&Arc<Image>> {
+        let blob_id = item.preview_blob_id.as_ref()?;
+        self.thumbnails.get(blob_id)
+    }
+
+    #[must_use]
     pub fn selected_detail(&self) -> Option<&Arc<ItemDetail>> {
         let selected = self.selected_item()?;
         self.detail
@@ -131,6 +142,7 @@ pub enum RecallCommand {
     PreviousCollection,
     SelectNext,
     SelectPrevious,
+    SelectStep(isize),
     Select(String),
     LoadMore,
     Refresh,

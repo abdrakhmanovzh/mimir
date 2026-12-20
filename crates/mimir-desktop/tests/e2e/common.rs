@@ -7,7 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use image::{ImageFormat, RgbaImage};
 use mimir_client_sdk::{Bytes, ClientAuth, ClientConfig, MimirClient, UploadFile};
-use mimir_core::{BlobStore, EnrichmentInput};
+use mimir_core::{BlobStore, EnrichmentInput, ItemPatch};
 use mimir_desktop::palette::palette;
 use mimir_desktop::plugins::ClientPlugins;
 use mimir_desktop::profile::ProfileStore;
@@ -17,7 +17,7 @@ use mimir_platform::{
     Clipboard, ClipboardContent, Notifier, PlatformError, PlatformResult, ScreenshotCapturer,
 };
 use mimir_plugin_rt::{PluginRegistry, PluginTarget, RuntimeConfig};
-use mimir_protocol::{CreateItemRequest, ItemDetail, ItemSummary, JobStage};
+use mimir_protocol::{CreateItemRequest, ItemDetail, ItemSummary, JobStage, PatchField};
 use mimir_server::{
     AppSettings, AppState, ServerHostBridge, Stores, WorkerSettings, build_router, bundled_plugins,
     spawn_worker,
@@ -268,6 +268,19 @@ impl LiveServer {
         let png = encoded_image(shade, ImageFormat::Png);
         self.upload(UploadFile::new("image/png", png).with_filename("shot.png"))
             .await
+    }
+
+    pub async fn set_preview(&self, item: &ItemSummary, blob_id: &str) {
+        let patch = ItemPatch {
+            preview_blob_id: PatchField::Value(blob_id.to_string()),
+            updated_at: item.updated_at + 1,
+            ..ItemPatch::default()
+        };
+        let items = &self.state.items;
+        items
+            .update_item(&item.owner_id, &item.id, patch)
+            .await
+            .unwrap();
     }
 
     pub async fn upload(&self, file: UploadFile) -> ItemDetail {

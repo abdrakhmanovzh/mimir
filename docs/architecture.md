@@ -4,7 +4,7 @@ Mimir is a self-hostable, extendable personal capture vault for saving anything 
 
 ## 1. Design Principles
 
-1. **OS-level capture first**: The primary client is a native GPU-rendered desktop app in a normal resizable, tileable window, built in Rust with GPUI—no Electron, no WebView wrappers.
+1. **OS-level capture first**: The primary client is a native GPU-rendered desktop app in a floating overlay window, built in Rust with GPUI—no Electron, no WebView wrappers.
 2. **Strict server/client decoupling**: The desktop client and server never share internal state or database access. Everything communicates through a versioned HTTP/SSE protocol (`mimir-protocol` + `mimir-client-sdk`), so anyone can fork the client or build new ones (TUI, mobile, web, CLI).
 3. **Small fixed primitives, infinite semantic types**: Core stores only three raw input primitives—URL, text, and binary blobs. Semantic kinds (`article`, `image`, `screenshot`, `arxiv-paper`, etc.) are open strings owned by plugins.
 4. **Everything policy-driven is a plugin**: Authentication, content extraction, System 1 AI classification, archival, and custom UI previews are Luau plugins. Cloning and running Mimir defaults to zero-auth local mode (`auth-none`).
@@ -516,17 +516,17 @@ All endpoints are mounted under `/v1` and speak JSON (with multipart/binary stre
 ### Launcher UX Flows (GPUI)
 
 - **Start (`mimir start`)**: Starts the launcher in the tray without opening its window, e.g. from the desktop's autostart. It does nothing when the launcher is already running.
-- **Summon (`mimir toggle`)**: Opens the window, focuses it when it is open but unfocused, and closes it to the tray when it is focused. Ctrl+W also closes it to the tray; Esc only steps back inside the window.
+- **Summon (`mimir toggle`)**: Opens the 1200×720 overlay centered on the screen when it is closed, and closes it to the tray when it is open. Ctrl+W also closes it to the tray, and so does Esc once there is nothing left to step back from.
 - **Capture Mode**:
   - `+ Capture`, or Ctrl+Shift+V, opens the capture form with the clipboard contents.
   - `mimir capture`, `mimir capture-screenshot`, and the tray menu save instantly in the background and confirm with a desktop notification; the launcher never opens.
-  - `--note`, or the shortcuts inside the window, open the form instead → optional 1-line note/tag → Enter saves. The form opens inside the window when it is already open, and as a small overlay otherwise.
+  - `--note`, or the shortcuts inside the window, open the form instead → optional 1-line note/tag → Enter saves. The form opens inside the overlay when it is already open, and as a small overlay otherwise. Ctrl+Shift+S hides the overlay before taking the screenshot and brings it back with the form.
   - Drag & drop any file onto the window → saves as blob item.
-- **Workspace**: A rail, an index list, and an inspector. Every view is a route: Browse, Trash, or Settings (Classifier, Profiles, Gardener, Plugins). From 720px the list and the inspector are always side by side; below that the inspector replaces the list until you go back. Esc goes back one step at a time: focused field, inspector (below 720px), then search. Other views return to Browse.
-  - **Rail**: All, collections, kinds, Trash, and Settings. It has labels from 1280px, is a compact icon rail from 720px, and opens from the top bar below that. A kind writes `kind:<kind>` into the search box, which is the only place filters live.
-  - **Search** (`/` or Ctrl+K): Type to live-search (`kind:screenshot rust`, free text, tags). `>` lists commands.
-  - **Index list**: Up/Down moves the selection. Enter copies, Ctrl+O opens the link, Ctrl+R reprocesses, and Ctrl+D twice deletes.
-  - **Inspector** (click a row, or Ctrl+E to edit the title): Title and note save when they lose focus. Your tags are bronze and automatic tags are teal; `+` accepts an automatic tag and `×` removes a tag for good, also after reprocessing. Click a tag, kind, or category to filter by it. Attached files open from a private runtime directory or save to a chosen path.
+- **Workspace**: Three fixed columns: a topic rail, a visual card grid, and a reading pane. Every view is a route: Browse, Trash, or Settings (Classifier, Profiles, Gardener, Plugins). Esc goes back one step at a time: lightbox, pending delete, focused field, then search, and finally closes the overlay. Other views return to Browse.
+  - **Rail**: All, categories, the top 10 tags, collections, and kinds, each with a live count from `GET /v1/facets`, then Trash and Settings. Counts reload on connect, refresh, and every change to the vault. A category, tag, or kind writes `category:<name>`, `tag:<name>`, or `kind:<kind>` into the search box, which is the only place filters live, and replaces any other topic there.
+  - **Search** (`/` or Ctrl+K): Type to live-search (`kind:screenshot rust`, free text, tags). `>` lists commands. The zoom pill beside it switches the grid between 4, 3, and 2 columns.
+  - **Card grid**: A virtualized grid of cards. Items with a `preview_blob_id` show that preview as a cover image; thumbnails load in the background, six at a time, and never hold up the list or the reading pane. Up/Down moves a row, Left/Right and Ctrl+N/Ctrl+P move one card. Enter copies, Ctrl+O opens the link, Ctrl+R reprocesses, and Ctrl+D twice deletes.
+  - **Reading pane** (always visible; Ctrl+E edits the title): Shows the full-resolution original image, which opens in a lightbox over the whole overlay. Title and note save when they lose focus. Your tags are bronze and automatic tags are teal; `+` accepts an automatic tag and `×` removes a tag for good, also after reprocessing. Click a tag, kind, or category to filter by it. Attached files open from a private runtime directory or save to a chosen path.
   - **Trash**: Restore an item, or click twice to delete it forever.
   - **Plugins** (`Settings → Plugins`, or `Plugins` in the command palette): The server's plugins from `GET /v1/plugins`, with their version, status, hooks, and permissions. `Configure` opens the classifier or gardener settings.
 - **Taxonomy Gardener (Ctrl+Shift+G, or `Taxonomy Gardener` in the command palette)**:

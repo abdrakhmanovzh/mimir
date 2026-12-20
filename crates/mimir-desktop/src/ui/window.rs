@@ -5,11 +5,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    App, AsyncApp, Entity, Focusable, QuitMode, TitlebarOptions, WindowBackgroundAppearance,
+    App, AsyncApp, Entity, Focusable, Pixels, QuitMode, Size, WindowBackgroundAppearance,
     WindowBounds, WindowDecorations, WindowHandle, WindowKind, WindowOptions, prelude::*, px, size,
 };
-use mimir_platform::{FocusState, focus_niri_window_by_pid};
-use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -25,11 +23,8 @@ use crate::services::{
 };
 
 const APP_ID: &str = "mimir";
-const TITLE: &str = "Mimir";
-const MAIN_WIDTH: f32 = 1120.;
+const MAIN_WIDTH: f32 = 1200.;
 const MAIN_HEIGHT: f32 = 720.;
-const MAIN_MIN_WIDTH: f32 = 360.;
-const MAIN_MIN_HEIGHT: f32 = 480.;
 const SLIP_WIDTH: f32 = 440.;
 const SLIP_HEIGHT: f32 = 500.;
 const SAVE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -38,7 +33,6 @@ const UNMAP_DELAY: Duration = Duration::from_millis(150);
 #[derive(Debug)]
 pub struct LauncherSession {
     pub initial: Option<WindowCommand>,
-    pub runtime: Handle,
     pub recall: RecallHandle,
     pub palette: PaletteHandle,
     pub startup_warning: Option<String>,
@@ -74,7 +68,6 @@ pub fn run(session: LauncherSession) -> DesktopResult<()> {
 async fn serve_window(session: LauncherSession, cx: &mut AsyncApp) -> DesktopResult<()> {
     let LauncherSession {
         initial,
-        runtime,
         recall,
         palette,
         startup_warning,
@@ -101,7 +94,6 @@ async fn serve_window(session: LauncherSession, cx: &mut AsyncApp) -> DesktopRes
     })?;
     let mut window = LauncherWindow {
         launcher,
-        runtime,
         recall,
         sources,
         open: None,
@@ -138,7 +130,7 @@ enum Surface {
 struct Staging {
     draft: JoinHandle<DesktopResult<Option<CaptureDraft>>>,
     fallback: Option<CaptureDraft>,
-    restores_slip: bool,
+    restores: Option<Surface>,
     request: Option<WindowRequest>,
 }
 
@@ -153,7 +145,6 @@ async fn staged_draft(staging: &mut Option<Staging>) -> DesktopResult<Option<Cap
 
 struct LauncherWindow {
     launcher: Entity<Launcher>,
-    runtime: Handle,
     recall: RecallHandle,
     sources: CaptureSources,
     open: Option<(Surface, WindowHandle<Launcher>)>,
@@ -170,26 +161,29 @@ impl LauncherWindow {
                 Ok(())
             }
             WindowCommand::Capture => {
-                let restores_slip = self.cancel_staging();
+                let restores = self.cancel_staging();
                 self.staging = Some(Staging {
                     draft: self.sources.stage_clipboard(),
                     fallback: Some(CaptureDraft::Text(String::new())),
-                    restores_slip,
+                    restores,
                     request: Some(request),
                 });
                 return ControlFlow::Continue(());
             }
             WindowCommand::CaptureScreenshot => {
-                let mut restores_slip = self.cancel_staging();
-                if self.find(Surface::Slip, cx).is_some() {
-                    restores_slip = true;
+                let mut restores = self.cancel_staging();
+                let shown = [Surface::Main, Surface::Slip]
+                    .into_iter()
+                    .find(|surface| self.find(*surface, cx).is_some());
+                if shown.is_some() {
+                    restores = shown;
                     self.hide(cx);
                     cx.background_executor().timer(UNMAP_DELAY).await;
                 }
                 self.staging = Some(Staging {
                     draft: self.sources.stage_screenshot(),
                     fallback: None,
-                    restores_slip,
+                    restores,
                     request: None,
                 });
                 Ok(())
@@ -206,15 +200,13 @@ impl LauncherWindow {
         ControlFlow::Continue(())
     }
 
-    fn cancel_staging(&mut self) -> bool {
-        let Some(replaced) = self.staging.take() else {
-            return false;
-        };
+    fn cancel_staging(&mut self) -> Option<Surface> {
+        let replaced = self.staging.take()?;
         replaced.draft.abort();
         if let Some(request) = replaced.request {
             request.complete(Ok(()));
         }
-        replaced.restores_slip
+        replaced.restores
     }
 
     async fn finish_staging(
@@ -226,7 +218,7 @@ impl LauncherWindow {
             return;
         };
         let shown = self
-            .present_draft(draft, staging.fallback, staging.restores_slip, cx)
+            .present_draft(draft, staging.fallback, staging.restores, cx)
             .await;
         if let Some(request) = staging.request {
             request.complete(shown.map_err(|err| err.to_string()));
@@ -244,11 +236,11 @@ impl LauncherWindow {
         &mut self,
         draft: DesktopResult<Option<CaptureDraft>>,
         fallback: Option<CaptureDraft>,
-        restores_slip: bool,
+        restores: Option<Surface>,
         cx: &mut AsyncApp,
     ) -> DesktopResult<()> {
         let draft = match draft {
-            Ok(None) if !restores_slip => return Ok(()),
+            Ok(None) if restores.is_none() => return Ok(()),
             Ok(draft) => draft,
             Err(err) => {
                 tracing::warn!(error = %err, "capture failed");
@@ -258,11 +250,10 @@ impl LauncherWindow {
                 fallback
             }
         };
-        let needs_slip = draft.is_some() || restores_slip;
-        let surface = if needs_slip && self.find(Surface::Main, cx).is_none() {
-            Surface::Slip
-        } else {
-            Surface::Main
+        let surface = match restores {
+            Some(Surface::Main) => Surface::Main,
+            _ if self.find(Surface::Main, cx).is_none() => Surface::Slip,
+            _ => Surface::Main,
         };
         if let Some(draft) = draft {
             self.launcher.update(cx, |launcher, cx| {
@@ -273,43 +264,18 @@ impl LauncherWindow {
     }
 
     async fn toggle(&mut self, cx: &mut AsyncApp) -> DesktopResult<()> {
-        let Some(handle) = self.find(Surface::Main, cx) else {
-            return self.show(Surface::Main, cx).await;
-        };
-        match self.focus_main().await {
-            FocusState::Focused => self.hide(cx),
-            FocusState::Unfocused => {}
-            FocusState::Unknown => {
-                let is_active = handle.update(cx, |_, window, _| window.is_window_active());
-                if is_active.unwrap_or_default() {
-                    self.hide(cx);
-                } else {
-                    activate(handle, cx);
-                }
-            }
+        if self.find(Surface::Main, cx).is_some() {
+            self.hide(cx);
+            return Ok(());
         }
-        Ok(())
-    }
-
-    async fn focus_main(&self) -> FocusState {
-        self.runtime
-            .spawn(focus_niri_window_by_pid(std::process::id()))
-            .await
-            .unwrap_or_else(|err| {
-                tracing::warn!(error = %err, "failed to ask the compositor for focus");
-                None
-            })
-            .unwrap_or(FocusState::Unknown)
+        self.show(Surface::Main, cx).await
     }
 
     async fn show(&mut self, surface: Surface, cx: &mut AsyncApp) -> DesktopResult<()> {
-        if let Some(handle) = self.find(surface, cx) {
-            if surface == Surface::Main {
-                self.focus_main().await;
-            }
-            if activate(handle, cx) {
-                return Ok(());
-            }
+        if let Some(handle) = self.find(surface, cx)
+            && activate(handle, cx)
+        {
+            return Ok(());
         }
 
         self.hide(cx);
@@ -326,23 +292,14 @@ impl LauncherWindow {
 
     async fn open_main(&mut self, cx: &mut AsyncApp) -> gpui::Result<WindowHandle<Launcher>> {
         if let Some(staging) = &mut self.staging {
-            staging.restores_slip = false;
+            staging.restores = None;
         }
         self.launcher.update(cx, Launcher::leave_slip);
-        let options = cx.update(|cx| main_options(cx));
-        open_window(&self.launcher, options, cx).await
+        open_overlay(&self.launcher, size(px(MAIN_WIDTH), px(MAIN_HEIGHT)), cx).await
     }
 
     async fn open_slip(&self, cx: &mut AsyncApp) -> gpui::Result<WindowHandle<Launcher>> {
-        let options = cx.update(|cx| slip_options(overlay_kind(), cx));
-        match open_window(&self.launcher, options, cx).await {
-            Ok(handle) => Ok(handle),
-            Err(err) => {
-                tracing::info!(error = %err, "overlay is unavailable, opening a normal window");
-                let options = cx.update(|cx| slip_options(WindowKind::Normal, cx));
-                open_window(&self.launcher, options, cx).await
-            }
-        }
+        open_overlay(&self.launcher, size(px(SLIP_WIDTH), px(SLIP_HEIGHT)), cx).await
     }
 
     async fn finish_saves(&self, cx: &mut AsyncApp) {
@@ -393,33 +350,26 @@ async fn open_window(
     opening.await
 }
 
-fn main_options(cx: &App) -> WindowOptions {
-    WindowOptions {
-        window_bounds: Some(WindowBounds::centered(
-            None,
-            size(px(MAIN_WIDTH), px(MAIN_HEIGHT)),
-            cx,
-        )),
-        window_min_size: Some(size(px(MAIN_MIN_WIDTH), px(MAIN_MIN_HEIGHT))),
-        window_background: WindowBackgroundAppearance::Opaque,
-        window_decorations: Some(WindowDecorations::Server),
-        titlebar: Some(TitlebarOptions {
-            title: Some(TITLE.into()),
-            ..TitlebarOptions::default()
-        }),
-        is_resizable: true,
-        is_minimizable: true,
-        app_id: Some(APP_ID.to_string()),
-        kind: WindowKind::Normal,
-        ..WindowOptions::default()
+async fn open_overlay(
+    launcher: &Entity<Launcher>,
+    overlay_size: Size<Pixels>,
+    cx: &mut AsyncApp,
+) -> gpui::Result<WindowHandle<Launcher>> {
+    let options = cx.update(|cx| overlay_options(overlay_kind(), overlay_size, cx));
+    match open_window(launcher, options, cx).await {
+        Ok(handle) => Ok(handle),
+        Err(err) => {
+            tracing::info!(error = %err, "overlay is unavailable, opening a normal window");
+            let options = cx.update(|cx| overlay_options(WindowKind::Normal, overlay_size, cx));
+            open_window(launcher, options, cx).await
+        }
     }
 }
 
-fn slip_options(kind: WindowKind, cx: &App) -> WindowOptions {
-    let slip_size = size(px(SLIP_WIDTH), px(SLIP_HEIGHT));
+fn overlay_options(kind: WindowKind, overlay_size: Size<Pixels>, cx: &App) -> WindowOptions {
     WindowOptions {
-        window_bounds: Some(WindowBounds::centered(None, slip_size, cx)),
-        window_min_size: Some(slip_size),
+        window_bounds: Some(WindowBounds::centered(None, overlay_size, cx)),
+        window_min_size: Some(overlay_size),
         window_background: WindowBackgroundAppearance::Transparent,
         window_decorations: Some(WindowDecorations::Client),
         titlebar: None,

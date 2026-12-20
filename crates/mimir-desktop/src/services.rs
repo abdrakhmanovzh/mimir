@@ -227,11 +227,6 @@ impl Services {
     }
 
     #[must_use]
-    pub fn runtime_handle(&self) -> Handle {
-        self.runtime.handle().clone()
-    }
-
-    #[must_use]
     pub fn profiles(&self) -> ProfileSwitcher {
         self.profiles.clone()
     }

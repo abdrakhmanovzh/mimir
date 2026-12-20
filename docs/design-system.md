@@ -19,6 +19,20 @@ The source of truth for every Mimir interface: the GPUI desktop app and the buil
 
 Every text token has a contrast of at least 4.5:1 on `bg`, `surface`, and `raised`. `line` is for hairlines, not a background for text.
 
+**Inverted Parchment** marks the one active thing in a pane: an `ink` fill with `bg` text. Secondary text on it uses `#2C3033`.
+
+Topic dots are 8×8px squares with a 2px radius. Each category, tag, or collection keeps one color, picked by hashing its lowercased name into this set:
+
+| Dot | Hex |
+|---|---|
+| bronze | `#D4A254` |
+| teal | `#6FB3AE` |
+| sage | `#8FA37E` |
+| terracotta | `#C07F62` |
+| slate | `#788FB0` |
+| ochre | `#C2A24E` |
+| lavender | `#9A88B4` |
+
 ## Mark
 
 Both marks use a 24×24 grid with the same strokes:
@@ -38,18 +52,38 @@ Kind glyphs look carved: verticals and diagonals only, no horizontals. Never use
 These apply to every UI change.
 
 1. **Quiet focus and selection.** No glowing outlines, and never several focus borders at once. Use `raised` fills and 1px hairlines. Reserve `bronze` for one primary action or the keyboard focus.
-2. **No left-edge accent bars** on active items in rails or lists. Use a `raised` background and `ink` text.
+2. **No left-edge accent bars** on active items in rails, lists, or grids. The active rail topic and the selected grid card use Inverted Parchment.
 3. **Minimal text and chrome.** No helper subtitles, parenthetical instructions, or redundant labels. Let items, glyphs, and whitespace breathe.
 
 ## Layout
 
-- The app is a normal resizable, tileable window, not an overlay. Only quick capture with a note uses a small overlay, and only while the window is closed.
 - No modal dialogs. Every view is a route: `Route { Browse, Trash, Settings(Section) }`. The Gardener lives in `Settings → Gardener`, both its form and its review.
-- Browse is an always-visible split: a fixed-width item list beside a detail pane that fills the remaining width. From 720px the detail pane never hides, closes, or slides over the list, and it stays in place when nothing is selected.
-- List rows have two lines: glyph, title, and age, then domain, up to two tags, and status. Detail content is at most 860px wide.
+
+### Desktop overlay
+
+- The desktop app is a floating, centered 1200×720 overlay with a 10px radius and a `line` border. It is a layer-shell overlay with exclusive keyboard focus on Linux and a pop-up window elsewhere, and falls back to a normal window when neither is available. It never resizes.
+- Toggling shows or hides it at once. Esc steps back one level at a time and, at the top of Browse with an empty search, closes it to the tray. Quick capture with a note uses a 440×500 overlay while the main overlay is closed.
+- Browse has three fixed columns that never collapse or jump:
+
+| Column | Width | Content |
+|---|---|---|
+| Topic rail | 204px | Header with the mark, `Mimir`, and the connection dot. All, Categories, Tags (top 10), Collections, and Kinds, each with a count from `GET /v1/facets`. Trash (with its count) and Settings in the footer |
+| Grid | Remaining | 48px top bar with the search box, the zoom pill (`−` · `1×` · `+`), and a capture button. Below it, a virtualized card grid |
+| Reading pane | 400px | Category or kind, `Open ↗`, a 21px title, time and kind, tags, a 260px image, note, summary, content, files, and quiet actions. It stays as an empty pane when nothing is selected |
+
+- Rail rows are 28px with a 6px radius. Rows lead with a topic dot, or a 14px glyph for kinds, Trash, and Settings, and end with a 12px count. Selecting a category, tag, or kind replaces any other topic in the search box and keeps free text. Selecting the active topic clears it.
+- Grid zoom has three steps: 0.75× (4 columns, 136px cards), 1× (3 columns, 176px cards, the default), and 1.5× (2 columns, 220px cards). Cards are 8px apart with 12px of padding around the grid.
+- Image cards fill with the item's preview image, cropped to cover, under a one-line caption bar (`#000` at 68%). Other cards are `raised` with a 13px semibold title and a 12px excerpt. Up and Down move a row, Left and Right (outside text fields) and Ctrl+N/Ctrl+P move one card.
+- Clicking the reading pane's image opens a lightbox over the whole overlay.
+
+### Web app
+
+The web app at `/` stays responsive:
 
 | Width | Layout |
 |---|---|
 | ≥ 1280px | Full rail (208px, collapses to 56px), 320px list, wide detail |
 | 720–1279px | Icon rail (56px, expands to 208px), 280px list, wide detail |
-| < 720px | Single column: the list, or the detail with Back. The rail is a drawer on desktop and a bottom bar on mobile |
+| < 720px | Single column: the list, or the detail with Back. The rail is a drawer, or a bottom bar on mobile |
+
+List rows have two lines: glyph, title, and age, then domain, up to two tags, and status. Detail content is at most 860px wide.

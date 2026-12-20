@@ -3,14 +3,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, Context, Div, Entity, ExternalPaths, FocusHandle, Focusable, KeyBinding,
+    App, Context, Div, Entity, ExternalPaths, FocusHandle, Focusable, Image, KeyBinding,
     ScrollHandle, ScrollStrategy, Subscription, Task, UniformListScrollHandle, Window, actions,
     div, prelude::*, px, rgb,
 };
 use tokio::sync::watch;
 
 use super::ai_form::AiForm;
-use super::canvas::{Density, Layout, Panes, TopBar};
+use super::canvas::TopBar;
 use super::capture_form::CaptureForm;
 use super::form::{CHOICE_KEY_CONTEXT, focus_neighbor};
 use super::gardener::{GardenReview, GardenerForm, REVIEW_KEY_CONTEXT};
@@ -19,10 +19,10 @@ use super::preview::RecentImages;
 use super::profile_form::ProfileForm;
 use super::profiles::{PICKER_KEY_CONTEXT, ProfilePicker};
 use super::rail::Rail;
+use super::results::Zoom;
 use super::text_input::{InputEvent, TextInput};
 use super::theme::{self, Fonts};
-use super::{commands, plugins, rail, results, toast, trash};
-use crate::filters::active_kind;
+use super::{commands, plugins, results, toast, trash};
 use crate::palette::{CommandEffect, PaletteHandle, PaletteState, command_input};
 use crate::profile::ProfileSummary;
 use crate::recall::{ConnectionStatus, RecallCommand, RecallHandle, RecallState, Toast, Tone};
@@ -65,15 +65,19 @@ actions!(
         PreviousChoice,
         Quit,
         Reprocess,
+        SelectDown,
+        SelectLeft,
         SelectNext,
         SelectPrevious,
+        SelectRight,
+        SelectUp,
         TestConnection,
         ToggleProfiles,
         ToggleSuggestion,
     ]
 );
 
-pub fn key_bindings() -> [KeyBinding; 30] {
+pub fn key_bindings() -> [KeyBinding; 32] {
     let context = Some(KEY_CONTEXT);
     let choice = Some(CHOICE_KEY_CONTEXT);
     [
@@ -96,10 +100,12 @@ pub fn key_bindings() -> [KeyBinding; 30] {
         KeyBinding::new("ctrl-o", OpenUrl, context),
         KeyBinding::new("ctrl-q", Quit, context),
         KeyBinding::new("ctrl-r", Reprocess, context),
-        KeyBinding::new("down", SelectNext, context),
+        KeyBinding::new("down", SelectDown, context),
         KeyBinding::new("ctrl-n", SelectNext, context),
-        KeyBinding::new("up", SelectPrevious, context),
+        KeyBinding::new("up", SelectUp, context),
         KeyBinding::new("ctrl-p", SelectPrevious, context),
+        KeyBinding::new("right", SelectRight, Some(SEARCH_KEY_CONTEXT)),
+        KeyBinding::new("left", SelectLeft, Some(SEARCH_KEY_CONTEXT)),
         KeyBinding::new("ctrl-t", TestConnection, context),
         KeyBinding::new("ctrl-shift-p", ToggleProfiles, context),
         KeyBinding::new("ctrl-n", NewProfile, Some(PICKER_KEY_CONTEXT)),
@@ -158,7 +164,7 @@ enum Refocus {
 pub struct Launcher {
     page: Page,
     page_serial: u64,
-    panes: Panes,
+    zoom: Zoom,
     inspector: Inspector,
     unfinished_saves: watch::Sender<usize>,
     blur_listeners: Vec<Subscription>,
@@ -194,7 +200,7 @@ impl Launcher {
         window_requests: WindowRequests,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search = cx.new(|cx| TextInput::single_line("Search", "", cx));
+        let search = cx.new(|cx| TextInput::single_line("Search...", "", cx));
         cx.subscribe(&search, |this, _, event, _| match event {
             InputEvent::Edited(text) => this.search_edited(text),
             InputEvent::ImagePasted => this.window_requests.send(WindowCommand::Capture),
@@ -240,7 +246,7 @@ impl Launcher {
         Self {
             page: Page::Browse,
             page_serial: 0,
-            panes: Panes::new(Layout::Medium),
+            zoom: Zoom::default(),
             inspector,
             unfinished_saves: watch::Sender::new(0),
             blur_listeners: Vec::new(),
@@ -396,14 +402,12 @@ impl Launcher {
         self.page_serial += 1;
         self.refocus = Some(Refocus::Page);
         self.resets_on_open = false;
-        self.panes.close_detail();
         self.inspector.is_enlarged = false;
         cx.notify();
     }
 
     pub fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
         self.recall.send(RecallCommand::CancelDelete);
-        self.panes.close_drawer();
         match route {
             Route::Browse => self.set_page(Page::Browse, cx),
             Route::Trash => {
@@ -440,7 +444,7 @@ impl Launcher {
         }
     }
 
-    fn close_window(&mut self) {
+    pub(super) fn close_window(&mut self) {
         self.page_serial += 1;
         self.resets_on_open = true;
         self.window_requests.send(WindowCommand::Hide);
@@ -452,7 +456,6 @@ impl Launcher {
             && state.selected_item().map(|item| &*item.id) == self.inspector.item_id();
         if is_new_session {
             self.has_stale_images = true;
-            self.panes.close_detail();
             self.set_search("", cx);
             match self.page {
                 Page::Trash => self.recall.send(RecallCommand::LoadTrash),
@@ -475,14 +478,10 @@ impl Launcher {
         {
             self.show_toast(toast, cx);
         }
-        if state.active_collection != self.state.active_collection {
-            self.rail_scroll.scroll_to_item(rail::active_index(&state));
-        }
         if let Some(index) = state.selected
             && (!is_same_item || state.selected != self.state.selected)
         {
-            self.list_scroll
-                .scroll_to_item(index, ScrollStrategy::Nearest);
+            self.scroll_to_card(index);
         }
         let has_new_context = self.shows_commands(cx) && state.detail != self.state.detail;
         self.state = state;
@@ -505,10 +504,6 @@ impl Launcher {
     }
 
     fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
-        if self.panes.is_drawer_open() {
-            self.toggle_rail(cx);
-            return;
-        }
         match &mut self.page {
             Page::Browse => self.peel_browse(window, cx),
             Page::Trash if self.state.trash.pending_purge.is_some() => {
@@ -585,18 +580,12 @@ impl Launcher {
         }
     }
 
-    fn move_selection(
-        &mut self,
-        step: isize,
-        command: RecallCommand,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn move_selection(&mut self, step: isize, window: &Window, cx: &mut Context<Self>) {
         let shows_commands = self.shows_commands(cx);
         match &mut self.page {
             Page::Browse if shows_commands && step < 0 => self.palette.select_previous(),
             Page::Browse if shows_commands => self.palette.select_next(),
-            Page::Browse => self.item_action(command, window, cx),
+            Page::Browse => self.item_action(RecallCommand::SelectStep(step), window, cx),
             Page::Profiles(picker) => {
                 let last = self.profile_list.len().saturating_sub(1);
                 picker.select(picker.selected().saturating_add_signed(step).min(last));
@@ -613,6 +602,36 @@ impl Launcher {
             | Page::Classifier(_)
             | Page::Gardener(_) => {}
         }
+    }
+
+    fn move_row(&mut self, is_down: bool, window: &Window, cx: &mut Context<Self>) {
+        let is_grid = matches!(self.page, Page::Browse) && !self.shows_commands(cx);
+        let rows = if is_grid { self.zoom.columns() } else { 1 };
+        let step = isize::try_from(rows).unwrap_or(1);
+        self.move_selection(if is_down { step } else { -step }, window, cx);
+    }
+
+    fn move_card(&mut self, step: isize, window: &Window, cx: &mut Context<Self>) {
+        if self.shows_items(cx) {
+            self.move_selection(step, window, cx);
+        }
+    }
+
+    fn scroll_to_card(&self, index: usize) {
+        self.list_scroll
+            .scroll_to_item(index / self.zoom.columns(), ScrollStrategy::Nearest);
+    }
+
+    pub fn set_zoom(&mut self, zoom: Zoom, cx: &mut Context<Self>) {
+        self.zoom = zoom;
+        if let Some(index) = self.state.selected {
+            self.scroll_to_card(index);
+        }
+        cx.notify();
+    }
+
+    pub fn keep_image(&mut self, image: &Arc<Image>, window: &mut Window, cx: &mut App) {
+        self.images.retain(image, window, cx);
     }
 
     fn cycle(&mut self, is_forward: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -647,15 +666,9 @@ impl Launcher {
         matches!(self.page, Page::Browse) && !self.shows_commands(cx)
     }
 
-    fn covers_list(&self, cx: &App) -> bool {
-        self.panes.is_narrow_detail_open
-            && self.shows_items(cx)
-            && self.inspector.item_id().is_some()
-    }
-
     fn render_detail(&self, window: &Window, cx: &Context<Self>) -> Div {
         self.inspector
-            .render(&self.state, &self.fonts.mono, self.panes.layout, window, cx)
+            .render(&self.state, &self.fonts.mono, window, cx)
     }
 
     fn render_page(&self, window: &Window, cx: &Context<Self>) -> Div {
@@ -663,11 +676,8 @@ impl Launcher {
             Page::Browse if self.shows_commands(cx) => {
                 commands::render(&self.palette_state, &self.commands_scroll, cx)
             }
-            Page::Browse => results::render(&self.state, self.panes.layout, &self.list_scroll, cx),
-            Page::Trash => {
-                let density = Density::of(window, self.panes);
-                trash::render(&self.state.trash, density, &self.trash_scroll, cx)
-            }
+            Page::Browse => results::render(&self.state, self.zoom, &self.list_scroll, cx),
+            Page::Trash => trash::render(&self.state.trash, &self.trash_scroll, cx),
             Page::Capture(form) => form.render(window, cx),
             Page::Garden(review) => review.render(cx),
             Page::Classifier(form) => form.render(window, cx),
@@ -678,38 +688,33 @@ impl Launcher {
         }
     }
 
-    fn render_rail(&self, is_compact: bool, cx: &Context<Self>) -> Div {
-        let kind = active_kind(self.search.read(cx).text());
+    fn render_rail(&self, cx: &Context<Self>) -> Div {
         let rail = Rail {
             state: &self.state,
             route: self.page.route(),
-            kind: kind.as_deref(),
-            is_compact,
+            query: self.search.read(cx).text(),
             scroll: &self.rail_scroll,
         };
         rail.render(cx)
     }
 
-    fn render_workspace(&self, window: &Window, cx: &Context<Self>) -> Div {
-        let workspace = div().flex().flex_1().min_h_0();
-        if self.covers_list(cx) {
-            return workspace.child(self.render_detail(window, cx));
-        }
-
-        let is_split = !self.panes.is_narrow() && self.shows_items(cx);
+    fn render_workspace(&self, message: Option<Div>, window: &Window, cx: &Context<Self>) -> Div {
+        let is_browsing = matches!(self.page, Page::Browse);
         let top_bar = TopBar {
-            state: &self.state,
             route: self.page.route(),
             title: self.page.title(),
-            search: matches!(self.page, Page::Browse).then_some(&self.search),
-            layout: self.panes.layout,
+            search: is_browsing.then_some(&self.search),
+            zoom: self.zoom,
             can_capture: !matches!(self.page, Page::Capture(_)),
         };
-        let is_compact = self.panes.has_compact_rail();
-        workspace
-            .children((!self.panes.is_narrow()).then(|| self.render_rail(is_compact, cx)))
+        div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .child(self.render_rail(cx))
             .child(
                 div()
+                    .relative()
                     .flex()
                     .flex_col()
                     .flex_1()
@@ -720,28 +725,22 @@ impl Launcher {
                             .flex()
                             .flex_1()
                             .min_h_0()
-                            .child(self.render_page(window, cx))
-                            .children(is_split.then(|| self.render_detail(window, cx))),
-                    ),
+                            .child(self.render_page(window, cx)),
+                    )
+                    .children(message.map(|message| self.place_toast(message))),
             )
-            .children(self.panes.is_drawer_open().then(|| self.render_drawer(cx)))
+            .children(is_browsing.then(|| self.render_detail(window, cx)))
     }
 
-    fn render_drawer(&self, cx: &Context<Self>) -> AnyElement {
-        div()
-            .id("drawer")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(gpui::black().opacity(0.5))
-            .on_click(cx.listener(|launcher, _, _, cx| launcher.toggle_rail(cx)))
-            .child(self.render_rail(false, cx).occlude())
-            .into_any_element()
+    fn place_toast(&self, message: Div) -> Div {
+        if matches!(self.page, Page::Capture(_)) {
+            message
+        } else {
+            message.absolute().left_0().right_0().bottom_0()
+        }
     }
 
     fn sync_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let is_editing = self.inspector.has_focus(window, cx);
-        self.panes.resize(Layout::of(window), is_editing);
         if mem::take(&mut self.has_stale_images) {
             self.images.clear(window, cx);
         }
@@ -752,10 +751,8 @@ impl Launcher {
         if let Some(image) = image {
             self.images.retain(image, window, cx);
         }
-        let hides_search = self.covers_list(cx);
         let target = match self.refocus.take() {
-            Some(Refocus::Page) if !hides_search => self.focus_handle(cx),
-            _ if hides_search && !self.inspector.has_focus(window, cx) => self.focus.clone(),
+            Some(Refocus::Page) => self.focus_handle(cx),
             Some(Refocus::LeaveFields) if self.inspector.has_focus(window, cx) => {
                 self.focus.clone()
             }
@@ -765,43 +762,8 @@ impl Launcher {
             cx.defer_in(window, move |_, window, cx| window.focus(&target, cx));
         }
     }
-}
-
-impl Focusable for Launcher {
-    fn focus_handle(&self, cx: &App) -> FocusHandle {
-        match &self.page {
-            Page::Browse => self.search.focus_handle(cx),
-            Page::Trash | Page::Plugins => self.focus.clone(),
-            Page::Capture(form) => form.initial_input(cx).focus_handle(cx),
-            Page::Garden(review) => review.focus.clone(),
-            Page::Classifier(form) => form.initial_focus().clone(),
-            Page::Profiles(picker) => picker.focus.clone(),
-            Page::ProfileForm(form) => form.initial_input().focus_handle(cx),
-            Page::Gardener(form) => form.initial_focus().clone(),
-        }
-    }
-}
-
-impl Render for Launcher {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_window(window, cx);
-
-        let message = toast::message(
-            &self.state,
-            self.toast.as_ref(),
-            self.switching_to.as_deref(),
-        );
-        let message = message.map(toast::render);
-        let is_slip = self.is_slip();
-        let content = if is_slip {
-            self.render_page(window, cx)
-        } else {
-            self.render_workspace(window, cx)
-        };
-        let keeps_focus = matches!(self.page, Page::Browse | Page::Trash | Page::Plugins);
-
-        div()
-            .key_context(KEY_CONTEXT)
+    fn bind_actions(root: Div, cx: &Context<Self>) -> Div {
+        root.key_context(KEY_CONTEXT)
             .on_action(cx.listener(Self::dismiss))
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::edit))
@@ -810,10 +772,22 @@ impl Render for Launcher {
                 this.window_requests.send(WindowCommand::Quit);
             }))
             .on_action(cx.listener(|this, _: &SelectNext, window, cx| {
-                this.move_selection(1, RecallCommand::SelectNext, window, cx);
+                this.move_selection(1, window, cx);
             }))
             .on_action(cx.listener(|this, _: &SelectPrevious, window, cx| {
-                this.move_selection(-1, RecallCommand::SelectPrevious, window, cx);
+                this.move_selection(-1, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectDown, window, cx| {
+                this.move_row(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectUp, window, cx| {
+                this.move_row(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectRight, window, cx| {
+                this.move_card(1, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectLeft, window, cx| {
+                this.move_card(-1, window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusNext, window, cx| {
                 this.cycle(true, window, cx);
@@ -859,6 +833,42 @@ impl Render for Launcher {
             .on_action(cx.listener(|this, _: &CaptureScreenshot, _, _| {
                 this.window_requests.send(WindowCommand::CaptureScreenshot);
             }))
+    }
+}
+
+impl Focusable for Launcher {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        match &self.page {
+            Page::Browse => self.search.focus_handle(cx),
+            Page::Trash | Page::Plugins => self.focus.clone(),
+            Page::Capture(form) => form.initial_input(cx).focus_handle(cx),
+            Page::Garden(review) => review.focus.clone(),
+            Page::Classifier(form) => form.initial_focus().clone(),
+            Page::Profiles(picker) => picker.focus.clone(),
+            Page::ProfileForm(form) => form.initial_input().focus_handle(cx),
+            Page::Gardener(form) => form.initial_focus().clone(),
+        }
+    }
+}
+
+impl Render for Launcher {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_window(window, cx);
+
+        let message = toast::message(
+            &self.state,
+            self.toast.as_ref(),
+            self.switching_to.as_deref(),
+        );
+        let message = message.map(toast::render);
+        let (content, message) = if self.is_slip() {
+            (self.render_page(window, cx), message)
+        } else {
+            (self.render_workspace(message, window, cx), None)
+        };
+        let keeps_focus = matches!(self.page, Page::Browse | Page::Trash | Page::Plugins);
+
+        Self::bind_actions(div(), cx)
             .on_drop(cx.listener(|_, paths, _, cx| Self::drop_files(paths, cx)))
             .drag_over::<ExternalPaths>(|style, _, _, _| style.border_color(rgb(theme::ACCENT)))
             .when(keeps_focus, |root| root.track_focus(&self.focus))
@@ -867,23 +877,15 @@ impl Render for Launcher {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .rounded(px(theme::OVERLAY_RADIUS))
             .border_1()
-            .border_color(rgb(theme::BACKGROUND))
-            .when(is_slip, |slip| {
-                slip.rounded(px(12.)).border_color(rgb(theme::BORDER))
-            })
+            .border_color(rgb(theme::BORDER))
             .bg(rgb(theme::BACKGROUND))
             .font_family(self.fonts.sans.clone())
             .text_size(px(13.))
             .text_color(rgb(theme::TEXT))
             .child(content)
-            .children(message.map(|message| {
-                if matches!(self.page, Page::Capture(_)) {
-                    message
-                } else {
-                    message.absolute().left_0().right_0().bottom_0()
-                }
-            }))
+            .children(message.map(|message| self.place_toast(message)))
             .children(self.inspector.render_lightbox(&self.state, cx))
     }
 }

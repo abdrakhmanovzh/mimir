@@ -4,7 +4,7 @@ use mimir_desktop::recall::blob_cache::BlobCache;
 use mimir_desktop::recall::{ConnectionStatus, Loadable, RecallCommand, RecallState};
 use mimir_protocol::{PatchField, UpdateItemRequest};
 
-use crate::common::{LiveServer, start_recall, wait_for};
+use crate::common::{LiveServer, select, start_recall, wait_for};
 
 fn selected_id(state: &RecallState) -> Option<&str> {
     state.selected_item().map(|item| item.id.as_str())
@@ -118,6 +118,53 @@ async fn selected_image_is_loaded_for_preview() {
     recall.send(RecallCommand::SelectPrevious);
     wait_for(&recall, |state| {
         state.detail.ready().is_some() && state.preview == Loadable::Empty
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn facets_and_grid_thumbnails_follow_the_vault() {
+    let server = LiveServer::start().await;
+    let image = server.create_image(40).await;
+    let preview = image.blobs[0].id.clone();
+    server.set_preview(&image.summary, &preview).await;
+    let note = server.create_text("plain note").await;
+    let recall = start_recall(&server.client);
+
+    let loaded = wait_for(&recall, |state| {
+        state.facets.total == 2 && state.items.len() == 2 && !state.thumbnails.is_empty()
+    })
+    .await;
+    assert_eq!(loaded.thumbnails.len(), 1);
+    let shown = loaded.items.iter().find(|item| item.id == image.summary.id);
+    assert!(shown.is_some_and(|item| loaded.thumbnail(item).is_some()));
+    assert!(loaded.thumbnails.contains_key(&preview));
+
+    server.create_text("arrived live").await;
+    wait_for(&recall, |state| {
+        state.facets.total == 3 && state.items.len() == 3
+    })
+    .await;
+
+    recall.send(RecallCommand::SelectStep(2));
+    wait_for(&recall, |state| state.selected == Some(2)).await;
+    recall.send(RecallCommand::SelectStep(-3));
+    recall.send(RecallCommand::SelectStep(-1));
+    wait_for(&recall, |state| state.selected == Some(1)).await;
+    recall.send(RecallCommand::SelectStep(9));
+    wait_for(&recall, |state| state.selected == Some(2)).await;
+
+    select(&recall, &note).await;
+    recall.send(RecallCommand::Delete);
+    recall.send(RecallCommand::Delete);
+    wait_for(&recall, |state| {
+        state.facets.total == 2 && state.facets.trash == 1 && state.items.len() == 2
+    })
+    .await;
+
+    recall.send(RecallCommand::Restore(note.clone()));
+    wait_for(&recall, |state| {
+        state.facets.total == 3 && state.facets.trash == 0 && state.items.len() == 3
     })
     .await;
 }

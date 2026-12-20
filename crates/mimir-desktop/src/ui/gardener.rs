@@ -18,6 +18,8 @@ mod settings;
 pub use settings::{GardenerChoice, GardenerForm};
 
 pub const REVIEW_KEY_CONTEXT: &str = "GardenReview";
+const HEADING_LINE_HEIGHT: f32 = 20.;
+const CHECKBOX_SIZE: f32 = 16.;
 
 pub enum ReviewPhase {
     Idle { model: String, max_items: u32 },
@@ -168,7 +170,10 @@ impl GardenReview {
                 let is_selected = review.selection.contains(*suggestion);
                 Some(
                     card.render(index, is_selected, cx)
-                        .when(index == review.cursor, |row| row.bg(rgb(theme::SELECTED))),
+                        .when(index == review.cursor, |row| {
+                            row.bg(rgb(theme::SELECTED))
+                                .hover(|row| row.bg(rgb(theme::SELECTED)))
+                        }),
                 )
             });
         div()
@@ -294,6 +299,7 @@ impl Card {
             .flex()
             .items_center()
             .gap_2()
+            .line_height(px(HEADING_LINE_HEIGHT))
             .child(
                 div()
                     .min_w_0()
@@ -329,6 +335,7 @@ impl Card {
             .rounded(px(theme::RADIUS))
             .cursor_pointer()
             .hover(|row| row.bg(rgb(theme::HOVERED)))
+            .active(|row| row.bg(rgb(theme::PRESSED)))
             .on_click(cx.listener(move |launcher, _, _, cx| {
                 launcher.toggle_suggestion(Some(index), cx);
             }))
@@ -338,7 +345,11 @@ impl Card {
 }
 
 fn detail(text: String, color: u32) -> Div {
-    div().text_size(px(12.)).text_color(rgb(color)).child(text)
+    div()
+        .text_size(px(12.))
+        .line_height(px(18.))
+        .text_color(rgb(color))
+        .child(text)
 }
 
 fn checkbox(is_checked: bool) -> Div {
@@ -352,8 +363,8 @@ fn checkbox(is_checked: bool) -> Div {
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(16.))
-        .mt(px(1.))
+        .size(px(CHECKBOX_SIZE))
+        .mt(px((HEADING_LINE_HEIGHT - CHECKBOX_SIZE) / 2.))
         .rounded(px(4.))
         .border_1()
         .border_color(rgb(border))

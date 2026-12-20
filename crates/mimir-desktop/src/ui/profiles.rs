@@ -2,7 +2,7 @@ use gpui::{
     App, Context, Div, FocusHandle, FontWeight, ScrollHandle, Stateful, div, prelude::*, px, rgb,
 };
 
-use super::form::{button, frame};
+use super::form::{button, frame, steady_button};
 use super::launcher::Launcher;
 use super::results::pill;
 use super::theme;
@@ -52,8 +52,13 @@ impl ProfilePicker {
     pub fn render(&self, profiles: &[ProfileSummary], active: &str, cx: &Context<Launcher>) -> Div {
         let rows = profiles.iter().enumerate().map(|(index, profile)| {
             let is_pending = self.pending_delete.as_ref() == Some(&profile.name);
-            row(index, profile, profile.name == active, is_pending, cx)
-                .when(index == self.selected, |row| row.bg(rgb(theme::SELECTED)))
+            row(index, profile, profile.name == active, is_pending, cx).when(
+                index == self.selected,
+                |row| {
+                    row.bg(rgb(theme::SELECTED))
+                        .hover(|row| row.bg(rgb(theme::SELECTED)))
+                },
+            )
         });
         frame(
             div()
@@ -106,6 +111,7 @@ fn row(
         .rounded(px(theme::RADIUS))
         .cursor_pointer()
         .hover(|row| row.bg(rgb(theme::HOVERED)))
+        .active(|row| row.bg(rgb(theme::PRESSED)))
         .on_click(cx.listener(move |launcher, _, _, cx| {
             launcher.switch_profile(switched.clone(), cx);
         }))
@@ -137,9 +143,10 @@ fn row(
                     )),
                 )
                 .child(
-                    button(
+                    steady_button(
                         "delete",
                         if is_pending { "Confirm" } else { "Delete" },
+                        &["Delete", "Confirm"],
                         theme::DANGER,
                     )
                     .on_click(cx.listener(move |launcher, _, _, cx| {

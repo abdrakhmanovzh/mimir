@@ -1,13 +1,14 @@
+use chrono::Utc;
 use gpui::{
     AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, FontWeight, ScrollHandle,
     SharedString, Stateful, Window, div, point, prelude::*, px, rgb,
 };
 use mimir_protocol::{BlobSummary, ItemDetail, ItemSummary, SearchFilter, UpdateItemRequest};
 
-use super::canvas::Layout;
-use super::form::button;
+use super::form::{button, steady_button};
 use super::launcher::Launcher;
 use super::preview::{body, contained, image, label_text, plugin_blocks, text_section};
+use super::rail::tooltip;
 use super::results::{banner, pill, status_pill, tag_color};
 use super::text_input::TextInput;
 use super::theme;
@@ -16,10 +17,14 @@ use crate::files::{attached, file_name};
 use crate::presentation::{self, Tag, headline, present};
 use crate::recall::{Loadable, RecallCommand, RecallState};
 
-const CONTENT_WIDTH: f32 = 860.;
+pub const WIDTH: f32 = 400.;
+const GUTTER: f32 = 20.;
 const TITLE_ROWS: u8 = 4;
 const NOTE_ROWS: u8 = 2;
 const MAX_NOTE_ROWS: u8 = 24;
+const META_LINE_HEIGHT: f32 = 18.;
+const TAG_HEIGHT: f32 = 24.;
+const TAG_INPUT_WIDTH: f32 = 110.;
 
 pub type ItemUpdate = (String, UpdateItemRequest);
 
@@ -132,36 +137,31 @@ impl Inspector {
         &self,
         state: &RecallState,
         mono: &SharedString,
-        layout: Layout,
         window: &Window,
         cx: &Context<Launcher>,
     ) -> Div {
         let pane = div()
             .flex()
             .flex_col()
-            .flex_1()
-            .min_w_0()
+            .flex_none()
+            .w(px(WIDTH))
             .h_full()
+            .border_l_1()
+            .border_color(rgb(theme::BORDER))
             .bg(rgb(theme::BACKGROUND));
         let Some(item) = self.item.as_deref() else {
             return pane;
         };
         let detail = state.selected_detail();
         let custom = state.custom_preview.as_deref();
-        let content = column(layout)
+        let content = column()
             .flex()
             .flex_col()
             .gap_4()
-            .py_5()
-            .child(self.render_header(item, layout, cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(render_facts(item, cx))
-                    .child(self.render_tags(item, window, cx)),
-            )
+            .pt(px((theme::BAR_HEIGHT - META_LINE_HEIGHT) / 2.))
+            .pb_4()
+            .child(self.render_header(item, cx))
+            .child(self.render_tags(item, window, cx))
             .children(match &state.detail {
                 Loadable::Failed(error) => Some(banner(theme::DANGER, error.clone().into())),
                 _ => None,
@@ -172,7 +172,7 @@ impl Inspector {
                     .flat_map(|detail| presentation::enrichment_errors(detail))
                     .map(|error| banner(theme::DANGER, error.into())),
             )
-            .children(render_image(state, layout, cx))
+            .children(render_image(state, cx))
             .child(
                 div()
                     .flex()
@@ -182,7 +182,7 @@ impl Inspector {
                     .child(
                         div()
                             .px_2()
-                            .rounded(px(theme::RADIUS))
+                            .rounded(px(theme::CONTROL_RADIUS))
                             .bg(rgb(theme::SURFACE))
                             .line_height(px(20.))
                             .child(self.note.clone()),
@@ -205,41 +205,24 @@ impl Inspector {
                 .track_scroll(&self.scroll)
                 .child(content),
         )
-        .child(render_actions(state.pending_delete.is_some(), layout, cx))
+        .child(render_actions(state.pending_delete.is_some(), cx))
     }
 
-    fn render_header(&self, item: &ItemSummary, layout: Layout, cx: &Context<Launcher>) -> Div {
+    fn render_header(&self, item: &ItemSummary, cx: &Context<Launcher>) -> Div {
         div()
             .flex()
             .flex_col()
-            .gap_1()
-            .children((layout == Layout::Narrow).then(|| {
-                div().flex().pb_2().child(
-                    button("close-detail", "← Back", theme::TEXT_MUTED).on_click(
-                        cx.listener(|launcher, _, window, cx| launcher.close_detail(window, cx)),
-                    ),
-                )
-            }))
+            .gap(px(6.))
+            .child(render_meta(item, cx))
             .child(
                 div()
-                    .text_size(px(18.))
-                    .line_height(px(26.))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(21.))
+                    .line_height(px(27.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(theme::TEXT))
                     .child(self.title.clone()),
             )
-            .children(item.source_url.clone().map(|url| {
-                div()
-                    .id("source-url")
-                    .truncate()
-                    .cursor_pointer()
-                    .text_size(px(12.))
-                    .text_color(rgb(theme::BRONZE))
-                    .hover(Styled::underline)
-                    .on_click(cx.listener(|launcher, _, _, _| {
-                        launcher.send(RecallCommand::OpenUrl);
-                    }))
-                    .child(url)
-            }))
+            .child(render_subtitle(item, cx))
     }
 
     fn render_tags(
@@ -262,18 +245,22 @@ impl Inspector {
             )
             .child(if self.tag.focus_handle(cx).is_focused(window) {
                 div()
-                    .w(px(110.))
+                    .flex()
+                    .items_center()
+                    .w(px(TAG_INPUT_WIDTH))
+                    .h(px(TAG_HEIGHT))
                     .px_2()
                     .rounded(px(theme::RADIUS))
                     .bg(rgb(theme::SURFACE))
                     .text_size(px(12.))
-                    .line_height(px(16.))
+                    .line_height(px(TAG_HEIGHT - 8.))
                     .child(self.tag.clone())
                     .into_any_element()
             } else {
                 button("add-tag", "+", theme::TEXT_MUTED)
-                    .px_2()
-                    .py(px(1.))
+                    .h(px(TAG_HEIGHT))
+                    .w(px(TAG_HEIGHT))
+                    .px_0()
                     .on_click(cx.listener(|launcher, _, window, cx| {
                         launcher.start_tag(window, cx);
                     }))
@@ -294,6 +281,7 @@ impl Inspector {
                 .inset_0()
                 .flex()
                 .p_5()
+                .rounded(px(theme::OVERLAY_INNER_RADIUS))
                 .occlude()
                 .cursor_pointer()
                 .bg(gpui::black().opacity(0.9))
@@ -303,33 +291,88 @@ impl Inspector {
     }
 }
 
-fn column(layout: Layout) -> Div {
-    let gutter = if layout == Layout::Narrow { 16. } else { 24. };
-    div()
-        .w_full()
-        .max_w(px(CONTENT_WIDTH))
-        .mx_auto()
-        .px(px(gutter))
+fn column() -> Div {
+    div().w_full().px(px(GUTTER))
 }
 
-fn render_facts(item: &ItemSummary, cx: &Context<Launcher>) -> Div {
-    let fact = |id: &'static str, label: String, filter: SearchFilter| {
-        pill(theme::TEXT_MUTED, label)
-            .id(id)
-            .cursor_pointer()
-            .hover(|fact| fact.text_color(rgb(theme::TEXT)))
-            .on_click(cx.listener(move |launcher, _, _, cx| launcher.filter_by(&filter, cx)))
+fn render_meta(item: &ItemSummary, cx: &Context<Launcher>) -> Div {
+    let (label, filter) = match item.resolved_category.clone() {
+        Some(category) => (category.clone(), SearchFilter::Category(category)),
+        None => (
+            item.resolved_kind.clone(),
+            SearchFilter::Kind(item.resolved_kind.clone()),
+        ),
     };
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_size(px(12.))
+        .line_height(px(META_LINE_HEIGHT))
+        .child(
+            div()
+                .id("topic")
+                .flex()
+                .flex_shrink_1()
+                .min_w_0()
+                .items_center()
+                .gap(px(6.))
+                .cursor_pointer()
+                .text_color(rgb(theme::TEXT_MUTED))
+                .hover(|topic| topic.text_color(rgb(theme::TEXT)))
+                .on_click(cx.listener(move |launcher, _, _, cx| launcher.filter_by(&filter, cx)))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(8.))
+                        .rounded(px(2.))
+                        .bg(rgb(theme::topic_color(&label))),
+                )
+                .child(div().min_w_0().truncate().child(label)),
+        )
+        .child(div().flex_1())
+        .children(item.source_url.clone().map(|url| {
+            let site = presentation::domain(item).unwrap_or_else(|| "link".to_string());
+            div()
+                .id("source-url")
+                .flex_shrink_1()
+                .min_w_0()
+                .truncate()
+                .cursor_pointer()
+                .text_color(rgb(theme::BRONZE))
+                .hover(Styled::underline)
+                .tooltip(tooltip(url))
+                .on_click(cx.listener(|launcher, _, _, _| {
+                    launcher.send(RecallCommand::OpenUrl);
+                }))
+                .child(format!("Open {site} ↗"))
+        }))
+}
+
+fn render_subtitle(item: &ItemSummary, cx: &Context<Launcher>) -> Div {
     let kind = item.resolved_kind.clone();
+    let filter = SearchFilter::Kind(kind.clone());
     div()
         .flex()
         .flex_wrap()
+        .items_center()
         .gap(px(6.))
-        .child(fact("kind", kind.clone(), SearchFilter::Kind(kind)))
-        .children(item.resolved_category.clone().map(|category| {
-            let filter = SearchFilter::Category(category.clone());
-            fact("category", category, filter)
-        }))
+        .text_size(px(12.))
+        .line_height(px(META_LINE_HEIGHT))
+        .text_color(rgb(theme::TEXT_FAINT))
+        .child(presentation::timestamp(
+            item.created_at,
+            Utc::now().timestamp_millis(),
+        ))
+        .child("·")
+        .child(
+            div()
+                .id("kind")
+                .cursor_pointer()
+                .hover(|kind| kind.text_color(rgb(theme::TEXT)))
+                .on_click(cx.listener(move |launcher, _, _, cx| launcher.filter_by(&filter, cx)))
+                .child(kind),
+        )
         .children(status_pill(item.status))
 }
 
@@ -340,11 +383,15 @@ fn tag_chip(index: usize, tag: Tag<'_>, cx: &Context<Launcher>) -> Stateful<Div>
     let action = |id: &'static str, label: &'static str| {
         div()
             .id(id)
-            .px(px(3.))
-            .rounded(px(theme::RADIUS))
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(TAG_HEIGHT - 8.))
+            .rounded(px(theme::RADIUS - 2.))
             .cursor_pointer()
             .text_color(rgb(theme::TEXT_MUTED))
             .hover(|action| action.text_color(rgb(theme::TEXT)).bg(rgb(theme::BORDER)))
+            .active(|action| action.bg(rgb(theme::RAISED)))
             .child(label)
     };
     let accepted = tag.is_auto.then(|| name.clone());
@@ -352,6 +399,7 @@ fn tag_chip(index: usize, tag: Tag<'_>, cx: &Context<Launcher>) -> Stateful<Div>
         .id(index)
         .flex()
         .items_center()
+        .h(px(TAG_HEIGHT))
         .gap(px(2.))
         .max_w_full()
         .child(
@@ -374,8 +422,8 @@ fn tag_chip(index: usize, tag: Tag<'_>, cx: &Context<Launcher>) -> Stateful<Div>
         )
 }
 
-fn render_image(state: &RecallState, layout: Layout, cx: &Context<Launcher>) -> Option<AnyElement> {
-    let image = image(&state.preview, layout)?;
+fn render_image(state: &RecallState, cx: &Context<Launcher>) -> Option<AnyElement> {
+    let image = image(&state.preview)?;
     if state.preview.ready().is_none() {
         return Some(image.into_any_element());
     }
@@ -436,34 +484,34 @@ fn file_row(index: usize, blob: &BlobSummary, cx: &Context<Launcher>) -> Statefu
         )
 }
 
-fn render_actions(is_deleting: bool, layout: Layout, cx: &Context<Launcher>) -> Div {
-    let delete = if is_deleting { "Confirm" } else { "Delete" };
-    let action = |id: &'static str, label: &'static str, color: u32, command: RecallCommand| {
-        button(id, label, color)
-            .on_click(cx.listener(move |launcher, _, _, _| launcher.send(command.clone())))
+fn render_actions(is_deleting: bool, cx: &Context<Launcher>) -> Div {
+    let (delete, confirm) = ("Delete", "Confirm");
+    let label = if is_deleting { confirm } else { delete };
+    let on_click = |action: Stateful<Div>, command: RecallCommand| {
+        action.on_click(cx.listener(move |launcher, _, _, _| launcher.send(command.clone())))
     };
-    let actions = column(layout)
+    let actions = column()
         .flex()
-        .flex_wrap()
         .items_center()
         .gap_2()
-        .child(action("copy", "Copy", theme::TEXT, RecallCommand::Copy))
-        .child(action(
-            "reprocess",
-            "Reprocess",
-            theme::TEXT_MUTED,
+        .child(on_click(
+            button("copy", "Copy", theme::TEXT),
+            RecallCommand::Copy,
+        ))
+        .child(on_click(
+            button("reprocess", "Reprocess", theme::TEXT_MUTED),
             RecallCommand::Reprocess,
         ))
         .child(div().flex_1())
-        .child(action(
-            "delete",
-            delete,
-            theme::DANGER,
+        .child(on_click(
+            steady_button("delete", label, &[delete, confirm], theme::DANGER),
             RecallCommand::Delete,
         ));
     div()
+        .flex()
         .flex_none()
-        .py_2()
+        .items_center()
+        .h(px(theme::BAR_HEIGHT))
         .border_t_1()
         .border_color(rgb(theme::BORDER))
         .child(actions)
