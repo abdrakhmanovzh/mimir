@@ -74,7 +74,6 @@ async fn classifier_answer(body: String) -> String {
         .map(|(id, question)| {
             let answer = match id.as_str() {
                 "detected_kind" => json!({ "choice": "note", "confidence": 0.9 }),
-                "category" => json!({ "choice": "other", "confidence": 0.9 }),
                 _ if question.to_string().contains(TRUE_DESCRIPTION)
                     || id.starts_with("collection:") =>
                 {

@@ -5,6 +5,7 @@ use gpui::{
 use super::form::{button, frame, steady_button};
 use super::launcher::Launcher;
 use super::results::pill;
+use super::scrollbar;
 use super::theme;
 use crate::profile::ProfileSummary;
 
@@ -74,7 +75,7 @@ impl ProfilePicker {
                             .on_click(cx.listener(|launcher, _, _, cx| launcher.add_profile(cx))),
                     ),
                 )
-                .child(
+                .child(scrollbar::overlay(
                     div()
                         .id("profiles")
                         .flex()
@@ -85,7 +86,8 @@ impl ProfilePicker {
                         .overflow_y_scroll()
                         .track_scroll(&self.scroll)
                         .children(rows),
-                ),
+                    scrollbar::vertical("profiles-scrollbar", &self.scroll),
+                )),
         )
     }
 }

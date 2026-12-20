@@ -33,7 +33,7 @@ mimir/
 │   ├── auth-none/          (Default single-owner local auth)
 │   ├── auth-token/         (Bearer token auth for personal VPS hosting)
 │   ├── extractor-web/      (URL sniffer, readability extraction, media metadata, thumbnails)
-│   ├── classifier-system1/ (System 1 decision classifier: kind, category, tags, collections)
+│   ├── classifier-system1/ (System 1 decision classifier: kind, tags, collections)
 │   └── taxonomy-gardener/  (System 2 gardener: proposes tags, descriptions, and collections)
 └── docs/
     ├── architecture.md
@@ -316,10 +316,7 @@ plugins/classifier-system1/
       "type": "string_array",
       "default": ["article", "snippet", "note", "image", "screenshot", "file", "bookmark", "reference"]
     },
-    "categories": {
-      "type": "string_array",
-      "default": ["engineering", "research", "design", "finance", "personal", "reference", "work", "other"]
-    },
+    "categories": { "type": "string_array", "default": [] },
     "tags": {
       "type": "string_array",
       "default": ["rust", "ai", "web", "linux", "docs", "tutorial", "tool", "idea", "quote", "bug", "receipt", "todo", "design", "reading", "security", "database", "cli", "api", "ui", "video"]
@@ -330,6 +327,8 @@ plugins/classifier-system1/
 ```
 
 `config_schema` fields have the type `string`, `number`, `boolean`, `string_array`, or `object`. An `object` field holds a nested table: `tag_descriptions` maps a tag to its `true_description` and `false_description`, and overrides the descriptions built into the classifier field by field.
+
+Tags are the only taxonomy Mimir shows. `categories` is empty by default and is not offered by `mimir ai` or the launcher, so the classifier asks no category question. It stays in the schema, and `category` stays in the storage and plugin protocol, so older databases and third-party plugins keep working. Saving the classifier settings removes a leftover `categories` list from `mimir.toml`.
 
 ### Permission Model
 
@@ -438,13 +437,13 @@ return {
 | `gemini` | `POST <base_url>/decisions` | `x-goog-api-key` | Google Gemini Decision |
 | `openai` | `POST <base_url>/decisions` | `Authorization: Bearer` | OpenAI Decisions API |
 
-The plugin builds each request with `mimir.json` and `mimir.base64`, sends it with `mimir.http`, and normalizes the answers. It asks for the kind, the category, every configured tag, and every manual collection in one call. To support another provider, put a directory with the id `classifier-system1` in `~/.config/mimir/plugins`; it replaces the bundled plugin and can accept any `protocol` name. Rust does not need to be recompiled.
+The plugin builds each request with `mimir.json` and `mimir.base64`, sends it with `mimir.http`, and normalizes the answers. It asks for the kind, every configured tag, and every manual collection in one call, plus a category only when `categories` is set by hand. To support another provider, put a directory with the id `classifier-system1` in `~/.config/mimir/plugins`; it replaces the bundled plugin and can accept any `protocol` name. Rust does not need to be recompiled.
 
 ### System 2 Taxonomy Gardener
 
 The classifier can only pick from the tags it is given. `taxonomy-gardener` improves those tags: on request, it sends a batch of recent items to a reasoning model behind an OpenAI-compatible `/chat/completions` endpoint and proposes new tags, sharper descriptions for existing tags, and new manual collections. It is off by default and never runs in the item pipeline.
 
-1. **Propose**: `mimir garden run` or the launcher's gardener (Ctrl+Shift+G) calls the plugin's `propose` action with the current categories, tags, and `tag_descriptions`. The plugin validates the model's answer before it returns it.
+1. **Propose**: `mimir garden run` or the launcher's gardener (Ctrl+Shift+G) calls the plugin's `propose` action with the current tags and `tag_descriptions`. Items without tags are sent as `untagged_items`, so the model sees which subjects the tags miss. The plugin validates the model's answer before it returns it.
 2. **Review**: The launcher lists every suggestion with a checkbox. The CLI prints them and changes nothing without `--apply`.
 3. **Apply**: The client writes accepted tags to `tags` and `tag_descriptions` of `classifier-system1` in the local `mimir.toml`, restarts the managed server, and then creates the accepted collections through the public API.
 4. **Reprocess** (optional): The matching items run through `classifier-system1` again with the new taxonomy. If the classifier is not enabled, they run through the full pipeline.
@@ -523,10 +522,10 @@ All endpoints are mounted under `/v1` and speak JSON (with multipart/binary stre
   - `--note`, or the shortcuts inside the window, open the form instead → optional 1-line note/tag → Enter saves. The form opens inside the overlay when it is already open, and as a small overlay otherwise. Ctrl+Shift+S hides the overlay before taking the screenshot and brings it back with the form.
   - Drag & drop any file onto the window → saves as blob item.
 - **Workspace**: Three fixed columns in the 1200×720 overlay: a 196px topic rail, a 360px search and item list, and a reading pane that fills the rest (about 644px). Every view is a route: Browse, Trash, or Settings (Classifier, Profiles, Gardener, Plugins). Esc goes back one step at a time: lightbox, pending delete, focused field, then search, and finally closes the overlay. Other views return to Browse.
-  - **Rail**: All, categories, the top 10 tags, collections, and kinds, each with a live count from `GET /v1/facets`, then Trash and Settings. Counts reload on connect, refresh, and every change to the vault. A category, tag, or kind writes `category:<name>`, `tag:<name>`, or `kind:<kind>` into the search box, which is the only place filters live, and replaces any other topic there.
+  - **Rail**: All, the top 16 tags, and collections, each tag with a live count from `GET /v1/facets`, then Trash and Settings. Counts reload on connect, refresh, and every change to the vault. A tag writes `tag:<name>` into the search box, which is the only place filters live, and replaces any other topic there.
   - **Search** (`/` or Ctrl+K): Type to live-search (`kind:screenshot rust`, free text, tags). `>` lists commands across the full width right of the rail, with no reading pane.
   - **Item list**: A virtualized list of 56px two-line rows: a 36×36px lead, the title and age, then the domain, up to two tags, and status. Items with a `preview_blob_id` show that preview as a cropped thumbnail lead, others a kind glyph; thumbnails load in the background, six at a time, and never hold up the list or the reading pane. Up/Down and Ctrl+N/Ctrl+P move one row. Enter copies, Ctrl+O opens the link, Ctrl+R reprocesses, and Ctrl+D twice deletes.
-  - **Reading pane** (beside the list while browsing; Ctrl+E edits the title): Shows the full-resolution original image in a 360px frame, which opens in a lightbox over the whole overlay. Title and note save when they lose focus. Your tags are bronze and automatic tags are teal; `+` accepts an automatic tag and `×` removes a tag for good, also after reprocessing. Click a tag, kind, or category to filter by it. Attached files open from a private runtime directory or save to a chosen path.
+  - **Reading pane** (beside the list while browsing; Ctrl+E edits the title): Shows the full-resolution original image in a 360px frame, which opens in a lightbox over the whole overlay. Title and note save when they lose focus. Your tags are bronze and automatic tags are teal; `+` accepts an automatic tag and `×` removes a tag for good, also after reprocessing. The top row shows the kind, which filters by `kind:<kind>` when clicked, and `Open ↗` for items with a link. Below the title are the time and, while it is not ready, the status. Click a tag to filter by it. Attached files open from a private runtime directory or save to a chosen path.
   - **Trash**: Restore an item, or click twice to delete it forever.
   - **Plugins** (`Settings → Plugins`, or `Plugins` in the command palette): The server's plugins from `GET /v1/plugins`, with their version, status, hooks, and permissions. `Configure` opens the classifier or gardener settings.
 - **Taxonomy Gardener (Ctrl+Shift+G, or `Taxonomy Gardener` in the command palette)**:
@@ -544,7 +543,7 @@ All built-in plugins use the exact same `mimir-plugin-rt` interface as third-par
 | `auth-none` | Server | 1 | Default local owner (`id = "local"`), zero auth friction |
 | `auth-token` | Server | 1 | Constant-time bearer token validation against env/config secret |
 | `extractor-web` | Server | 2 | HEAD/GET content sniffing (direct image/PDF vs HTML), OpenGraph, readability extraction, thumbnail generation. X, YouTube, and Reddit links are read through the site's oEmbed endpoint first and fall back to the page when that fails; `oembed_base_urls` (`twitter`, `youtube`, `reddit`) points them at other endpoints |
-| `classifier-system1` | Server | 2 | System 1 classification in one decision call: kind, category, tags above a probability threshold, and filing into matching manual collections. Sends images and screenshots to the model and falls back to text when it rejects them. Generates no text, so titles and summaries come only from extractors |
+| `classifier-system1` | Server | 2 | System 1 classification in one decision call: kind, tags above a probability threshold, and filing into matching manual collections. Sends images and screenshots to the model and falls back to text when it rejects them. Generates no text, so titles and summaries come only from extractors |
 | `taxonomy-gardener` | Server | 4 | On-demand System 2 review of recent items: proposes new tags, sharper tag descriptions, and new manual collections for a person to accept |
 | `auth-accounts` | Server | 4 | Multi-user accounts, password/passkey/OAuth sessions, JWT/cookie validation |
 | `archiver-web` | Server | 4 | Stores local readable snapshot/assets to protect against link rot |
@@ -611,7 +610,7 @@ Each phase delivers complete, tested modules rather than shallow prototypes:
   - `mimir-platform` (global shortcuts, IPC wake CLI, region screenshots, clipboard, tray) and `mimir-desktop` (GPUI window, capture flows, live search, rich native previews, local managed server + remote profile switching, client-side Luau plugin hooks).
 - **Phase 4 — Personal Self-Hosting Polish, Web App & Power Plugins**
   - **No-TOML desktop UX**: manage profiles (add/edit/remove/test connection) and settings directly in the GPUI app and via `mimir profile ...` CLI commands (`desktop.toml` remains internal storage).
-  - **No-TOML AI setup**: `mimir ai ...` and the launcher's `AI Classifier Settings` edit the endpoint, key, categories, tags, and tag threshold in the local managed server's `~/.config/mimir/mimir.toml` and restart it. Local profiles without a `config_path` use that file automatically.
+  - **No-TOML AI setup**: `mimir ai ...` and the launcher's `AI Classifier Settings` edit the endpoint, key, tags, and tag threshold in the local managed server's `~/.config/mimir/mimir.toml` and restart it. Local profiles without a `config_path` use that file automatically.
   - **Taxonomy gardener**: `mimir garden status|enable|disable|configure|run` and the launcher's `Taxonomy Gardener` set up the System 2 endpoint and apply its suggestions. `mimir garden run` attaches to the local server, or starts one for the duration of the command.
   - **CLI control**: `mimir collection list|create|rename|delete|add|remove`, `mimir item list|show|reprocess|delete`, `mimir trash list|restore|purge`, and `mimir plugins` work on the active profile, or on the one given with `--profile`. `mimir item list [query]` takes the search bar syntax plus `--collection` and `--limit`; `mimir item show` prints the item with its blobs and every enrichment, including extracted text and plugin errors; `--json` prints the API response instead. Like `mimir garden run`, they attach to the local server or start one for the duration of the command. `mimir trash purge` only accepts items that are already in the trash.
   - **Single-user personal hosting first**: self-hostable personal VPS with `auth-token` (plus SQLite + LocalFS, and optional `PostgresStorage` / `S3BlobStore`), keeping `owner_id` isolation and composable `auth.resolve` / `Actor` boundaries clean so multi-user `auth-accounts` can be added in a later version without core rewrites.
@@ -623,7 +622,7 @@ Each phase delivers complete, tested modules rather than shallow prototypes:
 These desktop features are deferred on purpose until the UI overhaul in Phase 4:
 
 - [ ] **Collections manager**: create, rename, and delete manual and smart collections in the app, and add items to or remove them from manual collections.
-- [ ] **Clickable preview pane**: click a URL to open it, a `#tag`, kind, or category pill to filter the search, and an image to zoom or open it in a viewer.
+- [ ] **Clickable preview pane**: click a URL to open it, a `#tag` or kind to filter the search, and an image to zoom or open it in a viewer.
 - [ ] **File recall actions**: open files that are not images with the default app, or save them to disk.
 - [ ] **Quick text capture**: a shortcut for a blank "New Note", and saving text pasted straight into the search bar.
 - [ ] **Unified Settings hub**: the System 1 classifier, System 2 gardener, profiles, and loaded plugins in one place, with a visible button in the main bar.

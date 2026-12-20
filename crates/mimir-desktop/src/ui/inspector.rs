@@ -10,6 +10,7 @@ use super::launcher::Launcher;
 use super::preview::{body, contained, image, label_text, plugin_blocks, text_section};
 use super::rail::tooltip;
 use super::results::{banner, pill, status_pill, tag_color};
+use super::scrollbar;
 use super::text_input::TextInput;
 use super::theme;
 use crate::edit::{Details, add_tags, preview_tags, remove_tag};
@@ -201,7 +202,7 @@ impl Inspector {
                 .children(detail.and_then(|detail| body(detail, mono))),
         };
 
-        pane.child(
+        pane.child(scrollbar::overlay(
             div()
                 .id("inspector")
                 .flex_1()
@@ -209,7 +210,8 @@ impl Inspector {
                 .overflow_y_scroll()
                 .track_scroll(&self.scroll)
                 .child(content),
-        )
+            scrollbar::vertical("inspector-scrollbar", &self.scroll),
+        ))
         .child(render_actions(state.pending_delete.is_some(), cx))
     }
 
@@ -227,7 +229,7 @@ impl Inspector {
                     .text_color(rgb(theme::TEXT))
                     .child(self.title.clone()),
             )
-            .child(render_subtitle(item, cx))
+            .child(render_subtitle(item))
     }
 
     fn render_tags(
@@ -301,13 +303,8 @@ fn column() -> Div {
 }
 
 fn render_meta(item: &ItemSummary, cx: &Context<Launcher>) -> Div {
-    let (label, filter) = match item.resolved_category.clone() {
-        Some(category) => (category.clone(), SearchFilter::Category(category)),
-        None => (
-            item.resolved_kind.clone(),
-            SearchFilter::Kind(item.resolved_kind.clone()),
-        ),
-    };
+    let kind = item.resolved_kind.clone();
+    let filter = SearchFilter::Kind(kind.clone());
     div()
         .flex()
         .items_center()
@@ -316,7 +313,7 @@ fn render_meta(item: &ItemSummary, cx: &Context<Launcher>) -> Div {
         .line_height(px(META_LINE_HEIGHT))
         .child(
             div()
-                .id("topic")
+                .id("kind")
                 .flex()
                 .flex_shrink_1()
                 .min_w_0()
@@ -324,16 +321,16 @@ fn render_meta(item: &ItemSummary, cx: &Context<Launcher>) -> Div {
                 .gap(px(6.))
                 .cursor_pointer()
                 .text_color(rgb(theme::TEXT_MUTED))
-                .hover(|topic| topic.text_color(rgb(theme::TEXT)))
+                .hover(|kind| kind.text_color(rgb(theme::TEXT)))
                 .on_click(cx.listener(move |launcher, _, _, cx| launcher.filter_by(&filter, cx)))
                 .child(
                     div()
                         .flex_none()
                         .size(px(8.))
                         .rounded(px(2.))
-                        .bg(rgb(theme::topic_color(&label))),
+                        .bg(rgb(theme::topic_color(&kind))),
                 )
-                .child(div().min_w_0().truncate().child(label)),
+                .child(div().min_w_0().truncate().child(kind)),
         )
         .child(div().flex_1())
         .children(item.source_url.clone().map(|url| {
@@ -354,9 +351,7 @@ fn render_meta(item: &ItemSummary, cx: &Context<Launcher>) -> Div {
         }))
 }
 
-fn render_subtitle(item: &ItemSummary, cx: &Context<Launcher>) -> Div {
-    let kind = item.resolved_kind.clone();
-    let filter = SearchFilter::Kind(kind.clone());
+fn render_subtitle(item: &ItemSummary) -> Div {
     div()
         .flex()
         .flex_wrap()
@@ -369,15 +364,6 @@ fn render_subtitle(item: &ItemSummary, cx: &Context<Launcher>) -> Div {
             item.created_at,
             Utc::now().timestamp_millis(),
         ))
-        .child("·")
-        .child(
-            div()
-                .id("kind")
-                .cursor_pointer()
-                .hover(|kind| kind.text_color(rgb(theme::TEXT)))
-                .on_click(cx.listener(move |launcher, _, _, cx| launcher.filter_by(&filter, cx)))
-                .child(kind),
-        )
         .children(status_pill(item.status))
 }
 
@@ -414,7 +400,7 @@ fn tag_chip(index: usize, tag: Tag<'_>, cx: &Context<Launcher>) -> Stateful<Div>
                 .truncate()
                 .cursor_pointer()
                 .on_click(cx.listener(move |launcher, _, _, cx| launcher.filter_by(&filter, cx)))
-                .child(format!("#{name}")),
+                .child(name.clone()),
         )
         .children(accepted.map(|name| {
             action("accept", "+").on_click(cx.listener(move |launcher, _, _, cx| {

@@ -13,6 +13,7 @@ mod profile_form;
 mod profiles;
 mod rail;
 mod results;
+mod scrollbar;
 mod text_buffer;
 mod text_input;
 mod theme;

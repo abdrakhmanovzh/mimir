@@ -50,7 +50,7 @@
     },
     "categories": {
       "type": "string_array",
-      "default": ["engineering", "research", "design", "finance", "personal", "reference", "work", "other"]
+      "default": []
     },
     "tags": {
       "type": "string_array",

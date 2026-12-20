@@ -1,4 +1,4 @@
-use mimir_platform::{AiClassifierSettings, DEFAULT_AI_CATEGORIES, normalize_labels};
+use mimir_platform::{AiClassifierSettings, normalize_labels};
 
 use super::{AiPreset, SavedKey, matching_preset};
 use crate::capture::format_tags;
@@ -74,7 +74,6 @@ pub struct AiDraft {
     pub key: KeyKind,
     pub api_key: String,
     pub api_key_env: String,
-    pub categories: String,
     pub tags: String,
     pub tag_threshold: String,
 }
@@ -89,7 +88,6 @@ impl From<&AiClassifierSettings> for AiDraft {
             key: KeyKind::of(settings.into()),
             api_key: String::new(),
             api_key_env: settings.api_key_env.clone().unwrap_or_default(),
-            categories: format_tags(&settings.categories),
             tags: format_tags(&settings.tags),
             tag_threshold: settings.tag_threshold.to_string(),
         }
@@ -128,10 +126,6 @@ impl AiDraft {
             .trim()
             .parse()
             .map_err(|_| "Enter a tag threshold from 0 to 1, e.g. 0.8")?;
-        let mut categories = normalize_labels(self.categories.split(','));
-        if categories.is_empty() {
-            categories = normalize_labels(DEFAULT_AI_CATEGORIES);
-        }
         let (api_key, api_key_env) = KeyDraft {
             kind: self.key,
             api_key: &self.api_key,
@@ -145,7 +139,6 @@ impl AiDraft {
             model,
             api_key,
             api_key_env,
-            categories,
             tags: normalize_labels(self.tags.split(',')),
             tag_threshold,
             tag_descriptions: saved.tag_descriptions.clone(),
@@ -176,7 +169,6 @@ mod tests {
             model: "gpt-6-luna".into(),
             api_key: Some("sk-old".into()),
             api_key_env: None,
-            categories: vec!["deep work".into(), "other".into()],
             tags: vec!["rust".into(), "ai".into()],
             tag_threshold: 0.875,
             tag_descriptions: [(
@@ -218,24 +210,18 @@ mod tests {
             (&|draft| draft.protocol = " ".into(), Err("protocol")),
             (
                 &|draft| {
-                    draft.categories = " Home Lab,, home lab ,Other".into();
                     draft.tags = "GPUI, gpui,ai,".into();
                     draft.tag_threshold = " 1 ".into();
                 },
                 Ok(AiClassifierSettings {
-                    categories: vec!["home lab".into(), "other".into()],
                     tags: vec!["gpui".into(), "ai".into()],
                     tag_threshold: 1.0,
                     ..saved.clone()
                 }),
             ),
             (
-                &|draft| {
-                    draft.categories = " , ".into();
-                    draft.tags.clear();
-                },
+                &|draft| draft.tags = " , ".into(),
                 Ok(AiClassifierSettings {
-                    categories: normalize_labels(DEFAULT_AI_CATEGORIES),
                     tags: Vec::new(),
                     ..saved.clone()
                 }),

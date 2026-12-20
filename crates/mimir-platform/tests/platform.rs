@@ -427,6 +427,7 @@ token_env = "VAULT_TOKEN"
 
 [plugins.config.classifier-system1]
 api_key = "old"
+categories = ["work", "other"]
 max_prompt_chars = 100
 "#;
 
@@ -449,7 +450,6 @@ fn ai_settings_edit_only_the_classifier_and_stay_private() {
         model: "decision-1".into(),
         api_key: Some("sk-secret".into()),
         api_key_env: None,
-        categories: vec!["home lab".into(), "other".into()],
         tags: vec!["rust".into(), "gpui".into()],
         tag_threshold: 0.875,
         tag_descriptions: [].into(),
@@ -461,9 +461,6 @@ fn ai_settings_edit_only_the_classifier_and_stay_private() {
     );
 
     let untidy = AiClassifierSettings {
-        categories: [" Home Lab ", "other", "", "OTHER"]
-            .map(String::from)
-            .into(),
         tags: ["Rust", " rust", "GPUI", " "].map(String::from).into(),
         ..direct.clone()
     };
@@ -501,7 +498,6 @@ fn ai_settings_edit_only_the_classifier_and_stay_private() {
         base_url = "https://api.example.com/v1"
         model = "decision-1"
         api_key_env = "AI_KEY"
-        categories = ["home lab", "other"]
         tags = []
         tag_threshold = 0.875
         max_prompt_chars = 100
@@ -749,14 +745,6 @@ fn invalid_ai_settings_are_not_saved() {
             ..AiClassifierSettings::default()
         },
         AiClassifierSettings {
-            categories: vec![" ".into()],
-            ..AiClassifierSettings::default()
-        },
-        AiClassifierSettings {
-            categories: (0..256).map(|index| index.to_string()).collect(),
-            ..AiClassifierSettings::default()
-        },
-        AiClassifierSettings {
             tag_threshold: 1.01,
             ..AiClassifierSettings::default()
         },
@@ -783,7 +771,7 @@ fn ai_labels_default_to_the_bundled_manifest_and_bad_ones_are_reported() {
     let schema = &manifest["config_schema"];
     let defaults = AiClassifierSettings::default();
     assert_eq!(
-        serde_json::json!([defaults.categories, defaults.tags, defaults.tag_threshold]),
+        serde_json::json!([[], defaults.tags, defaults.tag_threshold]),
         serde_json::json!([
             schema["categories"]["default"],
             schema["tags"]["default"],
@@ -800,7 +788,8 @@ fn ai_labels_default_to_the_bundled_manifest_and_bad_ones_are_reported() {
         load_ai_settings(&path)
     };
     assert_eq!(
-        load("tags = [\" Rust\", \"rust\", \"\"]\ntag_threshold = 1").unwrap(),
+        load("categories = \"work\"\ntags = [\" Rust\", \"rust\", \"\"]\ntag_threshold = 1")
+            .unwrap(),
         AiClassifierSettings {
             tags: vec!["rust".into()],
             tag_threshold: 1.0,
@@ -808,8 +797,6 @@ fn ai_labels_default_to_the_bundled_manifest_and_bad_ones_are_reported() {
         }
     );
     for (line, key) in [
-        ("categories = \"work\"", "categories"),
-        ("categories = [1]", "categories"),
         ("tags = [\"rust\", true]", "tags"),
         ("tag_threshold = \"0.8\"", "tag_threshold"),
         ("tag_threshold = -0.1", "tag_threshold"),

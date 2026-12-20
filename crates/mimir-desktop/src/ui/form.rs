@@ -1,9 +1,10 @@
 use gpui::{
-    App, Context, Div, ElementId, Entity, FocusHandle, Focusable, FontWeight, SharedString,
-    Stateful, Window, div, prelude::*, px, rgb,
+    App, Context, Div, ElementId, Entity, FocusHandle, Focusable, FontWeight, ScrollHandle,
+    SharedString, Stateful, Window, div, prelude::*, px, rgb,
 };
 
 use super::launcher::Launcher;
+use super::scrollbar;
 use super::text_input::TextInput;
 use super::theme;
 
@@ -107,13 +108,25 @@ pub fn heading(title: impl Into<SharedString>) -> Div {
         .child(title.into())
 }
 
-pub fn page(panel: Div) -> Div {
-    frame(
+pub fn page(panel: Div, scroll: &ScrollHandle) -> Div {
+    scrollbar::overlay(
         div()
             .id("page")
-            .size_full()
+            .flex_1()
+            .min_h_0()
             .overflow_y_scroll()
-            .child(panel.flex().flex_col().gap_4()),
+            .track_scroll(scroll)
+            .child(
+                div().flex().flex_col().items_center().p_5().child(
+                    panel
+                        .flex()
+                        .flex_col()
+                        .gap_4()
+                        .w_full()
+                        .max_w(px(PAGE_WIDTH)),
+                ),
+            ),
+        scrollbar::vertical("page-scrollbar", scroll),
     )
 }
 

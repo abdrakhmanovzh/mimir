@@ -7,6 +7,7 @@ use super::ai_form::REMOTE_NOTICE;
 use super::form::{button, frame};
 use super::launcher::Launcher;
 use super::results::{banner, pill};
+use super::scrollbar;
 use super::theme;
 use crate::garden::{
     GardenProposal, GardenSelection, NOTHING_TO_SUGGEST, ProposedTag, Suggestion, counted,
@@ -188,7 +189,7 @@ impl GardenReview {
                     .as_ref()
                     .map(|problem| banner(theme::DANGER, single_line(problem).into())),
             )
-            .child(
+            .child(scrollbar::overlay(
                 div()
                     .id("suggestions")
                     .flex()
@@ -199,7 +200,8 @@ impl GardenReview {
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .children(rows),
-            )
+                scrollbar::vertical("suggestions-scrollbar", &self.scroll),
+            ))
     }
 
     fn render_buttons(&self, cx: &Context<Launcher>) -> Div {
@@ -264,7 +266,7 @@ impl Card {
                 } = proposal.new_tags.get(index)?;
                 Self {
                     kind: (theme::SUCCESS, "new tag"),
-                    title: format!("#{name}"),
+                    title: name.clone(),
                     description: Some(true_description.clone()),
                     reason: reason.clone(),
                     matches: matching_item_ids.len(),
@@ -274,7 +276,7 @@ impl Card {
                 let tag = proposal.improved_tags.get(index)?;
                 Self {
                     kind: (theme::WARNING, "improved tag"),
-                    title: format!("#{}", tag.name),
+                    title: tag.name.clone(),
                     description: Some(tag.true_description.clone()),
                     reason: tag.reason.clone(),
                     matches: 0,

@@ -14,16 +14,6 @@ use crate::profile::write_atomically;
 pub const DEFAULT_AI_PROTOCOL: &str = "systemone";
 pub const DEFAULT_AI_BASE_URL: &str = "https://api.typesafe.ai/v1";
 pub const DEFAULT_AI_MODEL: &str = "jev-latest";
-pub const DEFAULT_AI_CATEGORIES: &[&str] = &[
-    "engineering",
-    "research",
-    "design",
-    "finance",
-    "personal",
-    "reference",
-    "work",
-    "other",
-];
 pub const DEFAULT_AI_TAGS: &[&str] = &[
     "rust", "ai", "web", "linux", "docs", "tutorial", "tool", "idea", "quote", "bug", "receipt",
     "todo", "design", "reading", "security", "database", "cli", "api", "ui", "video",
@@ -39,7 +29,6 @@ const CLASSIFIER_PLUGIN: &str = "classifier-system1";
 const GARDENER_PLUGIN: &str = "taxonomy-gardener";
 const EXTRACTOR_PLUGIN: &str = "extractor-web";
 const DEFAULT_AUTH_PLUGIN: &str = "auth-none";
-const MAX_AI_CATEGORIES: usize = 255;
 pub const MAX_GARDENER_ITEMS: u32 = 100;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -56,7 +45,6 @@ pub struct AiClassifierSettings {
     pub model: String,
     pub api_key: Option<String>,
     pub api_key_env: Option<String>,
-    pub categories: Vec<String>,
     pub tags: Vec<String>,
     pub tag_threshold: f64,
     pub tag_descriptions: BTreeMap<String, TagDescription>,
@@ -71,7 +59,6 @@ impl Default for AiClassifierSettings {
             model: DEFAULT_AI_MODEL.to_string(),
             api_key: None,
             api_key_env: None,
-            categories: normalize_labels(DEFAULT_AI_CATEGORIES),
             tags: normalize_labels(DEFAULT_AI_TAGS),
             tag_threshold: DEFAULT_AI_TAG_THRESHOLD,
             tag_descriptions: BTreeMap::new(),
@@ -88,7 +75,6 @@ impl fmt::Debug for AiClassifierSettings {
             .field("model", &self.model)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .field("api_key_env", &self.api_key_env)
-            .field("categories", &self.categories)
             .field("tags", &self.tags)
             .field("tag_threshold", &self.tag_threshold)
             .field("tag_descriptions", &self.tag_descriptions)
@@ -101,14 +87,6 @@ impl AiClassifierSettings {
         validate_endpoint("ai", &self.base_url, &self.model)?;
         if self.protocol.trim().is_empty() {
             return Err("ai protocol must not be empty".to_string());
-        }
-        if self.categories.is_empty() {
-            return Err("ai categories must not be empty".to_string());
-        }
-        if self.categories.len() > MAX_AI_CATEGORIES {
-            return Err(format!(
-                "ai categories must not list more than {MAX_AI_CATEGORIES} names"
-            ));
         }
         if !is_probability(self.tag_threshold) {
             return Err(format!(
@@ -212,7 +190,6 @@ pub fn load_ai_settings(path: &Path) -> PlatformResult<AiClassifierSettings> {
         model: plugin.text("model").unwrap_or(defaults.model),
         api_key: plugin.text("api_key"),
         api_key_env: plugin.text("api_key_env"),
-        categories: labels("categories", defaults.categories)?,
         tags: labels("tags", defaults.tags)?,
         tag_threshold: plugin
             .value("tag_threshold")
@@ -227,7 +204,6 @@ pub fn load_ai_settings(path: &Path) -> PlatformResult<AiClassifierSettings> {
 
 pub fn save_ai_settings(path: &Path, settings: &AiClassifierSettings) -> PlatformResult<()> {
     let settings = AiClassifierSettings {
-        categories: normalize_labels(&settings.categories),
         tags: normalize_labels(&settings.tags),
         tag_descriptions: normalize_descriptions(&settings.tag_descriptions),
         ..settings.clone()
@@ -440,7 +416,7 @@ fn apply_ai(table: &mut Table, settings: &AiClassifierSettings) -> Result<(), St
             ("api_key_env", settings.api_key_env.as_deref()),
         ],
     );
-    config.insert("categories".into(), settings.categories.clone().into());
+    config.remove("categories");
     config.insert("tags".into(), settings.tags.clone().into());
     config.insert("tag_threshold".into(), settings.tag_threshold.into());
     if settings.tag_descriptions.is_empty() {

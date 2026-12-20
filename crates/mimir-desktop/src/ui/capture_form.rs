@@ -9,6 +9,7 @@ use super::form::{button, field, frame, heading};
 use super::launcher::Launcher;
 use super::preview::thumbnail;
 use super::results::pill;
+use super::scrollbar;
 use super::text_input::TextInput;
 use super::theme;
 use crate::capture::{Capture, CaptureDraft, CaptureSeed, single_url};
@@ -147,7 +148,7 @@ impl CaptureForm {
                         .as_ref()
                         .map(|image| thumbnail(image, THUMBNAIL_HEIGHT)),
                 )
-                .child(
+                .child(scrollbar::overlay(
                     div()
                         .id("capture-files")
                         .flex()
@@ -158,7 +159,8 @@ impl CaptureForm {
                         .overflow_y_scroll()
                         .track_scroll(&self.files_scroll)
                         .children(files.iter().map(file_row)),
-                )
+                    scrollbar::vertical("capture-files-scrollbar", &self.files_scroll),
+                ))
                 .into_any_element(),
             (None, CaptureDraft::Text(_)) => payload.into_any_element(),
         }

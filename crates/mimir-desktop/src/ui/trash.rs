@@ -10,6 +10,7 @@ use super::form::{button, steady_button};
 use super::icons::{self, icon};
 use super::launcher::Launcher;
 use super::results::{banner, centered, status_pill, tag_pill};
+use super::scrollbar;
 use super::theme;
 use crate::presentation;
 use crate::recall::{Loadable, TrashState};
@@ -48,7 +49,10 @@ pub fn render(trash: &TrashState, scroll: &UniformListScrollHandle, cx: &Context
                 .collect::<Vec<_>>()
         }),
     );
-    pane.child(rows.track_scroll(scroll).flex_1().py_2())
+    pane.child(scrollbar::overlay(
+        rows.track_scroll(scroll).flex_1().py_2(),
+        scrollbar::for_list("trash-scrollbar", scroll),
+    ))
 }
 
 fn row(item: &ItemSummary, is_selected: bool, now: i64, actions: Div) -> Div {

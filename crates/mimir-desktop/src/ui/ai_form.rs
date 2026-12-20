@@ -1,4 +1,6 @@
-use gpui::{App, Context, Div, Entity, FocusHandle, Focusable, Window, div, prelude::*, px};
+use gpui::{
+    App, Context, Div, Entity, FocusHandle, Focusable, ScrollHandle, Window, div, prelude::*, px,
+};
 use mimir_platform::{AiClassifierSettings, DEFAULT_AI_BASE_URL};
 
 use super::form::{button, choices, field, neighbor, page};
@@ -42,11 +44,11 @@ pub struct AiForm {
     model: Entity<TextInput>,
     api_key: Entity<TextInput>,
     api_key_env: Entity<TextInput>,
-    categories: Entity<TextInput>,
     tags: Entity<TextInput>,
     tag_threshold: Entity<TextInput>,
     pub problem: Option<String>,
     pub is_saving: bool,
+    scroll: ScrollHandle,
 }
 
 impl AiForm {
@@ -59,10 +61,6 @@ impl AiForm {
             base_url: input(DEFAULT_AI_BASE_URL, &draft.base_url),
             model: input("jev-latest or gemini-decision-2", &draft.model),
             api_key_env: input("TYPESAFE_API_KEY", &draft.api_key_env),
-            categories: input(
-                "Separate with commas. Blank uses the default categories.",
-                &draft.categories,
-            ),
             tags: input("Separate with commas. Blank adds no tags.", &draft.tags),
             tag_threshold: input("0 to 1, e.g. 0.8", &draft.tag_threshold),
             api_key: cx.new(|cx| TextInput::masked("Paste the API key", cx)),
@@ -75,17 +73,17 @@ impl AiForm {
             is_remote,
             problem: None,
             is_saving: false,
+            scroll: ScrollHandle::new(),
         }
     }
 
-    pub const fn inputs(&self) -> [&Entity<TextInput>; 8] {
+    pub const fn inputs(&self) -> [&Entity<TextInput>; 7] {
         [
             &self.protocol,
             &self.base_url,
             &self.model,
             &self.api_key,
             &self.api_key_env,
-            &self.categories,
             &self.tags,
             &self.tag_threshold,
         ]
@@ -105,7 +103,6 @@ impl AiForm {
             key: self.key,
             api_key: text(&self.api_key),
             api_key_env: text(&self.api_key_env),
-            categories: text(&self.categories),
             tags: text(&self.tags),
             tag_threshold: text(&self.tag_threshold),
         }
@@ -129,9 +126,7 @@ impl AiForm {
             KeyKind::Saved => targets.push(self.api_key.focus_handle(cx)),
             KeyKind::Env => targets.push(self.api_key_env.focus_handle(cx)),
         }
-        targets.extend(
-            [&self.categories, &self.tags, &self.tag_threshold].map(|input| input.focus_handle(cx)),
-        );
+        targets.extend([&self.tags, &self.tag_threshold].map(|input| input.focus_handle(cx)));
         targets
     }
 
@@ -249,7 +244,6 @@ impl AiForm {
                                 .map(|field| field.flex_1().min_w(px(180.))),
                         ),
                 )
-                .child(field("Categories", &self.categories, window, cx))
                 .child(
                     div()
                         .flex()
@@ -267,6 +261,7 @@ impl AiForm {
                         ),
                 )
                 .child(Self::render_buttons(cx)),
+            &self.scroll,
         )
     }
 

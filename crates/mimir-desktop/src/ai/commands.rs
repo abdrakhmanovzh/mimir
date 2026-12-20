@@ -58,9 +58,6 @@ fn changed_settings(
         model: change.model.unwrap_or_else(|| saved.model.clone()),
         api_key,
         api_key_env,
-        categories: change
-            .categories
-            .unwrap_or_else(|| saved.categories.clone()),
         tags: change.tags.unwrap_or_else(|| saved.tags.clone()),
         tag_threshold: change.tag_threshold.unwrap_or(saved.tag_threshold),
         tag_descriptions: saved.tag_descriptions.clone(),
@@ -92,12 +89,11 @@ fn status(settings: &AiClassifierSettings, path: &Path) -> String {
         "disabled"
     };
     format!(
-        "Classifier     {state}\nProtocol       {}\nBase URL       {}\nModel          {}\nAPI key        {}\nCategories     {}\nTags           {}\nTag threshold  {}\nDescribed tags {}\nSaved in       {}",
+        "Classifier     {state}\nProtocol       {}\nBase URL       {}\nModel          {}\nAPI key        {}\nTags           {}\nTag threshold  {}\nDescribed tags {}\nSaved in       {}",
         settings.protocol,
         hide_password(&settings.base_url),
         settings.model,
         SavedKey::from(settings).summary(),
-        label_summary(&settings.categories),
         label_summary(&settings.tags),
         settings.tag_threshold,
         settings.tag_descriptions.len(),

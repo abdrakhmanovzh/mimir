@@ -108,7 +108,7 @@ fn ai_settings_reach_the_managed_server_without_showing_the_key() {
 
         let configured = mimir_ai(
             dir.path(),
-            "configure --enable --protocol in-house-v2 --url https://ai.example.com/v1 --model eyes --api-key-stdin --categories Work,other --tags gpui,tea --tag-threshold 0.875",
+            "configure --enable --protocol in-house-v2 --url https://ai.example.com/v1 --model eyes --api-key-stdin --tags gpui,tea --tag-threshold 0.875",
             &format!("{API_KEY}\n"),
         )
         .await;
@@ -126,13 +126,13 @@ fn ai_settings_reach_the_managed_server_without_showing_the_key() {
                 "https://ai.example.com/v1",
                 "eyes",
                 "saved",
-                "work, other",
                 "gpui, tea",
                 "0.875",
             ] {
                 assert!(report.contains(expected), "{report}");
             }
             assert!(!report.contains(API_KEY), "{report}");
+            assert!(!report.contains("Categories"), "{report}");
         }
 
         reload_profiles(&socket).await.unwrap();

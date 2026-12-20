@@ -11,14 +11,6 @@ pub fn active_kind(query: &str) -> Option<String> {
 }
 
 #[must_use]
-pub fn active_category(query: &str) -> Option<String> {
-    positive_filters(query).find_map(|filter| match filter {
-        SearchFilter::Category(category) => Some(category),
-        _ => None,
-    })
-}
-
-#[must_use]
 pub fn active_tag(query: &str) -> Option<String> {
     positive_filters(query).find_map(|filter| match filter {
         SearchFilter::Tag(tag) => Some(tag),
@@ -32,13 +24,13 @@ pub fn without_kind(query: &str) -> String {
 }
 
 #[must_use]
-pub fn without_category(query: &str) -> String {
-    without(query, |filter| matches!(filter, SearchFilter::Category(_)))
+pub fn without_tag(query: &str) -> String {
+    without(query, |filter| matches!(filter, SearchFilter::Tag(_)))
 }
 
 #[must_use]
-pub fn without_tag(query: &str) -> String {
-    without(query, |filter| matches!(filter, SearchFilter::Tag(_)))
+pub fn has_any_topic(query: &str) -> bool {
+    positive_filters(query).any(|filter| is_topic(&filter))
 }
 
 #[must_use]
@@ -137,10 +129,6 @@ mod tests {
         SearchFilter::Tag(tag.to_string())
     }
 
-    fn category(category: &str) -> SearchFilter {
-        SearchFilter::Category(category.to_string())
-    }
-
     #[test]
     fn written_filters_replace_conflicting_ones_and_parse_back() {
         let cases = [
@@ -180,32 +168,29 @@ mod tests {
     fn positive_filters_are_found_and_removed_by_type() {
         let query = r#"a kind:Note -kind:image category:"Deep Work" -tag:x tag:Rust b"#;
         assert_eq!(active_kind(query), Some("note".into()));
-        assert_eq!(active_category(query), Some("deep work".into()));
         assert_eq!(active_tag(query), Some("rust".into()));
         assert_eq!(
             without_kind(query),
             r#"a -kind:image category:"Deep Work" -tag:x tag:Rust b"#
         );
         assert_eq!(
-            without_category(query),
-            "a kind:Note -kind:image -tag:x tag:Rust b"
-        );
-        assert_eq!(
             without_tag(query),
             r#"a kind:Note -kind:image category:"Deep Work" -tag:x b"#
         );
         assert_eq!(active_kind("-kind:image"), None);
+        assert!(has_any_topic(r#"a category:"Deep Work""#));
+        assert!(!has_any_topic("a -kind:image -tag:x"));
     }
 
     #[test]
     fn rail_topics_are_exclusive_toggles_that_keep_free_text() {
         let steps = [
-            ("rust", category("Recipes"), "rust category:Recipes"),
-            ("rust category:recipes", category("Recipes"), "rust"),
+            ("rust", tag("Recipes"), "rust tag:Recipes"),
+            ("rust tag:recipes", tag("Recipes"), "rust"),
             (
                 "rust kind:note tag:ai -tag:old category:x",
-                category("Deep Work"),
-                r#"rust -tag:old category:"Deep Work""#,
+                tag("Deep Work"),
+                r#"rust -tag:old tag:"Deep Work""#,
             ),
             ("category:x tag:ai", tag("ai"), "category:x"),
             ("category:x tag:ai", kind("image"), "kind:image"),

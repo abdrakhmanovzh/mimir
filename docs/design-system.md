@@ -22,7 +22,7 @@ Every text token has a contrast of at least 4.5:1 on `bg`, `surface`, `raised`, 
 
 Active states stay dark and low-glare: the active rail row uses `active` fill with `ink` text while keeping its topic dot color; the selected list row uses `active` fill with an `ink` medium-weight title. No borders, rings, or bright fills mark selection.
 
-Topic dots are 8×8px squares with a 2px radius. Each category, tag, or collection keeps one color, picked by hashing its lowercased name into this set:
+Topic dots are 8×8px squares with a 2px radius. Each kind, tag, or collection keeps one color, picked by hashing its lowercased name into this set:
 
 | Dot | Hex |
 |---|---|
@@ -68,11 +68,11 @@ These apply to every UI change.
 
 | Column | Width | Content |
 |---|---|---|
-| Topic rail | 200px | Starts directly with All, Categories, Tags (top 10), and Collections (when present), each with a count from `GET /v1/facets`. Quiet Trash (with its count) and Settings at the bottom |
+| Topic rail | 200px | Starts directly with All (the vault total), Tags (top 16, each `#tag` with its dot and a right-aligned count from `GET /v1/facets`), and Collections (when present). Quiet Trash (with its count) and Settings at the bottom. There are no categories |
 | List | 360px | Borderless top row with the full-width search box. Below it, a virtualized list of two-line rows |
-| Reading pane | Remaining (about 640px) | Category or kind, `Open ↗`, a 21px title, time and kind, tags, a 360px full-resolution image, quiet inline note, summary, content, files, and borderless bottom actions, inside a 24px gutter. It stays as an empty pane when nothing is selected |
+| Reading pane | Remaining (about 640px) | The kind with its dot (click to filter `kind:<kind>`) and `Open ↗` on the right when the item has a link, a 21px title, the time (`Dec 20 · 18:12`) with a status pill while queued, processing, or failed, tags, a 360px full-resolution image, quiet inline note, summary, content, files, and borderless bottom actions, inside a 24px gutter. It stays as an empty pane when nothing is selected |
 
-- Rail rows are 30px with a 6px radius and no per-row divider lines, grouped by whitespace. Rows lead with a topic dot (or 14px glyph for Trash/Settings) and end with a 12px tabular count. Selecting a category or tag replaces any other topic in the search box and keeps free text. Selecting the active topic clears it.
+- Rail rows are 30px with a 6px radius and no per-row divider lines, grouped by whitespace. Rows lead with a topic dot (or 14px glyph for Trash/Settings) and end with a 12px tabular count. Selecting a tag replaces any other topic in the search box and keeps free text. Selecting the active topic clears it.
 - The search box and the reading pane both start 16px from the top, level with All on the rail. Trash, Settings, Capture, and the `>` command list have no reading pane and fill everything right of the rail.
 - List rows are 56px with a 6px radius, `raised` on hover and `active` when selected. Each row leads with a 36×36px, 4px-radius tile: the item's preview image cropped to cover, or a `surface` tile with a centered 15px `muted` kind glyph. Line one is a 13px truncated `ink` title (medium weight when selected) with a right-aligned 11px tabular `faint` age. Line two is the 11px `faint` domain (or a short excerpt when there is none), up to two compact tag pills, and a status pill while queued, processing, or failed.
 - Up/Down and Ctrl+N/Ctrl+P move one row.

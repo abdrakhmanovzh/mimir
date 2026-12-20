@@ -243,7 +243,6 @@ pub async fn propose(
         })
         .collect();
     let input = json!({
-        "categories": taxonomy.categories,
         "tags": taxonomy.tags,
         "tag_descriptions": descriptions,
     });

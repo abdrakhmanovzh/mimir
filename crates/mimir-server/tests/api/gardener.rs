@@ -151,8 +151,12 @@ async fn propose_describes_the_latest_items_and_the_current_taxonomy() {
     });
     let proposal = propose(&app, input).await;
     assert_eq!(
-        (&proposal["analyzed_count"], &proposal["model"]),
-        (&json!(2), &json!("thinker-1"))
+        (
+            &proposal["analyzed_count"],
+            &proposal["untagged_count"],
+            &proposal["model"]
+        ),
+        (&json!(2), &json!(1), &json!("thinker-1"))
     );
 
     let calls = model.take_calls();
@@ -178,19 +182,17 @@ async fn propose_describes_the_latest_items_and_the_current_taxonomy() {
             prompt["categories"],
             prompt["tag_descriptions"]
         ]),
-        json!([["rust", "web"], ["other", "work"], descriptions])
+        json!([["rust", "web"], null, descriptions])
     );
     assert_eq!(prompt["collections"].as_array().unwrap().len(), 2);
-    let summaries: Vec<&Value> = ["untagged_items", "tagged_items"]
-        .into_iter()
-        .flat_map(|list| prompt[list].as_array().unwrap())
-        .collect();
-    assert_eq!(summaries.len(), 2);
-    let newest = summaries
-        .into_iter()
-        .find(|summary| summary["id"] == json!(newest))
-        .unwrap();
-    assert!(newest["snippet"].as_str().unwrap().chars().count() <= 401);
+    let [untagged, tagged] =
+        ["untagged_items", "tagged_items"].map(|list| prompt[list].as_array().unwrap());
+    assert_eq!(
+        (untagged.len(), &untagged[0]["id"], &tagged[0]["tags"]),
+        (1, &json!(newest), &json!(["rust"]))
+    );
+    assert!(untagged[0].get("category").is_none());
+    assert!(untagged[0]["snippet"].as_str().unwrap().chars().count() <= 401);
 }
 
 #[tokio::test]
@@ -341,7 +343,6 @@ async fn applied_descriptions_drive_the_system_1_classifier() {
     });
     let classifier = json!({
         "base_url": model.base_url(),
-        "categories": ["other"],
         "tags": ["rust", accepted["name"]],
         "tag_descriptions": descriptions,
     });
@@ -354,7 +355,6 @@ async fn applied_descriptions_drive_the_system_1_classifier() {
     let answers = json!({
         "answers": {
             "detected_kind": { "choice": "note", "confidence": 0.9 },
-            "category": { "choice": "other", "confidence": 0.9 },
             "tag:rust": { "noul": 0.01 },
             "tag:baking": { "noul": 0.99 },
         },

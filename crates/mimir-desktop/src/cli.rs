@@ -2,7 +2,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use mimir_platform::{DEFAULT_AI_CATEGORIES, DEFAULT_AI_TAGS, RemoteAuth, normalize_labels};
+use mimir_platform::{DEFAULT_AI_TAGS, RemoteAuth, normalize_labels};
 
 pub const USAGE: &str = "Usage: mimir [command] [options]
 
@@ -57,8 +57,6 @@ AI settings:
   --api-key-stdin                Save an API key read from standard input
   --api-key-env <variable>       Read the API key from an environment variable
   --clear-api-key                Forget the API key
-  --categories <list>            Categories to choose from, e.g. engineering,research,other
-  --reset-categories             Go back to the default categories
   --tags <list>                  Tags to pick from, e.g. rust,ai,linux; \"\" turns tagging off
   --reset-tags                   Go back to the default tags
   --tag-threshold <0..1>         How sure the model must be to add a tag, e.g. 0.85
@@ -133,7 +131,7 @@ const PROFILE_SETTING_FLAGS: [&str; 12] = [
 ];
 
 const AI_FLAGS: [&str; 2] = ["--config", "--socket"];
-const AI_SETTING_FLAGS: [&str; 16] = [
+const AI_SETTING_FLAGS: [&str; 14] = [
     "--config",
     "--socket",
     "--enable",
@@ -145,8 +143,6 @@ const AI_SETTING_FLAGS: [&str; 16] = [
     "--api-key-stdin",
     "--api-key-env",
     "--clear-api-key",
-    "--categories",
-    "--reset-categories",
     "--tags",
     "--reset-tags",
     "--tag-threshold",
@@ -292,7 +288,6 @@ pub struct AiChange {
     pub base_url: Option<String>,
     pub model: Option<String>,
     pub api_key: Option<ApiKeySource>,
-    pub categories: Option<Vec<String>>,
     pub tags: Option<Vec<String>>,
     pub tag_threshold: Option<f64>,
 }
@@ -502,7 +497,6 @@ impl Arguments {
             "--disable" => self.set_enabled(false)?,
             "--api-key-stdin" => self.set_api_key(ApiKeySource::Stdin)?,
             "--clear-api-key" => self.set_api_key(ApiKeySource::Clear)?,
-            "--reset-categories" => self.set_categories(normalize_labels(DEFAULT_AI_CATEGORIES))?,
             "--reset-tags" => self.set_tags(normalize_labels(DEFAULT_AI_TAGS))?,
             _ => return Ok(false),
         }
@@ -568,7 +562,6 @@ impl Arguments {
             "--model" => self.ai.model = Some(value),
             "--api-key" => self.set_api_key(ApiKeySource::Given(value))?,
             "--api-key-env" => self.set_api_key(ApiKeySource::Env(value))?,
-            "--categories" => self.set_categories(normalize_labels(value.split(',')))?,
             "--tags" => self.set_tags(normalize_labels(value.split(',')))?,
             "--tag-threshold" => {
                 let threshold = value
@@ -604,13 +597,6 @@ impl Arguments {
     fn set_api_key(&mut self, api_key: ApiKeySource) -> Result<(), String> {
         if self.ai.api_key.replace(api_key).is_some() {
             return Err("only one way to set the API key is allowed".to_string());
-        }
-        Ok(())
-    }
-
-    fn set_categories(&mut self, categories: Vec<String>) -> Result<(), String> {
-        if self.ai.categories.replace(categories).is_some() {
-            return Err("pass either --categories or --reset-categories once".to_string());
         }
         Ok(())
     }
@@ -1169,14 +1155,13 @@ mod tests {
             ("enable", AiCommand::Configure(toggled(true))),
             ("disable", AiCommand::Configure(toggled(false))),
             (
-                "configure --enable --protocol in-house-v2 --url http://a.b/v1 --model m --api-key=--k --categories Work,,other --tags=Rust,ai,rust --tag-threshold 0.85",
+                "configure --enable --protocol in-house-v2 --url http://a.b/v1 --model m --api-key=--k --tags=Rust,ai,rust --tag-threshold 0.85",
                 AiCommand::Configure(AiChange {
                     enabled: Some(true),
                     protocol: Some("in-house-v2".into()),
                     base_url: Some("http://a.b/v1".into()),
                     model: Some("m".into()),
                     api_key: Some(ApiKeySource::Given("--k".into())),
-                    categories: Some(vec!["work".into(), "other".into()]),
                     tags: Some(vec!["rust".into(), "ai".into()]),
                     tag_threshold: Some(0.85),
                 }),
@@ -1189,9 +1174,8 @@ mod tests {
                 }),
             ),
             (
-                "configure --reset-categories --reset-tags",
+                "configure --reset-tags",
                 AiCommand::Configure(AiChange {
-                    categories: Some(normalize_labels(DEFAULT_AI_CATEGORIES)),
                     tags: Some(normalize_labels(DEFAULT_AI_TAGS)),
                     ..change.clone()
                 }),
@@ -1448,10 +1432,10 @@ mod tests {
             "ai configure --api-key",
             "ai configure --api-key k --clear-api-key",
             "ai configure --token k",
-            "ai configure --categories=",
+            "ai configure --categories work",
             "ai configure --tags",
             "ai configure --tags rust --reset-tags",
-            "ai configure --categories work --reset-categories",
+            "ai configure --reset-categories",
             "ai configure --tag-threshold high",
             "ai enable --reset-tags",
             "ai configure --max-items 5",

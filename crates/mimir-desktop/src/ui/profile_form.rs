@@ -1,4 +1,6 @@
-use gpui::{App, Context, Div, Entity, FocusHandle, Focusable, Task, Window, div, prelude::*};
+use gpui::{
+    App, Context, Div, Entity, FocusHandle, Focusable, ScrollHandle, Task, Window, div, prelude::*,
+};
 use mimir_platform::ProfileConfig;
 
 use super::form::{button, choices, field, heading, neighbor, page};
@@ -54,6 +56,7 @@ pub struct ProfileForm {
     data_dir: Entity<TextInput>,
     pub check: Check,
     pub is_saving: bool,
+    scroll: ScrollHandle,
 }
 
 impl ProfileForm {
@@ -85,6 +88,7 @@ impl ProfileForm {
             original,
             check: Check::Idle,
             is_saving: false,
+            scroll: ScrollHandle::new(),
         }
     }
 
@@ -215,6 +219,7 @@ impl ProfileForm {
             panel
                 .children(self.render_check())
                 .child(Self::render_buttons(cx)),
+            &self.scroll,
         )
     }
 

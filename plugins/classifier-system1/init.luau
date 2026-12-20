@@ -29,17 +29,6 @@ local KIND_DESCRIPTIONS = {
 	reference = "Documentation, a specification, a manual or other material to look things up in",
 }
 
-local CATEGORY_DESCRIPTIONS = {
-	engineering = "Software, programming, infrastructure, hardware and technical tools as the topic, not just as the app or website shown",
-	research = "Scientific or scholarly findings, studies, experiments and analysis",
-	design = "Visual, interface, product or graphic design, typography and art as the topic, not just a styled page or app",
-	finance = "Money, purchases, receipts, invoices, banking, taxes and investing",
-	personal = "Private life, such as health, family, home, travel, food and hobbies",
-	reference = "General facts, definitions and how-to material on subjects outside the other categories",
-	work = "Job tasks, meetings, projects, clients, hiring and career",
-	other = "Anything that fits none of the other categories",
-}
-
 local TAG_DESCRIPTIONS = {
 	rust = {
 		true_description = "The subject matter is the Rust programming language, its crates, tooling, or code written in Rust",
@@ -325,7 +314,7 @@ local function build_questions(tags, collections)
 		category = choice_question(
 			"Which category fits the subject matter of this item's content best, ignoring the app, browser, or website it was captured from?",
 			unique_labels(mimir.config.categories),
-			CATEGORY_DESCRIPTIONS,
+			{},
 			"category"
 		),
 	}

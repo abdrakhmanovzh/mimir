@@ -151,11 +151,8 @@ fn complete_answers<'a>(
     })
 }
 
-fn decision(kind: &str, category: &str) -> Value {
-    json!({
-        "detected_kind": { "choice": kind, "confidence": 0.875 },
-        "category": { "choice": category, "confidence": 0.5 },
-    })
+fn decision(kind: &str) -> Value {
+    json!({ "detected_kind": { "choice": kind, "confidence": 0.875 } })
 }
 
 async fn create_collection(app: &TestApp, body: Value) -> String {
@@ -164,12 +161,8 @@ async fn create_collection(app: &TestApp, body: Value) -> String {
     response.json::<CollectionSummary>().id
 }
 
-fn decision_with<const N: usize>(
-    kind: &str,
-    category: &str,
-    probabilities: [(String, f64); N],
-) -> Value {
-    let mut decided = decision(kind, category);
+fn decision_with<const N: usize>(kind: &str, probabilities: [(String, f64); N]) -> Value {
+    let mut decided = decision(kind);
     for (id, probability) in probabilities {
         decided[id] = json!({ "noul": probability });
     }
@@ -247,11 +240,7 @@ async fn extracted_article_is_decided_in_one_call_and_filed_into_matching_collec
         (format!("collection:{ice}"), 0.75),
         (format!("collection:{recipes}"), 0.74),
     ];
-    upstream.reply_with([Reply::Decide(decision_with(
-        "reference",
-        "research",
-        probabilities,
-    ))]);
+    upstream.reply_with([Reply::Decide(decision_with("reference", probabilities))]);
 
     let item = capture(&app, json!({ "source_url": upstream.url("/glacier") })).await;
 
@@ -275,7 +264,8 @@ async fn extracted_article_is_decided_in_one_call_and_filed_into_matching_collec
         assert!(state.contains(signal), "missing {signal}");
     }
     let questions = call.question_ids();
-    assert_eq!(questions.len(), 24);
+    assert_eq!(questions.len(), 23);
+    assert!(!questions.contains(&"category"));
     assert!(!questions.contains(&format!("collection:{smart}").as_str()));
     let question = &call.body["questions"][format!("collection:{ice}")];
     assert!(question["instructions"].to_string().contains("Ice"));
@@ -299,7 +289,7 @@ async fn extracted_article_is_decided_in_one_call_and_filed_into_matching_collec
             &json!("systemone"),
             &json!(0.875),
             &json!(0.79),
-            24,
+            23,
         )
     );
     assert_eq!(
@@ -313,7 +303,7 @@ async fn extracted_article_is_decided_in_one_call_and_filed_into_matching_collec
         (
             ItemStatus::Ready,
             "reference",
-            Some("research"),
+            None,
             Some("Glacier Field Notes"),
             ["reading", "ai", "docs"].map(String::from).as_slice(),
         )
@@ -325,7 +315,7 @@ async fn extracted_article_is_decided_in_one_call_and_filed_into_matching_collec
     assert_eq!(filed, [vec![item.summary.id.clone()], vec![]]);
 
     let found: Page<ItemSummary> = app
-        .get("/v1/items?q=thylacine%20tag:reading%20category:research")
+        .get("/v1/items?q=thylacine%20tag:reading%20kind:reference")
         .await
         .json();
     assert_eq!(found.items, [item.summary]);
@@ -335,7 +325,7 @@ async fn extracted_article_is_decided_in_one_call_and_filed_into_matching_collec
 async fn default_tags_are_described_by_subject_rather_than_by_container() {
     let upstream = Upstream::start().await;
     let app = upstream.app(&json!({})).build().await;
-    upstream.reply_with([Reply::Decide(decision("note", "work"))]);
+    upstream.reply_with([Reply::Decide(decision("note"))]);
     capture(&app, json!({ "raw_text": "a note" })).await;
     let call = only_call(&upstream);
 
@@ -374,7 +364,7 @@ async fn configured_tag_descriptions_override_the_defaults_field_by_field() {
         }))
         .build()
         .await;
-    upstream.reply_with([Reply::Decide(decision("note", "work"))]);
+    upstream.reply_with([Reply::Decide(decision("note"))]);
     capture(&app, json!({ "raw_text": "a note" })).await;
     let call = only_call(&upstream);
 
@@ -399,8 +389,8 @@ async fn failed_decisions_are_retried_and_reprocess_is_targeted() {
     let app = upstream.app(&json!({})).build().await;
     let list = create_collection(&app, json!({ "name": "Later", "kind": "manual" })).await;
 
-    let invented = decision_with("poem", "work", [("tag:todo".into(), 0.9)]);
-    let mut valid = decision_with("note", "work", [(format!("collection:{list}"), 0.9)]);
+    let invented = decision_with("poem", [("tag:todo".into(), 0.9)]);
+    let mut valid = decision_with("note", [(format!("collection:{list}"), 0.9)]);
     upstream.reply_with([
         Reply::Decide(invented),
         Reply::Raw(StatusCode::BAD_REQUEST, r#"{"error":"try again"}"#),
@@ -459,7 +449,6 @@ async fn config_overrides_shape_the_questions_and_the_accepted_tags() {
             "model": "gemini-decision-2",
             "api_key": "g-key",
             "taxonomy": ["Recipe", "poem"],
-            "categories": [],
             "tags": tags,
             "tag_threshold": 0.3,
             "max_prompt_chars": 60,
@@ -525,7 +514,7 @@ async fn screenshot_is_attached_and_rejected_images_fall_back_to_text() {
         .app(&json!({ "api_key": "sk-vision" }))
         .build()
         .await;
-    upstream.reply_with([Reply::Decide(decision("screenshot", "engineering"))]);
+    upstream.reply_with([Reply::Decide(decision("screenshot"))]);
 
     let item = upload(&app, "Screenshot 1.png").await;
 
@@ -542,13 +531,7 @@ async fn screenshot_is_attached_and_rejected_images_fall_back_to_text() {
         .decode(asset["data_base64"].as_str().unwrap())
         .unwrap();
     assert!(decoded.starts_with(&[0xFF, 0xD8, 0xFF]));
-    assert_eq!(
-        (
-            item.summary.resolved_kind.as_str(),
-            item.summary.resolved_category.as_deref(),
-        ),
-        ("screenshot", Some("engineering"))
-    );
+    assert_eq!(item.summary.resolved_kind, "screenshot");
 
     for status in [
         StatusCode::BAD_REQUEST,
@@ -557,7 +540,7 @@ async fn screenshot_is_attached_and_rejected_images_fall_back_to_text() {
     ] {
         upstream.reply_with([
             Reply::Raw(status, r#"{"error":{"message":"no image input"}}"#),
-            Reply::Decide(decision("image", "design")),
+            Reply::Decide(decision("image")),
         ]);
         let text_only = upload(&app, &format!("Screenshot {status}.png")).await;
         let calls = upstream.take_calls();
@@ -577,7 +560,7 @@ async fn screenshot_is_attached_and_rejected_images_fall_back_to_text() {
 
     upstream.reply_with([
         Reply::Raw(StatusCode::SERVICE_UNAVAILABLE, "model returned HTTP 400"),
-        Reply::Decide(decision("image", "design")),
+        Reply::Decide(decision("image")),
     ]);
     upload(&app, "Screenshot 9.png").await;
     let calls = upstream.take_calls();
@@ -628,6 +611,7 @@ async fn gemini_and_openai_receive_the_image_in_their_own_input_format() {
                 "base_url": upstream.url(base_path),
                 "api_key": "sk-vision",
                 "api_key_env": "UNUSED_KEY",
+                "categories": ["Design", "engineering"],
             }))
             .build()
             .await;
@@ -645,6 +629,7 @@ async fn gemini_and_openai_receive_the_image_in_their_own_input_format() {
             "{protocol}"
         );
         assert_eq!(call.header("typesafe-danger-zone-images"), None);
+        assert_eq!(call.options("category"), ["design", "engineering"]);
 
         let input = &call.body["input"];
         let (text, image) = if protocol == "gemini" {
@@ -759,7 +744,7 @@ async fn unusable_replies_are_reported_without_redirecting_or_leaking_the_key() 
             json!({ "api_key": " sk-secret " }),
             json!({ "api_key_env": "TEST_AI_KEY" }),
         ] {
-            let mut config = json!({ "categories": [], "tags": [] });
+            let mut config = json!({ "tags": [] });
             config
                 .as_object_mut()
                 .unwrap()
@@ -778,7 +763,7 @@ async fn unusable_replies_are_reported_without_redirecting_or_leaking_the_key() 
 #[tokio::test]
 async fn bad_tag_answers_and_unusable_config_fail_with_a_clear_reason() {
     let upstream = Upstream::start().await;
-    let only_tags = json!({ "taxonomy": [], "categories": [], "tags": ["rust"] });
+    let only_tags = json!({ "taxonomy": [], "tags": ["rust"] });
     for (answer, expected) in [
         (
             r#"{"answers":{"tag:rust":{"choice":"yes"}}}"#,

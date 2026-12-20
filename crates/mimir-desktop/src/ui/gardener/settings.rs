@@ -1,4 +1,6 @@
-use gpui::{App, Context, Div, Entity, FocusHandle, Focusable, Window, div, prelude::*, px};
+use gpui::{
+    App, Context, Div, Entity, FocusHandle, Focusable, ScrollHandle, Window, div, prelude::*, px,
+};
 use mimir_platform::{DEFAULT_GARDENER_BASE_URL, DEFAULT_GARDENER_MODEL, GardenerSettings};
 
 use super::super::ai_form::{KEY_KINDS, STATES, key_label};
@@ -38,6 +40,7 @@ pub struct GardenerForm {
     api_key_env: Entity<TextInput>,
     pub problem: Option<String>,
     pub is_saving: bool,
+    scroll: ScrollHandle,
 }
 
 impl GardenerForm {
@@ -60,6 +63,7 @@ impl GardenerForm {
             is_remote,
             problem: None,
             is_saving: false,
+            scroll: ScrollHandle::new(),
         }
     }
 
@@ -241,6 +245,7 @@ impl GardenerForm {
                         ),
                 )
                 .child(self.render_buttons(cx)),
+            &self.scroll,
         )
     }
 

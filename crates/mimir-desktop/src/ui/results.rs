@@ -10,6 +10,7 @@ use mimir_protocol::{ItemStatus, ItemSummary};
 
 use super::icons::{self, icon};
 use super::launcher::Launcher;
+use super::scrollbar;
 use super::theme;
 use crate::presentation::{self, Tag};
 use crate::recall::{ConnectionStatus, RecallState};
@@ -81,7 +82,10 @@ pub fn render(
                 .collect::<Vec<_>>()
         }),
     );
-    pane.child(rows.track_scroll(scroll).flex_1().px_3().pt_2().pb_3())
+    pane.child(scrollbar::overlay(
+        rows.track_scroll(scroll).flex_1().px_3().pt_2().pb_3(),
+        scrollbar::for_list("results-scrollbar", scroll),
+    ))
 }
 
 struct Row<'a> {
@@ -249,7 +253,7 @@ pub fn status_pill(status: ItemStatus) -> Option<Div> {
 }
 
 pub fn tag_pill(tag: Tag<'_>) -> Div {
-    pill(tag_color(tag), format!("#{}", tag.name))
+    pill(tag_color(tag), tag.name.to_string())
         .max_w(px(96.))
         .truncate()
 }

@@ -756,14 +756,14 @@ There is no AI function in the host. A plugin that calls a model builds the prov
   false_description = "The item merely shows plants or mentions a garden in passing"
   ```
 
-- A tag is kept when its probability reaches `tag_threshold`, which is 0.8 by default. Set `categories`, `tags`, and `tag_threshold` with `mimir ai configure` or in the launcher's settings.
+- A tag is kept when its probability reaches `tag_threshold`, which is 0.8 by default. Set `tags` and `tag_threshold` with `mimir ai configure` or in the launcher's settings. `categories` is empty by default, so no category is asked for; list categories in `mimir.toml` only if your own plugins still need one.
 
 To add a protocol, copy the plugin directory to `~/.config/mimir/plugins`, keep its `id`, and add an entry to the `PROTOCOLS` table in `init.luau`. Then select it with `mimir ai configure --protocol <name>` or the **Protocol** field in the launcher's settings.
 
 [`taxonomy-gardener`](../plugins/taxonomy-gardener/init.luau) is the example of a slower model that writes text. It runs only on demand, as a `plugin.action` hook, and never changes anything itself:
 
 - `POST /v1/plugins/taxonomy-gardener/actions/propose` sends the latest `max_items` items (1 to 100, 40 by default) to `POST <base_url>/chat/completions` in JSON mode. Any OpenAI-compatible server works.
-- The optional input is `{ categories, tags, tag_descriptions }`, the current settings of `classifier-system1`. A plugin cannot read another plugin's config, so the caller passes them.
+- The optional input is `{ tags, tag_descriptions }`, the current settings of `classifier-system1`. A plugin cannot read another plugin's config, so the caller passes them.
 - The result holds `analyzed_count`, `untagged_count`, `model`, and three lists: `new_tags`, `improved_tags`, and `new_collections`. The plugin drops suggestions that repeat an existing name, and item IDs that were not in the batch. An empty vault returns empty lists without a request.
 - `mimir garden run` and the launcher (Ctrl+Shift+G) show the result and apply what you accept. Accepted tags go into `tags` and `tag_descriptions` of `classifier-system1`, so the next classification uses them.
 - `api_key` and `api_key_env` work as in `classifier-system1`. `timeout_ms` is 60000 by default.

@@ -6,8 +6,9 @@ use mimir_protocol::SearchFilter;
 
 use super::icons::{self, icon};
 use super::launcher::Launcher;
+use super::scrollbar;
 use super::theme;
-use crate::filters::{active_category, active_kind, active_tag, has_topic};
+use crate::filters::{has_any_topic, has_topic};
 use crate::recall::RecallState;
 use crate::route::{Route, SettingsSection};
 
@@ -16,7 +17,7 @@ const ROW_HEIGHT: f32 = 30.;
 const ROW_RADIUS: f32 = 6.;
 const LEAD_SIZE: f32 = 14.;
 const DOT_SIZE: f32 = 8.;
-const MAX_TAGS: usize = 10;
+const MAX_TAGS: usize = 16;
 
 pub struct Rail<'a> {
     pub state: &'a RecallState,
@@ -42,7 +43,7 @@ impl Rail<'_> {
             .border_r_1()
             .border_color(Hsla::from(rgb(theme::BORDER)).opacity(0.7))
             .bg(rgb(theme::BACKGROUND))
-            .child(
+            .child(scrollbar::overlay(
                 div()
                     .id("rail-topics")
                     .flex()
@@ -56,10 +57,10 @@ impl Rail<'_> {
                     .overflow_y_scroll()
                     .track_scroll(self.scroll)
                     .child(self.render_all(cx))
-                    .children(self.render_categories(cx))
                     .children(self.render_tags(cx))
                     .children(self.render_collections(cx)),
-            )
+                scrollbar::vertical("rail-scrollbar", self.scroll),
+            ))
             .child(
                 div()
                     .flex()
@@ -78,10 +79,9 @@ impl Rail<'_> {
     }
 
     fn render_all(&self, cx: &Context<Launcher>) -> Stateful<Div> {
-        let has_topic = active_kind(self.query).is_some()
-            || active_category(self.query).is_some()
-            || active_tag(self.query).is_some();
-        let is_active = self.is_browsing() && self.state.active_collection.is_none() && !has_topic;
+        let is_active = self.is_browsing()
+            && self.state.active_collection.is_none()
+            && !has_any_topic(self.query);
         let total = Some(self.state.facets.total).filter(|total| *total > 0);
         row("all", Lead::Dot(theme::TEXT), "All", total, is_active)
             .on_click(cx.listener(|launcher, _, _, cx| launcher.show_all(cx)))
@@ -102,26 +102,6 @@ impl Rail<'_> {
             .into_any_element()
     }
 
-    fn render_categories(&self, cx: &Context<Launcher>) -> Vec<AnyElement> {
-        let categories = &self.state.facets.categories;
-        section(
-            "Categories",
-            categories.iter().map(|category| {
-                let id = SharedString::from(format!("category-{}", category.name));
-                let lead = Lead::Dot(theme::topic_color(&category.name));
-                let topic = SearchFilter::Category(category.name.clone());
-                self.topic_row(
-                    id,
-                    lead,
-                    category.name.clone(),
-                    Some(category.count),
-                    topic,
-                    cx,
-                )
-            }),
-        )
-    }
-
     fn render_tags(&self, cx: &Context<Launcher>) -> Vec<AnyElement> {
         let tags = self.state.facets.tags.iter().take(MAX_TAGS);
         section(
@@ -130,8 +110,7 @@ impl Rail<'_> {
                 let id = SharedString::from(format!("tag-{}", tag.name));
                 let lead = Lead::Dot(theme::topic_color(&tag.name));
                 let topic = SearchFilter::Tag(tag.name.clone());
-                let label = format!("#{}", tag.name);
-                self.topic_row(id, lead, label, Some(tag.count), topic, cx)
+                self.topic_row(id, lead, tag.name.clone(), Some(tag.count), topic, cx)
             }),
         )
     }

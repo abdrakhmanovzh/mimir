@@ -8,6 +8,7 @@ use mimir_protocol::PluginInfo;
 use super::form::{button, frame};
 use super::launcher::Launcher;
 use super::results::{banner, centered, pill};
+use super::scrollbar;
 use super::theme;
 use crate::garden::{CLASSIFIER_PLUGIN, GARDENER_PLUGIN};
 use crate::recall::Loadable;
@@ -22,13 +23,14 @@ pub fn render(
         Loadable::Empty | Loadable::Loading => centered("Loading..."),
         Loadable::Failed(error) => div().child(banner(theme::DANGER, error.clone().into())),
         Loadable::Ready(plugins) if plugins.is_empty() => centered("No plugins installed"),
-        Loadable::Ready(plugins) => div().flex().flex_col().flex_1().min_h_0().child(
+        Loadable::Ready(plugins) => scrollbar::overlay(
             div()
                 .id("plugins")
                 .flex()
                 .flex_col()
                 .gap_1()
-                .size_full()
+                .flex_1()
+                .min_h_0()
                 .overflow_y_scroll()
                 .track_scroll(scroll)
                 .children(
@@ -37,6 +39,7 @@ pub fn render(
                         .enumerate()
                         .map(|(index, plugin)| row(index, plugin, cx)),
                 ),
+            scrollbar::vertical("plugins-scrollbar", scroll),
         ),
     };
     frame(

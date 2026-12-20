@@ -7,6 +7,7 @@ use gpui::{
 
 use super::launcher::Launcher;
 use super::results::{centered, pill};
+use super::scrollbar;
 use super::theme;
 use crate::palette::{PaletteEntry, PaletteState};
 
@@ -52,7 +53,10 @@ pub fn render(
                 .collect::<Vec<_>>()
         },
     );
-    pane.child(rows.track_scroll(scroll).flex_1().py_2())
+    pane.child(scrollbar::overlay(
+        rows.track_scroll(scroll).flex_1().py_2(),
+        scrollbar::for_list("commands-scrollbar", scroll),
+    ))
 }
 
 fn row(entry: &PaletteEntry, is_selected: bool) -> Div {
