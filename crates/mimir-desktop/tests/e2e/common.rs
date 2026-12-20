@@ -239,26 +239,29 @@ impl LiveServer {
     }
 
     pub async fn enrich(&self, item_id: &str, title: &str, auto_tags: &[&str]) -> ItemSummary {
+        self.record_enrichment(EnrichmentInput {
+            item_id: item_id.to_string(),
+            plugin_id: "classifier".to_string(),
+            stage: JobStage::Classify,
+            detected_kind: None,
+            title: Some(title.to_string()),
+            summary: None,
+            extracted_text: None,
+            category: None,
+            auto_tags: auto_tags.iter().map(|tag| (*tag).to_string()).collect(),
+            confidence: None,
+            data: Value::Null,
+            error: None,
+            updated_at: 1,
+        })
+        .await
+    }
+
+    pub async fn record_enrichment(&self, enrichment: EnrichmentInput) -> ItemSummary {
         let items = &self.state.items;
-        items
-            .upsert_enrichment(EnrichmentInput {
-                item_id: item_id.to_string(),
-                plugin_id: "classifier".to_string(),
-                stage: JobStage::Classify,
-                detected_kind: None,
-                title: Some(title.to_string()),
-                summary: None,
-                extracted_text: None,
-                category: None,
-                auto_tags: auto_tags.iter().map(|tag| (*tag).to_string()).collect(),
-                confidence: None,
-                data: Value::Null,
-                error: None,
-                updated_at: 1,
-            })
-            .await
-            .unwrap();
-        items.recompute_resolved(item_id, &[], 1).await.unwrap()
+        let item_id = enrichment.item_id.clone();
+        items.upsert_enrichment(enrichment).await.unwrap();
+        items.recompute_resolved(&item_id, &[], 1).await.unwrap()
     }
 
     pub async fn create_image(&self, shade: u8) -> ItemDetail {

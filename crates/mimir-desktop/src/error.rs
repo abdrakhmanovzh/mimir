@@ -39,6 +39,8 @@ pub enum DesktopError {
     GardenerUnavailable,
     #[error("{0}")]
     Rejected(String),
+    #[error("failed to write the answer as JSON: {0}")]
+    Json(#[from] serde_json::Error),
     #[error("{0}")]
     Capture(String),
     #[error("{0} cannot be copied as a PNG image")]

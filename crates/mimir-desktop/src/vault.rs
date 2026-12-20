@@ -1,16 +1,21 @@
-use mimir_client_sdk::{ClientResult, ListItemsParams, MimirClient};
+use mimir_client_sdk::{ClientError, ClientResult, ListItemsParams, MimirClient};
 use mimir_protocol::{
-    CollectionKind, CollectionSummary, CreateCollectionRequest, ItemSummary, PluginInfo,
-    UpdateCollectionRequest, Visibility,
+    BlobSummary, CollectionKind, CollectionSummary, CreateCollectionRequest, EnrichmentRecord,
+    ItemDetail, ItemSummary, PluginInfo, UpdateCollectionRequest, Visibility,
 };
+use serde::Serialize;
 
-use crate::cli::{CollectionCommand, TrashCommand, VaultCommand, VaultOptions};
+use crate::cli::{CollectionCommand, ItemCommand, TrashCommand, VaultCommand, VaultOptions};
 use crate::connection::ServerConnection;
 use crate::error::{DesktopError, DesktopResult};
-use crate::presentation::{present, single_line, title, truncate_chars};
+use crate::presentation::{
+    byte_size, clamp_text, domain, present, single_line, tags, title, truncate_chars,
+};
 use crate::profile::ProfileStore;
 
 const MAX_CELL_CHARS: usize = 80;
+const LABEL_WIDTH: usize = 16;
+const INDENT: &str = "  ";
 const TRASH_PAGE_SIZE: u32 = 200;
 
 pub async fn run_vault_command(options: VaultOptions) -> DesktopResult<String> {
@@ -29,6 +34,7 @@ pub async fn run_vault_command(options: VaultOptions) -> DesktopResult<String> {
 async fn run(client: &MimirClient, command: VaultCommand) -> DesktopResult<String> {
     match command {
         VaultCommand::Collection(command) => run_collection_command(client, command).await,
+        VaultCommand::Item(command) => run_item_command(client, command).await,
         VaultCommand::Trash(command) => run_trash_command(client, command).await,
         VaultCommand::Plugins => Ok(plugin_table(&client.list_plugins().await?)),
     }
@@ -137,6 +143,99 @@ async fn find_manual_collection(
     }
 }
 
+async fn run_item_command(client: &MimirClient, command: ItemCommand) -> DesktopResult<String> {
+    match command {
+        ItemCommand::List {
+            query,
+            collection,
+            limit,
+            json,
+        } => {
+            let is_filtered = query.is_some() || collection.is_some();
+            let mut params = ListItemsParams::new().with_limit(limit);
+            if let Some(query) = query {
+                params = params.with_query(query);
+            }
+            if let Some(collection) = collection {
+                params = params.with_collection(find_collection(client, &collection).await?.id);
+            }
+            let items = client.list_items(&params).await?.items;
+            if json {
+                to_json(&items)
+            } else {
+                Ok(item_table(&items, is_filtered))
+            }
+        }
+        ItemCommand::Show { id, json } => {
+            let detail = client
+                .get_item(&id)
+                .await
+                .map_err(|err| item_error(err, &id))?;
+            if json {
+                to_json(&detail)
+            } else {
+                Ok(item_report(&detail))
+            }
+        }
+        ItemCommand::Reprocess {
+            id,
+            plugin_id,
+            json,
+        } => {
+            if let Some(plugin_id) = &plugin_id {
+                ensure_enabled(client, plugin_id).await?;
+            }
+            let item = client
+                .reprocess_item(&id, plugin_id.as_deref())
+                .await
+                .map_err(|err| item_error(err, &id))?;
+            match (json, plugin_id) {
+                (true, _) => to_json(&item),
+                (false, Some(plugin_id)) => {
+                    Ok(format!("Queued {id} for reprocessing by {plugin_id}"))
+                }
+                (false, None) => Ok(format!("Queued {id} for reprocessing")),
+            }
+        }
+        ItemCommand::Delete(id) => {
+            client
+                .delete_item(&id)
+                .await
+                .map_err(|err| item_error(err, &id))?;
+            Ok(format!(
+                "Moved {id} to trash; run `mimir trash restore {id}` to undo"
+            ))
+        }
+    }
+}
+
+async fn ensure_enabled(client: &MimirClient, plugin_id: &str) -> DesktopResult<()> {
+    let plugins = client.list_plugins().await?;
+    if plugins
+        .iter()
+        .any(|plugin| plugin.enabled && plugin.id == plugin_id)
+    {
+        return Ok(());
+    }
+    Err(DesktopError::Rejected(format!(
+        "plugin {plugin_id} is not enabled on this server; run `mimir plugins` to see them"
+    )))
+}
+
+fn item_error(err: ClientError, id: &str) -> DesktopError {
+    if err.is_not_found() {
+        DesktopError::Rejected(format!(
+            "item {id} was not found; run `mimir item list` to see items"
+        ))
+    } else {
+        err.into()
+    }
+}
+
+fn to_json(value: &impl Serialize) -> DesktopResult<String> {
+    Ok(serde_json::to_string_pretty(value)?)
+}
+
 async fn run_trash_command(client: &MimirClient, command: TrashCommand) -> DesktopResult<String> {
     match command {
         TrashCommand::List => Ok(trash_table(&deleted_items(client).await?)),
@@ -214,6 +313,142 @@ fn trash_table(items: &[ItemSummary]) -> String {
             .unwrap_or_default();
         [cell(&item.id), cell(&item.resolved_kind), title, source]
     }))
+}
+
+fn item_table(items: &[ItemSummary], is_filtered: bool) -> String {
+    if items.is_empty() {
+        let empty = if is_filtered {
+            "No matching items"
+        } else {
+            "Your vault is empty"
+        };
+        return empty.to_string();
+    }
+    table(items.iter().map(|item| {
+        let labels = hashtags(tags(item).iter().map(|tag| tag.name));
+        let context = if labels.is_empty() {
+            domain(item).unwrap_or_default()
+        } else {
+            labels
+        };
+        [
+            cell(&item.id),
+            cell(&item.resolved_kind),
+            cell(item.status.as_str()),
+            cell(&title(item)),
+            cell(&context),
+        ]
+    }))
+}
+
+fn item_report(detail: &ItemDetail) -> String {
+    let item = &detail.summary;
+    let (auto, chosen): (Vec<_>, Vec<_>) = tags(item).into_iter().partition(|tag| tag.is_auto);
+    let category = present(item.user_category.as_deref()).or(item.resolved_category.as_deref());
+    let mut lines = Vec::new();
+    for (label, value) in [
+        ("ID", Some(item.id.clone())),
+        ("Status", Some(item.status.as_str().to_string())),
+        ("Kind", Some(item.resolved_kind.clone())),
+        ("Category", category.map(str::to_string)),
+        ("Title", Some(title(item))),
+        ("URL", item.source_url.clone()),
+        ("Tags", Some(hashtags(chosen.iter().map(|tag| tag.name)))),
+        ("Auto tags", Some(hashtags(auto.iter().map(|tag| tag.name)))),
+        ("Removed tags", Some(hashtags(item.removed_tags.iter()))),
+        ("Note", item.user_note.clone()),
+        ("Summary", item.resolved_summary.clone()),
+        ("Raw text", item.raw_text.clone()),
+    ] {
+        field(&mut lines, "", label, value.as_deref());
+    }
+    if !detail.blobs.is_empty() {
+        lines.extend([String::new(), "Blobs".to_string()]);
+        lines.extend(
+            blob_table(&detail.blobs)
+                .lines()
+                .map(|row| format!("{INDENT}{row}")),
+        );
+    }
+    if !detail.enrichments.is_empty() {
+        lines.extend([String::new(), "Enrichments".to_string()]);
+        for enrichment in &detail.enrichments {
+            enrichment_report(&mut lines, enrichment);
+        }
+    }
+    lines.join("\n")
+}
+
+fn blob_table(blobs: &[BlobSummary]) -> String {
+    table(blobs.iter().map(|blob| {
+        let dimensions = blob
+            .width
+            .zip(blob.height)
+            .map_or_else(String::new, |(width, height)| format!("{width}x{height}"));
+        let size = usize::try_from(blob.byte_size).unwrap_or(usize::MAX);
+        [
+            cell(&blob.id),
+            cell(blob.role.as_str()),
+            cell(&blob.mime_type),
+            dimensions,
+            byte_size(size),
+            cell(blob.filename.as_deref().unwrap_or_default()),
+        ]
+    }))
+}
+
+fn enrichment_report(lines: &mut Vec<String>, enrichment: &EnrichmentRecord) {
+    lines.push(format!(
+        "{INDENT}{} ({})",
+        cell(&enrichment.plugin_id),
+        enrichment.stage.as_str()
+    ));
+    let indent = INDENT.repeat(2);
+    let extracted = enrichment.extracted_text.clone().map(|mut text| {
+        clamp_text(&mut text);
+        text
+    });
+    for (label, value) in [
+        ("Kind", enrichment.detected_kind.clone()),
+        ("Title", enrichment.title.clone()),
+        ("Category", enrichment.category.clone()),
+        ("Auto tags", Some(hashtags(enrichment.auto_tags.iter()))),
+        (
+            "Confidence",
+            enrichment.confidence.map(|value| format!("{value:.2}")),
+        ),
+        ("Error", enrichment.error.clone()),
+        ("Extracted text", extracted),
+    ] {
+        field(lines, &indent, label, value.as_deref());
+    }
+}
+
+fn field(lines: &mut Vec<String>, indent: &str, label: &str, value: Option<&str>) {
+    let Some(value) = present(value) else {
+        return;
+    };
+    for (index, line) in value.lines().enumerate() {
+        let label = if index == 0 { label } else { "" };
+        let line = printable(line);
+        let row = format!("{indent}{label:<LABEL_WIDTH$}{line}");
+        lines.push(row.trim_end().to_string());
+    }
+}
+
+fn printable(line: &str) -> String {
+    line.chars()
+        .map(|c| if c == '\t' { ' ' } else { c })
+        .filter(|c| !c.is_control())
+        .collect()
+}
+
+fn hashtags(names: impl IntoIterator<Item = impl AsRef<str>>) -> String {
+    let names: Vec<_> = names
+        .into_iter()
+        .map(|name| format!("#{}", name.as_ref()))
+        .collect();
+    names.join(" ")
 }
 
 fn plugin_table(plugins: &[PluginInfo]) -> String {

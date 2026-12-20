@@ -18,6 +18,7 @@ Commands:
   ai                 Set up the System 1 classifier on the local server
   garden             Let a System 2 model improve your tags and collections
   collection         Create collections and choose what is in them
+  item               List, search, inspect, reprocess, or delete items
   trash              Restore deleted items or remove them for good
   plugins            List the plugins of the server
 
@@ -90,6 +91,18 @@ Collection commands (<collection> is an ID or a name):
   collection remove <collection> <item-id>
                                  Take an item out of a collection (alias: rm-item)
 
+Item commands:
+  item list [query]              List items, newest first (aliases: ls, search)
+  item show <item-id>            Show an item with its blobs and enrichments (alias: get)
+  item reprocess <item-id>       Run the plugins on an item again
+  item delete <item-id>          Move an item to the trash (alias: rm)
+
+Item settings:
+  --collection <collection>      Only list items in this collection (item list)
+  --limit <1..200>               How many items to list (item list), default 20
+  --plugin <plugin-id>           Run only this plugin again (item reprocess)
+  --json                         Print JSON instead (item list, show, reprocess)
+
 Trash commands:
   trash list                     List deleted items, most recently deleted first (alias: ls)
   trash restore <item-id>        Put a deleted item back
@@ -157,6 +170,11 @@ const GARDEN_SETTING_FLAGS: [&str; 11] = [
 
 const VAULT_FLAGS: [&str; 2] = ["--config", "--profile"];
 const COLLECTION_CREATE_FLAGS: [&str; 3] = ["--config", "--profile", "--smart"];
+const ITEM_LIST_FLAGS: [&str; 5] = ["--config", "--profile", "--collection", "--limit", "--json"];
+const ITEM_SHOW_FLAGS: [&str; 3] = ["--config", "--profile", "--json"];
+const ITEM_REPROCESS_FLAGS: [&str; 4] = ["--config", "--profile", "--plugin", "--json"];
+const DEFAULT_ITEM_LIMIT: u32 = 20;
+const MAX_ITEM_LIMIT: u32 = 200;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Action {
@@ -333,8 +351,29 @@ pub enum TrashCommand {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ItemCommand {
+    List {
+        query: Option<String>,
+        collection: Option<String>,
+        limit: u32,
+        json: bool,
+    },
+    Show {
+        id: String,
+        json: bool,
+    },
+    Reprocess {
+        id: String,
+        plugin_id: Option<String>,
+        json: bool,
+    },
+    Delete(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VaultCommand {
     Collection(CollectionCommand),
+    Item(ItemCommand),
     Trash(TrashCommand),
     Plugins,
 }
@@ -364,6 +403,14 @@ struct GardenArguments {
 }
 
 #[derive(Default)]
+struct ItemArguments {
+    collection: Option<String>,
+    limit: Option<u32>,
+    plugin_id: Option<String>,
+    json: bool,
+}
+
+#[derive(Default)]
 struct Arguments {
     words: Vec<String>,
     flags: Vec<String>,
@@ -380,6 +427,7 @@ struct Arguments {
     ai: AiChange,
     garden: GardenArguments,
     smart_query: Option<String>,
+    item: ItemArguments,
 }
 
 pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Invocation, String> {
@@ -424,7 +472,12 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Invocation, 
             let rest = rest.to_vec();
             parsed.into_garden_options(&rest).map(Invocation::Garden)
         }
-        Some((command, rest)) if matches!(command.as_str(), "collection" | "trash" | "plugins") => {
+        Some((command, rest))
+            if matches!(
+                command.as_str(),
+                "collection" | "item" | "trash" | "plugins"
+            ) =>
+        {
             let (command, rest) = (command.clone(), rest.to_vec());
             parsed
                 .into_vault_options(&command, &rest)
@@ -444,6 +497,7 @@ impl Arguments {
             "--note" => self.has_note = true,
             "--apply" => self.garden.applies = true,
             "--reprocess" => self.garden.reprocesses = true,
+            "--json" => self.item.json = true,
             "--enable" => self.set_enabled(true)?,
             "--disable" => self.set_enabled(false)?,
             "--api-key-stdin" => self.set_api_key(ApiKeySource::Stdin)?,
@@ -462,6 +516,8 @@ impl Arguments {
             AI_SETTING_FLAGS.as_slice(),
             GARDEN_SETTING_FLAGS.as_slice(),
             COLLECTION_CREATE_FLAGS.as_slice(),
+            ITEM_LIST_FLAGS.as_slice(),
+            ITEM_REPROCESS_FLAGS.as_slice(),
         ]
         .iter()
         .any(|flags| flags.contains(&flag));
@@ -474,6 +530,18 @@ impl Arguments {
             "--profile" => self.profile = Some(value),
             "--socket" => self.socket = Some(value.into()),
             "--smart" => self.smart_query = Some(value),
+            "--collection" => self.item.collection = Some(value),
+            "--plugin" => self.item.plugin_id = Some(value),
+            "--limit" => {
+                let limit = value
+                    .parse()
+                    .ok()
+                    .filter(|limit| (1..=MAX_ITEM_LIMIT).contains(limit))
+                    .ok_or_else(|| {
+                        format!("{value:?} is not a number from 1 to {MAX_ITEM_LIMIT}, e.g. 50")
+                    })?;
+                self.item.limit = Some(limit);
+            }
             "--url" => self.url = Some(value),
             "--token" => self.set_auth(AuthSource::Given(RemoteAuth::Bearer { token: value }))?,
             "--token-env" => {
@@ -741,14 +809,16 @@ impl Arguments {
 
     fn into_vault_options(self, command: &str, words: &[String]) -> Result<VaultOptions, String> {
         let words: Vec<_> = words.iter().map(String::as_str).collect();
-        let is_create = command == "collection" && words.first() == Some(&"create");
-        self.allow_flags(if is_create {
-            &COLLECTION_CREATE_FLAGS
-        } else {
-            &VAULT_FLAGS
+        self.allow_flags(match (command, words.first()) {
+            ("collection", Some(&"create")) => &COLLECTION_CREATE_FLAGS,
+            ("item", Some(&("list" | "ls" | "search"))) => &ITEM_LIST_FLAGS,
+            ("item", Some(&("show" | "get"))) => &ITEM_SHOW_FLAGS,
+            ("item", Some(&"reprocess")) => &ITEM_REPROCESS_FLAGS,
+            _ => &VAULT_FLAGS,
         })?;
         let command = match command {
             "collection" => VaultCommand::Collection(collection_command(&words, self.smart_query)?),
+            "item" => VaultCommand::Item(item_command(&words, self.item)?),
             "trash" => VaultCommand::Trash(trash_command(&words)?),
             _ => match words.as_slice() {
                 [] | ["list" | "ls"] => VaultCommand::Plugins,
@@ -843,6 +913,44 @@ fn collection_command(words: &[&str], query: Option<String>) -> Result<Collectio
                     .to_string(),
             );
         }
+    })
+}
+
+fn item_command(words: &[&str], settings: ItemArguments) -> Result<ItemCommand, String> {
+    let ItemArguments {
+        collection,
+        limit,
+        plugin_id,
+        json,
+    } = settings;
+    Ok(match *words {
+        ["list" | "ls" | "search", ref query @ ..] => {
+            let query = query.join(" ").trim().to_string();
+            ItemCommand::List {
+                query: (!query.is_empty()).then_some(query),
+                collection,
+                limit: limit.unwrap_or(DEFAULT_ITEM_LIMIT),
+                json,
+            }
+        }
+        ["show" | "get", id] => ItemCommand::Show {
+            id: id.to_string(),
+            json,
+        },
+        ["reprocess", id] => ItemCommand::Reprocess {
+            id: id.to_string(),
+            plugin_id,
+            json,
+        },
+        ["delete" | "rm", id] => ItemCommand::Delete(id.to_string()),
+        [command @ ("show" | "get" | "reprocess" | "delete" | "rm")] => {
+            return Err(format!("item {command} needs an item ID"));
+        }
+        ["show" | "get" | "reprocess" | "delete" | "rm", .., extra] => {
+            return Err(format!("unexpected argument: {extra}"));
+        }
+        [other, ..] => return Err(format!("unknown item command: {other}")),
+        [] => return Err("item needs a command: list, show, reprocess, or delete".to_string()),
     })
 }
 
@@ -1222,16 +1330,68 @@ mod tests {
             ("plugins list", VaultCommand::Plugins),
         ];
         for (line, command) in cases {
-            let expected = VaultOptions {
-                command,
-                config: Some("/d.toml".into()),
-                profile: Some("vps".into()),
-            };
-            assert_eq!(
-                parse(&format!("--config /d.toml {line} --profile=vps")),
-                Ok(Invocation::Vault(expected)),
-                "{line:?}"
-            );
+            assert_eq!(parse_vault(line), command, "{line:?}");
+        }
+    }
+
+    fn parse_vault(line: &str) -> VaultCommand {
+        let parsed = parse(&format!("--config /d.toml {line} --profile=vps"));
+        let Ok(Invocation::Vault(options)) = parsed else {
+            panic!("{line:?}: {parsed:?}");
+        };
+        assert_eq!(options.config, Some("/d.toml".into()), "{line:?}");
+        assert_eq!(options.profile, Some("vps".into()), "{line:?}");
+        options.command
+    }
+
+    #[test]
+    fn item_commands_accept_aliases_and_their_settings() {
+        let list = |query: Option<&str>, collection: Option<&str>, limit, json| {
+            VaultCommand::Item(ItemCommand::List {
+                query: query.map(str::to_string),
+                collection: collection.map(str::to_string),
+                limit,
+                json,
+            })
+        };
+        let show = |json| {
+            VaultCommand::Item(ItemCommand::Show {
+                id: "item-1".into(),
+                json,
+            })
+        };
+        let reprocess = |plugin_id: Option<&str>, json| {
+            VaultCommand::Item(ItemCommand::Reprocess {
+                id: "item-1".into(),
+                plugin_id: plugin_id.map(str::to_string),
+                json,
+            })
+        };
+        let cases = [
+            ("item list", list(None, None, 20, false)),
+            ("item ls --limit 200", list(None, None, 200, false)),
+            (
+                "item search tag:rust kind:article --collection=Kitchen --limit=5 --json",
+                list(Some("tag:rust kind:article"), Some("Kitchen"), 5, true),
+            ),
+            ("item show item-1", show(false)),
+            ("item get item-1 --json", show(true)),
+            ("item reprocess item-1", reprocess(None, false)),
+            (
+                "item reprocess item-1 --plugin extractor-web --json",
+                reprocess(Some("extractor-web"), true),
+            ),
+            (
+                "item delete item-1",
+                VaultCommand::Item(ItemCommand::Delete("item-1".into())),
+            ),
+            (
+                "item rm item-1",
+                VaultCommand::Item(ItemCommand::Delete("item-1".into())),
+            ),
+        ];
+        for (line, command) in cases {
+            assert_eq!(parse_vault(line), command, "{line:?}");
         }
     }
 
@@ -1332,6 +1492,36 @@ mod tests {
             "trash purge a --smart tag:rust",
             "plugins nope",
             "plugins --apply",
+        ] {
+            assert!(parse(line).is_err(), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_incomplete_or_misplaced_item_input() {
+        for line in [
+            "plugins --json",
+            "item",
+            "item nope",
+            "item show",
+            "item get a b",
+            "item reprocess",
+            "item delete",
+            "item rm a b",
+            "item list --limit",
+            "item list --limit 0",
+            "item list --limit 201",
+            "item list --limit ten",
+            "item list --limit -1",
+            "item list --json=yes",
+            "item list --collection",
+            "item list --plugin p",
+            "item show a --limit 5",
+            "item show a --collection c",
+            "item reprocess a --plugin",
+            "item reprocess a --limit 5",
+            "item delete a --json",
+            "collection list --json",
         ] {
             assert!(parse(line).is_err(), "{line:?}");
         }
