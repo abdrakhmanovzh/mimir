@@ -126,10 +126,9 @@ impl Page {
         match self {
             Self::Browse | Self::Capture(_) => Route::Browse,
             Self::Trash => Route::Trash,
-            Self::Garden(_) => Route::Garden,
             Self::Classifier(_) => Route::Settings(SettingsSection::Classifier),
             Self::Profiles(_) | Self::ProfileForm(_) => Route::Settings(SettingsSection::Profiles),
-            Self::Gardener(_) => Route::Settings(SettingsSection::Gardener),
+            Self::Garden(_) | Self::Gardener(_) => Route::Settings(SettingsSection::Gardener),
         }
     }
 
@@ -138,10 +137,11 @@ impl Page {
             Self::Browse => "",
             Self::Capture(_) => "Capture",
             Self::Trash => "Trash",
-            Self::Garden(_) => "Garden",
-            Self::Classifier(_) | Self::Profiles(_) | Self::ProfileForm(_) | Self::Gardener(_) => {
-                "Settings"
-            }
+            Self::Garden(_)
+            | Self::Classifier(_)
+            | Self::Profiles(_)
+            | Self::ProfileForm(_)
+            | Self::Gardener(_) => "Settings",
         }
     }
 }
@@ -349,6 +349,7 @@ impl Launcher {
             CommandEffect::Window(command) => self.window_requests.send(command),
             CommandEffect::Recall(command) => self.recall.send(command),
             CommandEffect::Navigate(route) => self.navigate(route, cx),
+            CommandEffect::OpenGardener => self.open_garden(cx),
             CommandEffect::Capture(seed) => self.begin_capture(seed, false, cx),
         }
     }
@@ -390,6 +391,7 @@ impl Launcher {
         self.page_serial += 1;
         self.refocus = Some(Refocus::Page);
         self.resets_on_open = false;
+        self.panes.close_detail();
         self.inspector.is_enlarged = false;
         cx.notify();
     }
@@ -403,7 +405,6 @@ impl Launcher {
                 self.recall.send(RecallCommand::LoadTrash);
                 self.set_page(Page::Trash, cx);
             }
-            Route::Garden => self.open_garden(cx),
             Route::Settings(SettingsSection::Classifier) => self.open_ai_form(cx),
             Route::Settings(SettingsSection::Profiles) => self.pick_profile(cx),
             Route::Settings(SettingsSection::Gardener) => self.open_gardener_settings(cx),
@@ -414,9 +415,16 @@ impl Launcher {
         if matches!(self.page, Page::Capture(_)) {
             return;
         }
-        let is_shown = self.page.route() == route
-            || (route == Route::Garden && matches!(self.page, Page::Gardener(_)));
+        let is_shown = self.page.route() == route;
         self.navigate(if is_shown { Route::Browse } else { route }, cx);
+    }
+
+    fn toggle_gardener(&mut self, cx: &mut Context<Self>) {
+        match self.page {
+            Page::Capture(_) => {}
+            Page::Garden(_) | Page::Gardener(_) => self.navigate(Route::Browse, cx),
+            _ => self.open_garden(cx),
+        }
     }
 
     fn close_window(&mut self) {
@@ -431,6 +439,7 @@ impl Launcher {
             && state.selected_item().map(|item| &*item.id) == self.inspector.item_id();
         if is_new_session {
             self.has_stale_images = true;
+            self.panes.close_detail();
             self.set_search("", cx);
             if matches!(self.page, Page::Trash) {
                 self.recall.send(RecallCommand::LoadTrash);
@@ -617,24 +626,31 @@ impl Launcher {
         cx.notify();
     }
 
-    fn shows_inspector(&self, cx: &App) -> bool {
-        matches!(self.page, Page::Browse)
-            && !self.shows_commands(cx)
+    fn shows_items(&self, cx: &App) -> bool {
+        matches!(self.page, Page::Browse) && !self.shows_commands(cx)
+    }
+
+    fn covers_list(&self, cx: &App) -> bool {
+        self.panes.is_narrow_detail_open
+            && self.shows_items(cx)
             && self.inspector.item_id().is_some()
-            && self
-                .panes
-                .is_inspector_open
-                .unwrap_or(self.panes.layout == Layout::Wide)
+    }
+
+    fn render_detail(&self, window: &Window, cx: &Context<Self>) -> Div {
+        self.inspector
+            .render(&self.state, &self.fonts.mono, self.panes.layout, window, cx)
     }
 
     fn render_page(&self, window: &Window, cx: &Context<Self>) -> Div {
-        let density = Density::of(window, self.panes, self.shows_inspector(cx));
         match &self.page {
             Page::Browse if self.shows_commands(cx) => {
                 commands::render(&self.palette_state, &self.commands_scroll, cx)
             }
-            Page::Browse => results::render(&self.state, density, &self.list_scroll, cx),
-            Page::Trash => trash::render(&self.state.trash, density, &self.trash_scroll, cx),
+            Page::Browse => results::render(&self.state, self.panes.layout, &self.list_scroll, cx),
+            Page::Trash => {
+                let density = Density::of(window, self.panes);
+                trash::render(&self.state.trash, density, &self.trash_scroll, cx)
+            }
             Page::Capture(form) => form.render(window, cx),
             Page::Garden(review) => review.render(cx),
             Page::Classifier(form) => form.render(window, cx),
@@ -657,24 +673,12 @@ impl Launcher {
     }
 
     fn render_workspace(&self, window: &Window, cx: &Context<Self>) -> Div {
-        let shows_inspector = self.shows_inspector(cx);
-        let inspector = shows_inspector
-            .then(|| {
-                self.inspector
-                    .render(&self.state, &self.fonts.mono, self.panes.layout, window, cx)
-            })
-            .flatten();
         let workspace = div().flex().flex_1().min_h_0();
-        if self.panes.is_narrow()
-            && let Some(inspector) = inspector
-        {
-            return workspace.child(inspector);
+        if self.covers_list(cx) {
+            return workspace.child(self.render_detail(window, cx));
         }
 
-        let can_toggle = matches!(self.page, Page::Browse)
-            && !self.shows_commands(cx)
-            && !self.panes.is_narrow()
-            && self.inspector.item_id().is_some();
+        let is_split = !self.panes.is_narrow() && self.shows_items(cx);
         let top_bar = TopBar {
             state: &self.state,
             route: self.page.route(),
@@ -682,7 +686,6 @@ impl Launcher {
             search: matches!(self.page, Page::Browse).then_some(&self.search),
             layout: self.panes.layout,
             can_capture: !matches!(self.page, Page::Capture(_)),
-            is_inspector_open: can_toggle.then_some(shows_inspector),
         };
         let is_compact = self.panes.has_compact_rail();
         workspace
@@ -696,18 +699,11 @@ impl Launcher {
                     .child(top_bar.render(cx))
                     .child(
                         div()
-                            .relative()
                             .flex()
                             .flex_1()
                             .min_h_0()
                             .child(self.render_page(window, cx))
-                            .children(inspector.map(|inspector| {
-                                if self.panes.layout == Layout::Wide {
-                                    inspector
-                                } else {
-                                    inspector.absolute().top_0().right_0().occlude()
-                                }
-                            })),
+                            .children(is_split.then(|| self.render_detail(window, cx))),
                     ),
             )
             .children(self.panes.is_drawer_open().then(|| self.render_drawer(cx)))
@@ -726,7 +722,8 @@ impl Launcher {
     }
 
     fn sync_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.panes.resize(Layout::of(window));
+        let is_editing = self.inspector.has_focus(window, cx);
+        self.panes.resize(Layout::of(window), is_editing);
         if mem::take(&mut self.has_stale_images) {
             self.images.clear(window, cx);
         }
@@ -737,7 +734,7 @@ impl Launcher {
         if let Some(image) = image {
             self.images.retain(image, window, cx);
         }
-        let hides_search = self.panes.is_narrow() && self.shows_inspector(cx);
+        let hides_search = self.covers_list(cx);
         let target = match self.refocus.take() {
             Some(Refocus::Page) if !hides_search => self.focus_handle(cx),
             _ if hides_search && !self.inspector.has_focus(window, cx) => self.focus.clone(),
@@ -832,7 +829,7 @@ impl Render for Launcher {
                 this.toggle_route(Route::Settings(SettingsSection::Classifier), cx);
             }))
             .on_action(cx.listener(|this, _: &OpenGardener, _, cx| {
-                this.toggle_route(Route::Garden, cx);
+                this.toggle_gardener(cx);
             }))
             .on_action(cx.listener(Self::confirm_and_run))
             .on_action(cx.listener(|this, _: &ToggleSuggestion, _, cx| {

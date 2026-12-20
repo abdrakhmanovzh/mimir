@@ -9,8 +9,6 @@ const MARK_DIAMOND: &str = "icons/mimir-mark-diamond.svg";
 pub const ALL: &str = "icons/all.svg";
 pub const CLOSE: &str = "icons/close.svg";
 pub const COLLECTION: &str = "icons/collection.svg";
-pub const GARDEN: &str = "icons/garden.svg";
-pub const INSPECTOR: &str = "icons/inspector.svg";
 pub const PLUS: &str = "icons/plus.svg";
 pub const RAIL: &str = "icons/rail.svg";
 pub const SEARCH: &str = "icons/search.svg";
@@ -43,7 +41,7 @@ macro_rules! strokes {
     };
 }
 
-const ICONS: [(&str, &[u8]); 21] = [
+const ICONS: [(&str, &[u8]); 19] = [
     (
         MARK,
         strokes!(
@@ -61,8 +59,6 @@ const ICONS: [(&str, &[u8]); 21] = [
         COLLECTION,
         strokes!("M12 4L20 9L12 14L4 9ZM4 14L12 19L20 14"),
     ),
-    (GARDEN, strokes!("M12 21V3M12 13L5 5M12 13L19 5")),
-    (INSPECTOR, strokes!("M4 5H20V19H4ZM15 5V19")),
     (PLUS, strokes!("M12 5V19M5 12H19")),
     (RAIL, strokes!("M4 5H20V19H4ZM9 5V19")),
     (SEARCH, strokes!("M10 3L17 10L10 17L3 10ZM13.5 13.5L21 21")),

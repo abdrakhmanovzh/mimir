@@ -2,7 +2,6 @@
 pub enum Route {
     Browse,
     Trash,
-    Garden,
     Settings(SettingsSection),
 }
 

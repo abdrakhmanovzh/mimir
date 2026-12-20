@@ -5,7 +5,7 @@ use super::icons::{self, icon};
 use super::launcher::Launcher;
 use super::rail;
 use super::text_input::TextInput;
-use super::{inspector, theme};
+use super::theme;
 use crate::recall::RecallState;
 use crate::route::{Route, SettingsSection};
 
@@ -34,7 +34,7 @@ impl Layout {
 pub struct Panes {
     pub layout: Layout,
     pub is_rail_toggled: bool,
-    pub is_inspector_open: Option<bool>,
+    pub is_narrow_detail_open: bool,
 }
 
 impl Panes {
@@ -42,7 +42,7 @@ impl Panes {
         Self {
             layout,
             is_rail_toggled: false,
-            is_inspector_open: None,
+            is_narrow_detail_open: false,
         }
     }
 
@@ -58,11 +58,20 @@ impl Panes {
         self.is_narrow() && self.is_rail_toggled
     }
 
-    pub fn resize(&mut self, layout: Layout) {
+    pub fn resize(&mut self, layout: Layout, is_editing: bool) {
         if self.layout != layout {
             self.layout = layout;
             self.is_rail_toggled = false;
+            self.is_narrow_detail_open = self.is_narrow() && is_editing;
         }
+    }
+
+    pub const fn open_detail(&mut self) {
+        self.is_narrow_detail_open = self.is_narrow();
+    }
+
+    pub const fn close_detail(&mut self) {
+        self.is_narrow_detail_open = false;
     }
 
     pub const fn close_drawer(&mut self) {
@@ -77,18 +86,13 @@ pub struct Density {
 }
 
 impl Density {
-    pub fn of(window: &Window, panes: Panes, has_inspector: bool) -> Self {
+    pub fn of(window: &Window, panes: Panes) -> Self {
         let rail = match panes.layout {
             Layout::Narrow => 0.,
             _ if panes.has_compact_rail() => rail::COMPACT_WIDTH,
             _ => rail::WIDTH,
         };
-        let docked = if has_inspector && panes.layout == Layout::Wide {
-            inspector::WIDTH
-        } else {
-            0.
-        };
-        let width = f32::from(window.viewport_size().width) - rail - docked;
+        let width = f32::from(window.viewport_size().width) - rail;
         Self {
             max_tags: match width {
                 width if width >= 640. => 3,
@@ -107,7 +111,6 @@ pub struct TopBar<'a> {
     pub search: Option<&'a Entity<TextInput>>,
     pub layout: Layout,
     pub can_capture: bool,
-    pub is_inspector_open: Option<bool>,
 }
 
 impl TopBar<'_> {
@@ -123,7 +126,7 @@ impl TopBar<'_> {
             .border_color(rgb(theme::BORDER))
             .bg(rgb(theme::SURFACE))
             .child(
-                icon_button("toggle-rail", icons::RAIL, false)
+                icon_button("toggle-rail", icons::RAIL)
                     .on_click(cx.listener(|launcher, _, _, cx| launcher.toggle_rail(cx))),
             );
         let bar = match (self.search, self.route) {
@@ -154,7 +157,7 @@ impl TopBar<'_> {
             theme::TEXT_MUTED
         };
         let capture = if self.layout == Layout::Narrow {
-            icon_button("capture", icons::PLUS, false)
+            icon_button("capture", icons::PLUS)
         } else {
             button("capture", "+ Capture", color)
         };
@@ -163,11 +166,6 @@ impl TopBar<'_> {
                 capture.on_click(cx.listener(|launcher, _, _, _| launcher.request_capture()))
             }),
         )
-        .children(self.is_inspector_open.map(|is_open| {
-            icon_button("toggle-inspector", icons::INSPECTOR, is_open).on_click(
-                cx.listener(|launcher, _, window, cx| launcher.toggle_inspector(window, cx)),
-            )
-        }))
     }
 
     fn render_scope(&self, cx: &Context<Launcher>) -> Option<Div> {
@@ -217,12 +215,7 @@ fn tab(section: SettingsSection, is_active: bool, cx: &Context<Launcher>) -> Sta
         .child(section.label())
 }
 
-fn icon_button(id: &'static str, path: &'static str, is_active: bool) -> Stateful<Div> {
-    let color = if is_active {
-        theme::TEXT
-    } else {
-        theme::TEXT_FAINT
-    };
+fn icon_button(id: &'static str, path: &'static str) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -233,10 +226,10 @@ fn icon_button(id: &'static str, path: &'static str, is_active: bool) -> Statefu
         .rounded(px(theme::RADIUS))
         .cursor_pointer()
         .hover(|button| button.bg(rgb(theme::RAISED)))
-        .child(icon(path, 16., color))
+        .child(icon(path, 16., theme::TEXT_FAINT))
 }
 
-pub fn close_button(id: &'static str) -> Stateful<Div> {
+fn close_button(id: &'static str) -> Stateful<Div> {
     div()
         .id(id)
         .flex()

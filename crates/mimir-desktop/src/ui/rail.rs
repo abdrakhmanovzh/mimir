@@ -163,13 +163,12 @@ impl Rail<'_> {
         })
     }
 
-    fn render_destinations(&self, cx: &Context<Launcher>) -> [Stateful<Div>; 3] {
+    fn render_destinations(&self, cx: &Context<Launcher>) -> [Stateful<Div>; 2] {
         let settings = match self.route {
             Route::Settings(section) => Route::Settings(section),
             _ => Route::Settings(SettingsSection::Classifier),
         };
         [
-            ("Garden", icons::GARDEN, Route::Garden),
             ("Trash", icons::TRASH, Route::Trash),
             ("Settings", icons::SETTINGS, settings),
         ]

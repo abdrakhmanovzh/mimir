@@ -9,11 +9,13 @@ use super::super::text_input::InputEvent;
 use super::{Launcher, Page};
 use crate::error::DesktopResult;
 use crate::garden::{ApplyReport, GardenTarget, apply_proposal};
-use crate::recall::{ConnectionStatus, RecallHandle, Toast, Tone};
+use crate::recall::{ConnectionStatus, RecallCommand, RecallHandle, Toast, Tone};
 use crate::services::ProfileSwitcher;
 
 impl Launcher {
     pub(super) fn open_garden(&mut self, cx: &mut Context<Self>) {
+        self.recall.send(RecallCommand::CancelDelete);
+        self.panes.close_drawer();
         let Some(saved) = self.gardener_settings(cx) else {
             return;
         };
@@ -99,6 +101,10 @@ impl Launcher {
             return;
         };
         if form.is_saving {
+            return;
+        }
+        if runs && form.is_ready_to_run(cx) {
+            self.start_garden_review(cx);
             return;
         }
         cx.notify();

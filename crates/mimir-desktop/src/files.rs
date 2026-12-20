@@ -1,18 +1,32 @@
 use std::path::{Path, PathBuf};
 
+use gpui::ImageFormat;
 use mimir_protocol::{BlobRole, BlobSummary, ItemDetail};
 
 const MAX_FILE_NAME_CHARS: usize = 80;
+const MAX_DIRECT_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
 
 #[must_use]
 pub fn preview_blob_id(detail: &ItemDetail) -> Option<&str> {
-    detail.summary.preview_blob_id.as_deref().or_else(|| {
-        detail
-            .blobs
-            .iter()
-            .find(|blob| blob.mime_type.starts_with("image/"))
-            .map(|blob| blob.id.as_str())
-    })
+    detail
+        .blobs
+        .iter()
+        .find(|blob| blob.role == BlobRole::Original && is_direct_image(blob))
+        .map(|blob| blob.id.as_str())
+        .or(detail.summary.preview_blob_id.as_deref())
+        .or_else(|| {
+            detail
+                .blobs
+                .iter()
+                .find(|blob| blob.mime_type.starts_with("image/"))
+                .map(|blob| blob.id.as_str())
+        })
+}
+
+fn is_direct_image(blob: &BlobSummary) -> bool {
+    let mime = blob.mime_type.split(';').next().unwrap_or_default().trim();
+    blob.byte_size <= MAX_DIRECT_IMAGE_BYTES
+        && ImageFormat::from_mime_type(&mime.to_ascii_lowercase()).is_some()
 }
 
 #[must_use]
@@ -56,7 +70,110 @@ fn safe_name(name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use mimir_protocol::{ItemStatus, ItemSummary, Visibility};
+
     use super::*;
+
+    fn blob(id: &str, role: BlobRole, mime_type: &str, byte_size: u64) -> BlobSummary {
+        BlobSummary {
+            id: id.into(),
+            item_id: "item".into(),
+            role,
+            mime_type: mime_type.into(),
+            byte_size,
+            sha256: String::new(),
+            width: None,
+            height: None,
+            filename: None,
+            created_at: 0,
+        }
+    }
+
+    fn detail(preview_blob_id: Option<&str>, blobs: Vec<BlobSummary>) -> ItemDetail {
+        ItemDetail {
+            summary: ItemSummary {
+                id: "item".into(),
+                owner_id: "local".into(),
+                source_url: None,
+                raw_text: None,
+                user_note: None,
+                user_title: None,
+                user_category: None,
+                user_tags: Vec::new(),
+                removed_tags: Vec::new(),
+                visibility: Visibility::Private,
+                status: ItemStatus::Ready,
+                resolved_kind: "image".into(),
+                resolved_title: None,
+                resolved_summary: None,
+                resolved_category: None,
+                resolved_tags: Vec::new(),
+                preview_blob_id: preview_blob_id.map(str::to_string),
+                created_at: 0,
+                updated_at: 0,
+            },
+            blobs,
+            enrichments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn preview_prefers_full_res_decodable_original_over_thumbnail() {
+        let cases = [
+            (
+                detail(
+                    Some("thumb"),
+                    vec![
+                        blob("thumb", BlobRole::Preview, "image/webp", 5_000),
+                        blob("orig", BlobRole::Original, "image/png", 200_000),
+                    ],
+                ),
+                Some("orig"),
+            ),
+            (
+                detail(
+                    Some("og"),
+                    vec![blob("og", BlobRole::Preview, "image/webp", 12_000)],
+                ),
+                Some("og"),
+            ),
+            (
+                detail(
+                    Some("thumb"),
+                    vec![
+                        blob("orig", BlobRole::Original, "image/heic", 200_000),
+                        blob("thumb", BlobRole::Preview, "image/webp", 8_000),
+                    ],
+                ),
+                Some("thumb"),
+            ),
+            (
+                detail(
+                    Some("thumb"),
+                    vec![
+                        blob(
+                            "orig",
+                            BlobRole::Original,
+                            "image/png",
+                            MAX_DIRECT_IMAGE_BYTES + 1,
+                        ),
+                        blob("thumb", BlobRole::Preview, "image/webp", 8_000),
+                    ],
+                ),
+                Some("thumb"),
+            ),
+            (
+                detail(
+                    None,
+                    vec![blob("doc", BlobRole::Original, "application/pdf", 10_000)],
+                ),
+                None,
+            ),
+        ];
+        for (item, expected) in cases {
+            assert_eq!(preview_blob_id(&item), expected);
+        }
+    }
 
     #[test]
     fn file_names_from_a_server_never_leave_their_folder() {

@@ -44,11 +44,12 @@ These apply to every UI change.
 ## Layout
 
 - The app is a normal resizable, tileable window, not an overlay. Only quick capture with a note uses a small overlay, and only while the window is closed.
-- No modal dialogs. Every view is a route: `Route { Browse, Trash, Garden, Settings(Section) }`.
-- Browse shows items as justified rows or as a list.
+- No modal dialogs. Every view is a route: `Route { Browse, Trash, Settings(Section) }`. The Gardener lives in `Settings → Gardener`, both its form and its review.
+- Browse is an always-visible split: a fixed-width item list beside a detail pane that fills the remaining width. From 720px the detail pane never hides, closes, or slides over the list, and it stays in place when nothing is selected.
+- List rows have two lines: glyph, title, and age, then domain, up to two tags, and status. Detail content is at most 860px wide.
 
 | Width | Layout |
 |---|---|
-| ≥ 1280px | Three docked panes |
-| 720–1279px | Icon rail and slide-over inspector |
-| < 720px | Single column with a bottom bar |
+| ≥ 1280px | Full rail (208px, collapses to 56px), 320px list, wide detail |
+| 720–1279px | Icon rail (56px, expands to 208px), 280px list, wide detail |
+| < 720px | Single column: the list, or the detail with Back. The rail is a drawer on desktop and a bottom bar on mobile |

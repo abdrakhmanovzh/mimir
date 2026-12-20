@@ -8,13 +8,15 @@ use gpui::{
 use mimir_plugin_rt::{PluginPreview, PreviewBlock, PreviewKeyValue, PreviewTone};
 use mimir_protocol::ItemDetail;
 
+use super::canvas::Layout;
 use super::results::{centered, pill};
 use super::theme;
 use crate::presentation;
 use crate::recall::Loadable;
 
 const MAX_DECODED_IMAGES: usize = 8;
-const IMAGE_HEIGHT: f32 = 260.;
+const IMAGE_HEIGHT: f32 = 420.;
+const NARROW_IMAGE_HEIGHT: f32 = 260.;
 const KEY_COLUMN_WIDTH: f32 = 140.;
 
 #[derive(Default)]
@@ -136,14 +138,18 @@ fn code_card(mono: &SharedString) -> Div {
         .text_color(rgb(theme::TEXT))
 }
 
-pub fn image(preview: &Loadable<Arc<Image>>) -> Option<Div> {
+pub fn image(preview: &Loadable<Arc<Image>>, layout: Layout) -> Option<Div> {
+    let height = match layout {
+        Layout::Wide | Layout::Medium => IMAGE_HEIGHT,
+        Layout::Narrow => NARROW_IMAGE_HEIGHT,
+    };
     let message = match preview {
         Loadable::Empty => return None,
-        Loadable::Ready(image) => return Some(thumbnail(image, IMAGE_HEIGHT)),
+        Loadable::Ready(image) => return Some(thumbnail(image, height)),
         Loadable::Loading => "Loading image...".to_string(),
         Loadable::Failed(error) => format!("Image unavailable: {error}"),
     };
-    Some(image_frame(IMAGE_HEIGHT).child(centered(message)))
+    Some(image_frame(height).child(centered(message)))
 }
 
 pub fn thumbnail(image: &Arc<Image>, height: f32) -> Div {
@@ -199,5 +205,12 @@ pub fn body(detail: &ItemDetail, mono: &SharedString) -> Option<Div> {
             .line_height(px(20.))
             .text_color(rgb(theme::TEXT_MUTED))
     };
-    Some(frame.child(text))
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(label_text("Content"))
+            .child(frame.child(text)),
+    )
 }

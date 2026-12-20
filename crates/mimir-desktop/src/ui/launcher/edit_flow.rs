@@ -29,7 +29,7 @@ impl Launcher {
 
     pub(super) fn edit_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.inspector.item_id().is_some() {
-            self.panes.is_inspector_open = Some(true);
+            self.panes.open_detail();
             focus_input(&self.inspector.title, window, cx);
             cx.notify();
         }

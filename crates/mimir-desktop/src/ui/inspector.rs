@@ -4,7 +4,7 @@ use gpui::{
 };
 use mimir_protocol::{BlobSummary, ItemDetail, ItemSummary, SearchFilter, UpdateItemRequest};
 
-use super::canvas::{Layout, close_button};
+use super::canvas::Layout;
 use super::form::button;
 use super::launcher::Launcher;
 use super::preview::{body, contained, image, label_text, plugin_blocks, text_section};
@@ -16,7 +16,7 @@ use crate::files::{attached, file_name};
 use crate::presentation::{self, Tag, headline, present};
 use crate::recall::{Loadable, RecallCommand, RecallState};
 
-pub const WIDTH: f32 = 380.;
+const CONTENT_WIDTH: f32 = 860.;
 const TITLE_ROWS: u8 = 4;
 const NOTE_ROWS: u8 = 2;
 const MAX_NOTE_ROWS: u8 = 24;
@@ -135,15 +135,24 @@ impl Inspector {
         layout: Layout,
         window: &Window,
         cx: &Context<Launcher>,
-    ) -> Option<Div> {
-        let item = self.item.as_deref()?;
+    ) -> Div {
+        let pane = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(rgb(theme::BACKGROUND));
+        let Some(item) = self.item.as_deref() else {
+            return pane;
+        };
         let detail = state.selected_detail();
         let custom = state.custom_preview.as_deref();
-        let content = div()
+        let content = column(layout)
             .flex()
             .flex_col()
             .gap_4()
-            .p_4()
+            .py_5()
             .child(self.render_header(item, layout, cx))
             .child(
                 div()
@@ -163,7 +172,7 @@ impl Inspector {
                     .flat_map(|detail| presentation::enrichment_errors(detail))
                     .map(|error| banner(theme::DANGER, error.into())),
             )
-            .children(render_image(state, cx))
+            .children(render_image(state, layout, cx))
             .child(
                 div()
                     .flex()
@@ -187,65 +196,36 @@ impl Inspector {
                 .children(detail.and_then(|detail| body(detail, mono))),
         };
 
-        let pane = div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .h_full()
-            .bg(rgb(theme::BACKGROUND))
-            .child(
-                div()
-                    .id("inspector")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .child(content),
-            )
-            .child(render_actions(state.pending_delete.is_some(), cx));
-        Some(match layout {
-            Layout::Narrow => pane.w_full(),
-            Layout::Wide | Layout::Medium => pane
-                .w(px(WIDTH))
-                .border_l_1()
-                .border_color(rgb(theme::BORDER)),
-        })
+        pane.child(
+            div()
+                .id("inspector")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .child(content),
+        )
+        .child(render_actions(state.pending_delete.is_some(), layout, cx))
     }
 
     fn render_header(&self, item: &ItemSummary, layout: Layout, cx: &Context<Launcher>) -> Div {
-        let is_narrow = layout == Layout::Narrow;
         div()
             .flex()
             .flex_col()
             .gap_1()
-            .children(is_narrow.then(|| {
+            .children((layout == Layout::Narrow).then(|| {
                 div().flex().pb_2().child(
-                    button("close-inspector", "← Back", theme::TEXT_MUTED).on_click(
-                        cx.listener(|launcher, _, window, cx| launcher.close_inspector(window, cx)),
+                    button("close-detail", "← Back", theme::TEXT_MUTED).on_click(
+                        cx.listener(|launcher, _, window, cx| launcher.close_detail(window, cx)),
                     ),
                 )
             }))
             .child(
                 div()
-                    .flex()
-                    .items_start()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(16.))
-                            .line_height(px(22.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(self.title.clone()),
-                    )
-                    .children((!is_narrow).then(|| {
-                        close_button("close-inspector")
-                            .mt(px(6.))
-                            .on_click(cx.listener(|launcher, _, window, cx| {
-                                launcher.close_inspector(window, cx);
-                            }))
-                    })),
+                    .text_size(px(18.))
+                    .line_height(px(26.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(self.title.clone()),
             )
             .children(item.source_url.clone().map(|url| {
                 div()
@@ -323,6 +303,15 @@ impl Inspector {
     }
 }
 
+fn column(layout: Layout) -> Div {
+    let gutter = if layout == Layout::Narrow { 16. } else { 24. };
+    div()
+        .w_full()
+        .max_w(px(CONTENT_WIDTH))
+        .mx_auto()
+        .px(px(gutter))
+}
+
 fn render_facts(item: &ItemSummary, cx: &Context<Launcher>) -> Div {
     let fact = |id: &'static str, label: String, filter: SearchFilter| {
         pill(theme::TEXT_MUTED, label)
@@ -385,8 +374,8 @@ fn tag_chip(index: usize, tag: Tag<'_>, cx: &Context<Launcher>) -> Stateful<Div>
         )
 }
 
-fn render_image(state: &RecallState, cx: &Context<Launcher>) -> Option<AnyElement> {
-    let image = image(&state.preview)?;
+fn render_image(state: &RecallState, layout: Layout, cx: &Context<Launcher>) -> Option<AnyElement> {
+    let image = image(&state.preview, layout)?;
     if state.preview.ready().is_none() {
         return Some(image.into_any_element());
     }
@@ -447,21 +436,17 @@ fn file_row(index: usize, blob: &BlobSummary, cx: &Context<Launcher>) -> Statefu
         )
 }
 
-fn render_actions(is_deleting: bool, cx: &Context<Launcher>) -> Div {
+fn render_actions(is_deleting: bool, layout: Layout, cx: &Context<Launcher>) -> Div {
     let delete = if is_deleting { "Confirm" } else { "Delete" };
     let action = |id: &'static str, label: &'static str, color: u32, command: RecallCommand| {
         button(id, label, color)
             .on_click(cx.listener(move |launcher, _, _, _| launcher.send(command.clone())))
     };
-    div()
+    let actions = column(layout)
         .flex()
-        .flex_none()
+        .flex_wrap()
         .items_center()
         .gap_2()
-        .px_4()
-        .py_2()
-        .border_t_1()
-        .border_color(rgb(theme::BORDER))
         .child(action("copy", "Copy", theme::TEXT, RecallCommand::Copy))
         .child(action(
             "reprocess",
@@ -475,5 +460,11 @@ fn render_actions(is_deleting: bool, cx: &Context<Launcher>) -> Div {
             delete,
             theme::DANGER,
             RecallCommand::Delete,
-        ))
+        ));
+    div()
+        .flex_none()
+        .py_2()
+        .border_t_1()
+        .border_color(rgb(theme::BORDER))
+        .child(actions)
 }

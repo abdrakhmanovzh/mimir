@@ -31,7 +31,7 @@ impl Launcher {
 
     pub fn open_item(&mut self, id: String, cx: &mut Context<Self>) {
         self.recall.send(RecallCommand::Select(id));
-        self.panes.is_inspector_open = Some(true);
+        self.panes.open_detail();
         cx.notify();
     }
 
@@ -69,9 +69,7 @@ impl Launcher {
         self.leave_commands(cx);
         let search = with_filter(self.search.read(cx).text(), filter);
         self.set_search(&search, cx);
-        if self.panes.is_narrow() {
-            self.panes.is_inspector_open = Some(false);
-        }
+        self.panes.close_detail();
         cx.notify();
     }
 
@@ -89,9 +87,7 @@ impl Launcher {
             self.navigate(Route::Browse, cx);
         }
         self.panes.close_drawer();
-        if self.panes.is_narrow() {
-            self.panes.is_inspector_open = Some(false);
-        }
+        self.panes.close_detail();
         self.search
             .update(cx, |search, cx| search.select_all(window, cx));
         window.focus(&self.search.focus_handle(cx), cx);
@@ -103,17 +99,8 @@ impl Launcher {
         cx.notify();
     }
 
-    pub fn toggle_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.shows_inspector(cx) {
-            self.close_inspector(window, cx);
-        } else {
-            self.panes.is_inspector_open = Some(true);
-            cx.notify();
-        }
-    }
-
-    pub fn close_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.panes.is_inspector_open = Some(false);
+    pub fn close_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.panes.close_detail();
         if self.inspector.has_focus(window, cx) {
             window.focus(&self.focus, cx);
         }
@@ -132,8 +119,8 @@ impl Launcher {
             self.recall.send(RecallCommand::CancelDelete);
         } else if self.inspector.has_focus(window, cx) {
             self.leave_field(window, cx);
-        } else if self.shows_inspector(cx) {
-            self.close_inspector(window, cx);
+        } else if self.covers_list(cx) {
+            self.close_detail(window, cx);
         } else if !self.search.read(cx).is_empty() {
             self.search
                 .update(cx, |search, cx| search.clear(window, cx));

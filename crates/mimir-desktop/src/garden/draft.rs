@@ -3,7 +3,7 @@ use mimir_platform::{GardenerSettings, MAX_GARDENER_ITEMS};
 use super::{GardenerPreset, matching_gardener_preset};
 use crate::ai::draft::{KeyDraft, KeyKind, filled};
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct GardenerDraft {
     pub enabled: bool,
     pub base_url: String,

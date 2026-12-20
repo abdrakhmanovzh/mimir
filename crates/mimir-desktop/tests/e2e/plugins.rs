@@ -14,11 +14,10 @@ use tempfile::TempDir;
 
 use crate::common::{FakeClipboard, LiveServer, select, start_recall_with_plugins, wait_for};
 
-const BUILTINS: [&str; 9] = [
+const BUILTINS: [&str; 8] = [
     "Capture Clipboard",
     "Capture Screenshot",
-    "Switch Profile",
-    "Manage Profiles",
+    "Profiles",
     "AI Classifier Settings",
     "Taxonomy Gardener",
     "Trash",
@@ -158,7 +157,7 @@ async fn command_mode_lists_filters_and_navigates_despite_broken_plugins() {
             "ai class",
             CommandEffect::Navigate(Route::Settings(SettingsSection::Classifier)),
         ),
-        ("gardener", CommandEffect::Navigate(Route::Garden)),
+        ("gardener", CommandEffect::OpenGardener),
         ("trash", CommandEffect::Navigate(Route::Trash)),
         ("refresh", CommandEffect::Recall(RecallCommand::Refresh)),
         ("quit", CommandEffect::Window(WindowCommand::Quit)),

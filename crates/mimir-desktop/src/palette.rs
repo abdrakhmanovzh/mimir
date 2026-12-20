@@ -28,6 +28,7 @@ pub enum PaletteAction {
     Window(WindowCommand),
     Recall(RecallCommand),
     Navigate(Route),
+    OpenGardener,
     Plugin(ClientCommandAction),
 }
 
@@ -36,6 +37,7 @@ pub enum CommandEffect {
     Window(WindowCommand),
     Recall(RecallCommand),
     Navigate(Route),
+    OpenGardener,
     Search(String),
     Capture(CaptureSeed),
     Notify(String),
@@ -82,7 +84,7 @@ impl From<PluginCommand> for PaletteEntry {
     }
 }
 
-fn builtins() -> [PaletteEntry; 9] {
+fn builtins() -> [PaletteEntry; 8] {
     [
         PaletteEntry::builtin(
             "capture-clipboard",
@@ -95,13 +97,8 @@ fn builtins() -> [PaletteEntry; 9] {
             PaletteAction::Window(WindowCommand::CaptureScreenshot),
         ),
         PaletteEntry::builtin(
-            "switch-profile",
-            "Switch Profile",
-            PaletteAction::Navigate(Route::Settings(SettingsSection::Profiles)),
-        ),
-        PaletteEntry::builtin(
-            "manage-profiles",
-            "Manage Profiles",
+            "profiles",
+            "Profiles",
             PaletteAction::Navigate(Route::Settings(SettingsSection::Profiles)),
         ),
         PaletteEntry::builtin(
@@ -112,7 +109,7 @@ fn builtins() -> [PaletteEntry; 9] {
         PaletteEntry::builtin(
             "taxonomy-gardener",
             "Taxonomy Gardener",
-            PaletteAction::Navigate(Route::Garden),
+            PaletteAction::OpenGardener,
         ),
         PaletteEntry::builtin("trash", "Trash", PaletteAction::Navigate(Route::Trash)),
         PaletteEntry::builtin(
@@ -406,6 +403,7 @@ async fn perform(action: PaletteAction, clipboard: &dyn Clipboard) -> DesktopRes
         PaletteAction::Window(command) => CommandEffect::Window(command),
         PaletteAction::Recall(command) => CommandEffect::Recall(command),
         PaletteAction::Navigate(route) => CommandEffect::Navigate(route),
+        PaletteAction::OpenGardener => CommandEffect::OpenGardener,
         PaletteAction::Plugin(action) => match action {
             ClientCommandAction::Copy { text } => {
                 clipboard.write_text(&text).await?;

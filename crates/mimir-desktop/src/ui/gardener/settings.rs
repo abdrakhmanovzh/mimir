@@ -90,6 +90,10 @@ impl GardenerForm {
         }
     }
 
+    pub fn is_ready_to_run(&self, cx: &App) -> bool {
+        self.saved.enabled && self.draft(cx) == GardenerDraft::from(&self.saved)
+    }
+
     pub fn settings(&mut self, runs: bool, cx: &App) -> Result<GardenerSettings, String> {
         self.enabled |= runs;
         self.draft(cx).into_settings(&self.saved)
@@ -236,7 +240,7 @@ impl GardenerForm {
                                 .map(|field| field.flex_1().min_w(px(180.))),
                         ),
                 )
-                .child(Self::render_buttons(cx)),
+                .child(self.render_buttons(cx)),
         )
     }
 
@@ -265,7 +269,12 @@ impl GardenerForm {
         }
     }
 
-    fn render_buttons(cx: &Context<Launcher>) -> Div {
+    fn render_buttons(&self, cx: &Context<Launcher>) -> Div {
+        let run = if self.is_ready_to_run(cx) {
+            "Run review"
+        } else {
+            "Save & Run"
+        };
         div()
             .flex()
             .flex_none()
@@ -277,7 +286,7 @@ impl GardenerForm {
                     .on_click(cx.listener(|launcher, _, _, cx| launcher.save_gardener(false, cx))),
             )
             .child(
-                button("save-and-run", "Save & Run", theme::ACCENT)
+                button("run-gardener", run, theme::ACCENT)
                     .on_click(cx.listener(|launcher, _, _, cx| launcher.save_gardener(true, cx))),
             )
     }
