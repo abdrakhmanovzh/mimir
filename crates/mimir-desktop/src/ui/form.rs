@@ -13,7 +13,12 @@ const PAGE_WIDTH: f32 = 680.;
 const CHOICE_INSET: f32 = 3.;
 const CHOICE_HEIGHT: f32 = theme::CONTROL_HEIGHT - 2. * CHOICE_INSET;
 
-pub fn field(label: &'static str, input: &Entity<TextInput>, window: &Window, cx: &App) -> Div {
+pub fn field(
+    label: impl Into<SharedString>,
+    input: &Entity<TextInput>,
+    window: &Window,
+    cx: &App,
+) -> Div {
     let is_focused = input.focus_handle(cx).is_focused(window);
     let border = if is_focused {
         theme::ACCENT
@@ -29,7 +34,7 @@ pub fn field(label: &'static str, input: &Entity<TextInput>, window: &Window, cx
             div()
                 .text_size(px(11.))
                 .text_color(rgb(theme::TEXT_FAINT))
-                .child(label),
+                .child(label.into()),
         )
         .child(
             div()
@@ -165,7 +170,7 @@ pub fn neighbor<T: Copy + PartialEq>(options: &[(T, &str)], current: T, is_forwa
 pub type Choose<C> = fn(&mut Launcher, C, &mut Window, &mut Context<Launcher>);
 
 pub fn choices<C: Copy + PartialEq + 'static, const N: usize>(
-    label: &'static str,
+    label: impl Into<SharedString>,
     options: [(C, &'static str); N],
     selected: C,
     focus: &FocusHandle,
@@ -173,6 +178,7 @@ pub fn choices<C: Copy + PartialEq + 'static, const N: usize>(
     window: &Window,
     cx: &Context<Launcher>,
 ) -> Stateful<Div> {
+    let label = label.into();
     let border = if focus.is_focused(window) {
         theme::ACCENT
     } else {
@@ -197,7 +203,7 @@ pub fn choices<C: Copy + PartialEq + 'static, const N: usize>(
         }))
     });
     div()
-        .id(label)
+        .id(label.clone())
         .key_context(CHOICE_KEY_CONTEXT)
         .track_focus(focus)
         .flex()

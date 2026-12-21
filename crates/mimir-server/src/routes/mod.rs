@@ -24,6 +24,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/facets", get(system::facets))
         .route("/v1/plugins", get(system::plugins))
         .route(
+            "/v1/plugins/{id}",
+            axum::routing::patch(system::update_plugin),
+        )
+        .route(
             "/v1/plugins/{id}/actions/{action}",
             post(system::plugin_action),
         )
@@ -35,8 +39,10 @@ pub fn build_router(state: AppState) -> Router {
                 .patch(items::update)
                 .delete(items::remove),
         )
+        .route("/v1/items/reprocess", post(items::bulk_reprocess))
         .route("/v1/items/{id}/reprocess", post(items::reprocess))
         .route("/v1/items/{id}/restore", post(items::restore))
+        .route("/v1/trash", delete(items::empty_trash))
         .route("/v1/blobs/{id}", get(blobs::download))
         .route(
             "/v1/collections",

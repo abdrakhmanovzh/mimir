@@ -1,22 +1,29 @@
 use std::io::BufRead;
-use std::path::{Path, PathBuf};
 
-use mimir_platform::paths::default_ipc_socket_path;
-use mimir_platform::{
-    GardenerSettings, load_ai_settings, load_gardener_settings, save_gardener_settings,
-};
+use mimir_platform::GardenerSettings;
+use serde::Serialize;
 
 use super::{
-    GardenProposal, GardenTarget, NOTHING_TO_SUGGEST, apply_proposal, counted, create_collections,
-    propose, reprocess_items,
+    ApplyReport, ClientGarden, GardenProposal, NOTHING_TO_SUGGEST, apply_proposal, counted,
+    propose_on_server,
 };
 use crate::ai::SavedKey;
 use crate::ai::commands::changed_key;
 use crate::cli::{GardenChange, GardenCommand, GardenOptions};
 use crate::connection::ServerConnection;
 use crate::error::{DesktopError, DesktopResult};
-use crate::instance::{Wake, reload_profiles};
-use crate::profile::{ProfileStore, hide_password, local_server_config};
+use crate::plugin_settings::{
+    GARDENER_PLUGIN, SavedGardener, SettingsChange, gardener_request, gardener_settings,
+    server_plugin, update_plugin, validate_gardener,
+};
+use crate::profile::{ProfileStore, hide_password};
+use crate::vault::to_json;
+
+#[derive(Serialize)]
+struct GardenRun<'a> {
+    proposal: &'a GardenProposal,
+    applied: Option<&'a ApplyReport>,
+}
 
 pub async fn run_garden_command(
     options: GardenOptions,
@@ -25,110 +32,128 @@ pub async fn run_garden_command(
     let GardenOptions {
         command,
         config,
-        socket,
+        profile,
+        json,
     } = options;
-    let store = ProfileStore::load(config, None)?;
-    let path = local_server_config(store.profiles(), store.active());
-    let socket = socket.unwrap_or_else(default_ipc_socket_path);
-    let saved = load_gardener_settings(&path)?;
+    let store = ProfileStore::load(config, profile)?;
+    let connection = ServerConnection::open(store.resolve(store.active())?).await?;
+    let outcome = run(&connection, store.active(), command, json, input).await;
+    connection.close().await;
+    outcome
+}
+
+async fn run(
+    connection: &ServerConnection,
+    profile: &str,
+    command: GardenCommand,
+    json: bool,
+    input: &mut impl BufRead,
+) -> DesktopResult<String> {
+    let client = connection.client();
+    let plugin = server_plugin(client, GARDENER_PLUGIN).await?;
+    let saved = gardener_settings(&plugin);
     match command {
-        GardenCommand::Status => Ok(status(&saved, &path)),
+        GardenCommand::Status if json => to_json(&plugin),
+        GardenCommand::Status => Ok(status(&saved, profile)),
         GardenCommand::Configure(change) => {
-            configure(change, &saved, &store, &path, &socket, input).await
+            let change = changed_settings(change, &saved, input)?;
+            validate_gardener(&change.settings).map_err(DesktopError::Rejected)?;
+            let updated =
+                update_plugin(client, GARDENER_PLUGIN, &gardener_request(&change)).await?;
+            if json {
+                return to_json(&updated);
+            }
+            let now = gardener_settings(&updated);
+            let mut report = status(&now, profile);
+            if SavedKey::from(&now).is_missing() && !SavedKey::from(&saved).is_missing() {
+                report.push_str("\nThe previous API key was removed");
+            }
+            Ok(report)
         }
         GardenCommand::Run {
             applies,
             reprocesses,
         } => {
-            if store.active_server_config().is_some() && !saved.enabled {
+            if !saved.settings.enabled {
                 return Err(DesktopError::Rejected(
                     "the Taxonomy Gardener is disabled; run `mimir garden enable` first"
                         .to_string(),
                 ));
             }
-            let mut garden = LiveGarden {
-                connection: ServerConnection::open(store.resolve(store.active())?).await?,
-                socket,
-            };
-            let outcome = run(&mut garden, &path, applies, reprocesses).await;
-            garden.connection.close().await;
-            outcome
+            garden(connection, applies, reprocesses, json).await
         }
     }
 }
 
-async fn configure(
+fn changed_settings(
     change: GardenChange,
-    saved: &GardenerSettings,
-    store: &ProfileStore,
-    path: &Path,
-    socket: &Path,
+    saved: &SavedGardener,
     input: &mut impl BufRead,
-) -> DesktopResult<String> {
-    let base_url = change.base_url.unwrap_or_else(|| saved.base_url.clone());
-    let (api_key, api_key_env) = changed_key(change.api_key, saved.into(), &base_url, input)?;
-    let settings = GardenerSettings {
-        enabled: change.enabled.unwrap_or(saved.enabled),
-        base_url,
-        model: change.model.unwrap_or_else(|| saved.model.clone()),
-        api_key,
-        api_key_env,
-        max_items: change.max_items.unwrap_or(saved.max_items),
-    };
-    save_gardener_settings(path, &settings)?;
-
-    let mut report = status(&settings, path);
-    if SavedKey::from(&settings).is_missing() && !SavedKey::from(saved).is_missing() {
-        report.push_str("\nThe previous API key was removed");
-    }
-    if store.active_server_config().is_none() {
-        report.push_str("\nThese settings apply to the local server, but the active profile is ");
-        report.push_str(store.active());
-    }
-    if let Err(err) = reload_profiles(socket).await {
-        tracing::warn!("saved, but the running launcher did not pick it up: {err}");
-    }
-    Ok(report)
+) -> DesktopResult<SettingsChange<GardenerSettings>> {
+    let current = &saved.settings;
+    let base_url = change.base_url.unwrap_or_else(|| current.base_url.clone());
+    let key = changed_key(change.api_key, saved.into(), &base_url, input)?;
+    Ok(SettingsChange {
+        settings: GardenerSettings {
+            enabled: change.enabled.unwrap_or(current.enabled),
+            base_url,
+            model: change.model.unwrap_or_else(|| current.model.clone()),
+            api_key: None,
+            api_key_env: None,
+            max_items: change.max_items.unwrap_or(current.max_items),
+        },
+        key,
+    })
 }
 
-fn status(settings: &GardenerSettings, path: &Path) -> String {
+fn status(saved: &SavedGardener, profile: &str) -> String {
+    let settings = &saved.settings;
     let state = if settings.enabled {
         "enabled"
     } else {
         "disabled"
     };
     format!(
-        "Gardener   {state}\nBase URL   {}\nModel      {}\nAPI key    {}\nMax items  {}\nSaved in   {}",
+        "Gardener   {state}\nBase URL   {}\nModel      {}\nAPI key    {}\nMax items  {}\nProfile    {profile}",
         hide_password(&settings.base_url),
         settings.model,
-        SavedKey::from(settings).summary(),
+        SavedKey::from(saved).summary(),
         settings.max_items,
-        path.display()
     )
 }
 
-async fn run(
-    garden: &mut LiveGarden,
-    server_config: &Path,
+async fn garden(
+    connection: &ServerConnection,
     applies: bool,
     reprocesses: bool,
+    json: bool,
 ) -> DesktopResult<String> {
-    let taxonomy = load_ai_settings(server_config)?;
-    let proposal = propose(garden.connection.client(), &taxonomy).await?;
-    let mut report = describe(&proposal);
-    if proposal.is_empty() {
-        return Ok(report);
-    }
-    if !applies {
-        report
-            .push_str("\n\nNothing was changed. Pass --apply to accept the suggestions of a run.");
-        return Ok(report);
+    let client = connection.client();
+    let proposal = propose_on_server(client).await?;
+    let outcome = if applies && !proposal.is_empty() {
+        Some(apply_proposal(&proposal, reprocesses, &mut ClientGarden(client)).await?)
+    } else {
+        None
+    };
+    if json {
+        return to_json(&GardenRun {
+            proposal: &proposal,
+            applied: outcome.as_ref(),
+        });
     }
 
-    let outcome = apply_proposal(&proposal, server_config, reprocesses, garden).await?;
+    let mut report = describe(&proposal);
+    let Some(outcome) = outcome else {
+        if !proposal.is_empty() {
+            report.push_str(
+                "\n\nNothing was changed. Pass --apply to accept the suggestions of a run.",
+            );
+        }
+        return Ok(report);
+    };
     report.push_str("\n\n");
     report.push_str(&outcome.summary());
-    let waits_for_server = outcome.reprocessed > 0 && garden.connection.owns_server();
+    let waits_for_server = outcome.reprocessed > 0 && connection.owns_server();
     let waiting = waits_for_server
         .then(|| "The items are classified the next time the local server runs".to_string());
     for notice in outcome.notices.into_iter().chain(waiting) {
@@ -180,33 +205,4 @@ fn describe(proposal: &GardenProposal) -> String {
         }
     }
     lines.join("\n")
-}
-
-struct LiveGarden {
-    connection: ServerConnection,
-    socket: PathBuf,
-}
-
-impl GardenTarget for LiveGarden {
-    async fn reload_taxonomy(&mut self) -> DesktopResult<bool> {
-        let Some(startup_timeout) = self.connection.local_startup_timeout() else {
-            return Ok(false);
-        };
-        if self.connection.restart_owned_server().await? {
-            return Ok(true);
-        }
-        if reload_profiles(&self.socket).await? != Wake::Delivered {
-            return Err(DesktopError::UnmanagedServer);
-        }
-        self.connection.wait_until_healthy(startup_timeout).await?;
-        Ok(true)
-    }
-
-    async fn create_collections(&mut self, names: Vec<String>) -> DesktopResult<usize> {
-        Ok(create_collections(self.connection.client(), &names).await?)
-    }
-
-    async fn reprocess(&mut self, item_ids: Vec<String>) -> DesktopResult<usize> {
-        Ok(reprocess_items(self.connection.client(), &item_ids).await?)
-    }
 }

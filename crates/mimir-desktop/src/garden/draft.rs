@@ -2,6 +2,7 @@ use mimir_platform::{GardenerSettings, MAX_GARDENER_ITEMS};
 
 use super::{GardenerPreset, matching_gardener_preset};
 use crate::ai::draft::{KeyDraft, KeyKind, filled};
+use crate::plugin_settings::{SavedGardener, SettingsChange};
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct GardenerDraft {
@@ -14,14 +15,15 @@ pub struct GardenerDraft {
     pub api_key_env: String,
 }
 
-impl From<&GardenerSettings> for GardenerDraft {
-    fn from(settings: &GardenerSettings) -> Self {
+impl From<&SavedGardener> for GardenerDraft {
+    fn from(saved: &SavedGardener) -> Self {
+        let settings = &saved.settings;
         Self {
             enabled: settings.enabled,
             base_url: settings.base_url.clone(),
             model: settings.model.clone(),
             max_items: settings.max_items.to_string(),
-            key: KeyKind::of(settings.into()),
+            key: KeyKind::of(saved.into()),
             api_key: String::new(),
             api_key_env: settings.api_key_env.clone().unwrap_or_default(),
         }
@@ -29,9 +31,9 @@ impl From<&GardenerSettings> for GardenerDraft {
 }
 
 impl GardenerDraft {
-    pub fn choose_provider(&mut self, provider: Option<GardenerPreset>, saved: &GardenerSettings) {
+    pub fn choose_provider(&mut self, provider: Option<GardenerPreset>, saved: &SavedGardener) {
         self.api_key.clear();
-        if matching_gardener_preset(&saved.base_url) == provider {
+        if matching_gardener_preset(&saved.settings.base_url) == provider {
             let original = Self::from(saved);
             self.base_url = original.base_url;
             self.model = original.model;
@@ -46,7 +48,10 @@ impl GardenerDraft {
         }
     }
 
-    pub fn into_settings(self, saved: &GardenerSettings) -> Result<GardenerSettings, String> {
+    pub fn into_change(
+        self,
+        saved: &SavedGardener,
+    ) -> Result<SettingsChange<GardenerSettings>, String> {
         let base_url = filled(&self.base_url).ok_or("Enter the base URL")?;
         let model = filled(&self.model).ok_or("Enter the model name")?;
         let max_items = self
@@ -58,19 +63,22 @@ impl GardenerDraft {
             .ok_or_else(|| {
                 format!("Enter how many items to read, from 1 to {MAX_GARDENER_ITEMS}")
             })?;
-        let (api_key, api_key_env) = KeyDraft {
+        let key = KeyDraft {
             kind: self.key,
             api_key: &self.api_key,
             api_key_env: &self.api_key_env,
         }
         .resolve(saved.into(), &base_url, self.enabled)?;
-        Ok(GardenerSettings {
-            enabled: self.enabled,
-            base_url,
-            model,
-            api_key,
-            api_key_env,
-            max_items,
+        Ok(SettingsChange {
+            settings: GardenerSettings {
+                enabled: self.enabled,
+                base_url,
+                model,
+                api_key: None,
+                api_key_env: None,
+                max_items,
+            },
+            key,
         })
     }
 }
@@ -79,36 +87,47 @@ impl GardenerDraft {
 mod tests {
     use super::*;
     use crate::garden::GARDENER_PRESETS;
+    use crate::plugin_settings::{KeyChange, Saved};
 
     type Edit<'a> = &'a dyn Fn(&mut GardenerDraft);
 
-    fn saved() -> GardenerSettings {
-        GardenerSettings {
-            enabled: true,
-            base_url: "https://api.openai.com/v1".into(),
-            model: "gpt-4.1".into(),
-            api_key: Some("sk-old".into()),
-            api_key_env: None,
-            max_items: 25,
+    fn saved() -> SavedGardener {
+        Saved {
+            settings: GardenerSettings {
+                enabled: true,
+                base_url: "https://api.openai.com/v1".into(),
+                model: "gpt-4.1".into(),
+                api_key: None,
+                api_key_env: None,
+                max_items: 25,
+            },
+            has_saved_api_key: true,
         }
     }
 
     #[test]
-    fn edited_fields_become_settings_and_a_blank_key_stays_with_its_server() {
+    fn edited_fields_become_a_change_and_a_blank_key_stays_with_its_server() {
         let saved = saved();
-        let cases: [(Edit<'_>, Result<GardenerSettings, &str>); 8] = [
-            (&|_| {}, Ok(saved.clone())),
+        let cases: [(Edit<'_>, Result<SettingsChange<GardenerSettings>, &str>); 8] = [
+            (
+                &|_| {},
+                Ok(SettingsChange {
+                    settings: saved.settings.clone(),
+                    key: KeyChange::Keep,
+                }),
+            ),
             (
                 &|draft| {
                     draft.max_items = " 100 ".into();
                     draft.key = KeyKind::Env;
                     draft.api_key_env = " GARDEN_KEY ".into();
                 },
-                Ok(GardenerSettings {
-                    api_key: None,
-                    api_key_env: Some("GARDEN_KEY".into()),
-                    max_items: 100,
-                    ..saved.clone()
+                Ok(SettingsChange {
+                    settings: GardenerSettings {
+                        max_items: 100,
+                        ..saved.settings.clone()
+                    },
+                    key: KeyChange::Env("GARDEN_KEY".into()),
                 }),
             ),
             (
@@ -131,8 +150,8 @@ mod tests {
             let mut draft = GardenerDraft::from(&saved);
             assert_eq!(draft.api_key, "");
             edit(&mut draft);
-            match (draft.into_settings(&saved), expected) {
-                (Ok(settings), Ok(expected)) => assert_eq!(settings, expected),
+            match (draft.into_change(&saved), expected) {
+                (Ok(change), Ok(expected)) => assert_eq!(change, expected),
                 (Err(message), Err(expected)) => assert!(message.contains(expected), "{message}"),
                 (actual, expected) => panic!("{actual:?} is not {expected:?}"),
             }
@@ -146,8 +165,8 @@ mod tests {
         for preset in GARDENER_PRESETS {
             draft.api_key = "sk-other-server".into();
             draft.choose_provider(Some(preset), &saved);
-            let expected_model = if preset.base_url == saved.base_url {
-                saved.model.as_str()
+            let expected_model = if preset.base_url == saved.settings.base_url {
+                saved.settings.model.as_str()
             } else {
                 preset.model
             };

@@ -4,10 +4,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::Image;
-use mimir_platform::{AiClassifierSettings, Clipboard};
+use mimir_platform::Clipboard;
 use mimir_plugin_rt::PluginPreview;
 use mimir_protocol::{
-    CollectionSummary, ItemDetail, ItemSummary, PluginInfo, UpdateItemRequest, VaultFacets,
+    CollectionSummary, ItemDetail, ItemSummary, PluginInfo, UpdateItemRequest, UpdatePluginRequest,
+    VaultFacets,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -80,6 +81,7 @@ impl Toast {
 pub struct TrashState {
     pub items: Loadable<Arc<Vec<ItemSummary>>>,
     pub pending_purge: Option<String>,
+    pub pending_empty: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -167,6 +169,7 @@ pub enum RecallCommand {
     LoadTrash,
     Restore(String),
     Purge(String),
+    EmptyTrash,
     LoadPlugins,
 }
 
@@ -191,12 +194,24 @@ enum Message {
         reply: Reply,
     },
     Garden(GardenRequest),
+    Plugins(PluginRequest),
+}
+
+#[derive(Debug)]
+enum PluginRequest {
+    Fetch {
+        reply: Reply<Arc<Vec<PluginInfo>>>,
+    },
+    Update {
+        plugin_id: String,
+        request: UpdatePluginRequest,
+        reply: Reply<PluginInfo>,
+    },
 }
 
 #[derive(Debug)]
 enum GardenRequest {
     Propose {
-        taxonomy: Box<AiClassifierSettings>,
         reply: Reply<GardenProposal>,
     },
     CreateCollections {
@@ -261,11 +276,31 @@ impl RecallHandle {
 
     pub fn garden_propose(
         &self,
-        taxonomy: AiClassifierSettings,
     ) -> impl Future<Output = DesktopResult<GardenProposal>> + Send + use<> {
         let (reply, outcome) = oneshot::channel();
-        let taxonomy = Box::new(taxonomy);
-        self.post(Message::Garden(GardenRequest::Propose { taxonomy, reply }));
+        self.post(Message::Garden(GardenRequest::Propose { reply }));
+        confirmed(outcome)
+    }
+
+    pub fn fetch_plugins(
+        &self,
+    ) -> impl Future<Output = DesktopResult<Arc<Vec<PluginInfo>>>> + Send + use<> {
+        let (reply, outcome) = oneshot::channel();
+        self.post(Message::Plugins(PluginRequest::Fetch { reply }));
+        confirmed(outcome)
+    }
+
+    pub fn update_plugin(
+        &self,
+        plugin_id: String,
+        request: UpdatePluginRequest,
+    ) -> impl Future<Output = DesktopResult<PluginInfo>> + Send + use<> {
+        let (reply, outcome) = oneshot::channel();
+        self.post(Message::Plugins(PluginRequest::Update {
+            plugin_id,
+            request,
+            reply,
+        }));
         confirmed(outcome)
     }
 

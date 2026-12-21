@@ -1,47 +1,75 @@
 use std::sync::Arc;
 
 use gpui::{
-    Context, Div, FontWeight, ScrollHandle, SharedString, Stateful, div, prelude::*, px, rgb,
+    AnyElement, Context, Div, FontWeight, ScrollHandle, SharedString, Stateful, div, prelude::*,
+    px, rgb,
 };
 use mimir_protocol::PluginInfo;
 
 use super::form::{button, frame};
 use super::launcher::Launcher;
-use super::results::{banner, centered, pill};
+use super::results::{banner, pill};
 use super::scrollbar;
 use super::theme;
 use crate::garden::{CLASSIFIER_PLUGIN, GARDENER_PLUGIN};
+use crate::plugins::ClientPluginStatus;
 use crate::recall::Loadable;
-use crate::route::{Route, SettingsSection};
+
+const AUTH_HOOK: &str = "auth.resolve";
+
+struct Summary<'a> {
+    key: String,
+    name: &'a str,
+    meta: String,
+    status: (&'static str, u32),
+    hooks: &'a [String],
+    permissions: &'a [String],
+    error: Option<&'a str>,
+}
 
 pub fn render(
     plugins: &Loadable<Arc<Vec<PluginInfo>>>,
+    client_plugins: &[ClientPluginStatus],
     scroll: &ScrollHandle,
     cx: &Context<Launcher>,
 ) -> Div {
-    let body = match plugins {
-        Loadable::Empty | Loadable::Loading => centered("Loading..."),
-        Loadable::Failed(error) => div().child(banner(theme::DANGER, error.clone().into())),
-        Loadable::Ready(plugins) if plugins.is_empty() => centered("No plugins installed"),
-        Loadable::Ready(plugins) => scrollbar::overlay(
-            div()
-                .id("plugins")
-                .flex()
-                .flex_col()
-                .gap_1()
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(scroll)
-                .children(
-                    plugins
-                        .iter()
-                        .enumerate()
-                        .map(|(index, plugin)| row(index, plugin, cx)),
-                ),
-            scrollbar::vertical("plugins-scrollbar", scroll),
-        ),
+    let server: Vec<AnyElement> = match plugins {
+        Loadable::Empty | Loadable::Loading => vec![note("Loading...").into_any_element()],
+        Loadable::Failed(error) => {
+            vec![banner(theme::DANGER, error.clone().into()).into_any_element()]
+        }
+        Loadable::Ready(plugins) if plugins.is_empty() => {
+            vec![note("No server plugins installed").into_any_element()]
+        }
+        Loadable::Ready(plugins) => plugins
+            .iter()
+            .map(|plugin| server_row(plugin, cx).into_any_element())
+            .collect(),
     };
+    let client: Vec<AnyElement> = if client_plugins.is_empty() {
+        vec![note("No client plugins installed").into_any_element()]
+    } else {
+        client_plugins
+            .iter()
+            .map(|plugin| client_row(plugin).into_any_element())
+            .collect()
+    };
+    let list = scrollbar::overlay(
+        div()
+            .id("plugins")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(scroll)
+            .child(section_title("Server plugins"))
+            .children(server)
+            .child(section_title("Client plugins").pt_3())
+            .children(client),
+        scrollbar::vertical("plugins-scrollbar", scroll),
+    );
     frame(
         div()
             .flex()
@@ -54,25 +82,106 @@ pub fn render(
                         .on_click(cx.listener(|launcher, _, _, _| launcher.reload_plugins())),
                 ),
             )
-            .child(body),
+            .child(list),
     )
 }
 
-fn row(index: usize, plugin: &PluginInfo, cx: &Context<Launcher>) -> Stateful<Div> {
-    let version = format!("v{}", plugin.version);
-    let meta = if plugin.id == plugin.name {
-        version
-    } else {
-        format!("{} · {version}", plugin.id)
-    };
-    let (status, color) = if plugin.enabled {
+fn section_title(title: &'static str) -> Div {
+    div()
+        .flex_none()
+        .px_3()
+        .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(theme::TEXT_FAINT))
+        .child(title)
+}
+
+fn note(message: &'static str) -> Div {
+    div()
+        .flex_none()
+        .px_3()
+        .py_2()
+        .text_size(px(12.))
+        .text_color(rgb(theme::TEXT_FAINT))
+        .child(message)
+}
+
+fn meta(id: &str, name: &str, version: &str) -> String {
+    let version = (!version.is_empty()).then(|| format!("v{version}"));
+    match (id == name, version) {
+        (true, Some(version)) => version,
+        (true, None) => String::new(),
+        (false, Some(version)) => format!("{id} · {version}"),
+        (false, None) => id.to_string(),
+    }
+}
+
+fn server_row(plugin: &PluginInfo, cx: &Context<Launcher>) -> Stateful<Div> {
+    let status = if plugin.enabled {
         ("enabled", theme::TEAL)
     } else {
         ("disabled", theme::TEXT_FAINT)
     };
+    let summary = Summary {
+        key: format!("server-{}", plugin.id),
+        name: &plugin.name,
+        meta: meta(&plugin.id, &plugin.name, &plugin.version),
+        status,
+        hooks: &plugin.hooks,
+        permissions: &plugin.permissions,
+        error: None,
+    };
+    let can_switch = !plugin.hooks.iter().any(|hook| hook == AUTH_HOOK);
+    let can_configure = matches!(plugin.id.as_str(), CLASSIFIER_PLUGIN | GARDENER_PLUGIN)
+        || !plugin.config_schema.is_empty();
+    let (switch_id, enables) = (plugin.id.clone(), !plugin.enabled);
+    let settings_id = plugin.id.clone();
+    row(summary)
+        .children(can_switch.then(|| {
+            let label = if enables { "Enable" } else { "Disable" };
+            button(
+                SharedString::from(format!("toggle-{}", plugin.id)),
+                label,
+                theme::TEXT_MUTED,
+            )
+            .on_click(cx.listener(move |launcher, _, _, cx| {
+                launcher.toggle_plugin(switch_id.clone(), enables, cx);
+            }))
+        }))
+        .children(can_configure.then(|| {
+            button(
+                SharedString::from(format!("configure-{}", plugin.id)),
+                "Configure",
+                theme::TEXT_MUTED,
+            )
+            .on_click(cx.listener(move |launcher, _, _, cx| {
+                launcher.configure_plugin(&settings_id, cx);
+            }))
+        }))
+}
+
+fn client_row(plugin: &ClientPluginStatus) -> Stateful<Div> {
+    let status = match (&plugin.error, plugin.enabled) {
+        (Some(_), _) => ("failed", theme::DANGER),
+        (None, true) => ("enabled", theme::TEAL),
+        (None, false) => ("disabled", theme::TEXT_FAINT),
+    };
+    row(Summary {
+        key: format!("client-{}", plugin.id),
+        name: &plugin.name,
+        meta: meta(&plugin.id, &plugin.name, &plugin.version),
+        status,
+        hooks: &plugin.hooks,
+        permissions: &plugin.permissions,
+        error: plugin.error.as_deref(),
+    })
+}
+
+fn row(summary: Summary<'_>) -> Stateful<Div> {
+    let (status, color) = summary.status;
     let capabilities: Vec<Div> = [
-        ("hooks:", &plugin.hooks),
-        ("permissions:", &plugin.permissions),
+        ("hooks:", summary.hooks),
+        ("permissions:", summary.permissions),
     ]
     .into_iter()
     .filter(|(_, values)| !values.is_empty())
@@ -80,7 +189,7 @@ fn row(index: usize, plugin: &PluginInfo, cx: &Context<Launcher>) -> Stateful<Di
     .collect();
 
     div()
-        .id(index)
+        .id(SharedString::from(summary.key))
         .flex()
         .flex_none()
         .items_center()
@@ -108,7 +217,7 @@ fn row(index: usize, plugin: &PluginInfo, cx: &Context<Launcher>) -> Stateful<Di
                                 .truncate()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(theme::TEXT))
-                                .child(plugin.name.clone()),
+                                .child(summary.name.to_string()),
                         )
                         .child(
                             div()
@@ -116,7 +225,7 @@ fn row(index: usize, plugin: &PluginInfo, cx: &Context<Launcher>) -> Stateful<Di
                                 .truncate()
                                 .text_size(px(12.))
                                 .text_color(rgb(theme::TEXT_FAINT))
-                                .child(meta),
+                                .child(summary.meta),
                         )
                         .child(pill(color, status)),
                 )
@@ -129,18 +238,16 @@ fn row(index: usize, plugin: &PluginInfo, cx: &Context<Launcher>) -> Stateful<Di
                             .text_size(px(12.))
                             .children(capabilities),
                     )
-                }),
+                })
+                .children(summary.error.map(|error| {
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(rgb(theme::DANGER))
+                        .child(error.to_string())
+                })),
         )
-        .children(settings_for(&plugin.id).map(|section| {
-            button(
-                SharedString::from(format!("configure-{}", plugin.id)),
-                "Configure",
-                theme::TEXT_MUTED,
-            )
-            .on_click(cx.listener(move |launcher, _, _, cx| {
-                launcher.navigate(Route::Settings(section), cx);
-            }))
-        }))
 }
 
 fn capability(label: &'static str, values: &[String]) -> Div {
@@ -161,12 +268,4 @@ fn capability(label: &'static str, values: &[String]) -> Div {
                 .text_color(rgb(theme::TEXT_MUTED))
                 .child(values.join(", ")),
         )
-}
-
-fn settings_for(plugin_id: &str) -> Option<SettingsSection> {
-    match plugin_id {
-        CLASSIFIER_PLUGIN => Some(SettingsSection::Classifier),
-        GARDENER_PLUGIN => Some(SettingsSection::Gardener),
-        _ => None,
-    }
 }

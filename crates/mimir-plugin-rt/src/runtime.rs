@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mimir_protocol::{Actor, ItemDetail, JobStage, PluginInfo};
-use mlua::chunk::ChunkMode;
+use mlua::chunk::{ChunkMode, Compiler};
 use mlua::serde::{DeserializeOptions, SerializeOptions};
 use mlua::{Function, Lua, LuaOptions, LuaSerdeExt, StdLib, Table, Value as LuaValue, VmState};
 use serde::Serialize;
@@ -23,10 +23,12 @@ use crate::client_ui::{
 };
 use crate::error::{PluginError, PluginResult};
 use crate::host::{
-    AuthRequest, EnrichmentOutput, HookContext, HostBridge, IngestDraft, PluginActionContext,
+    AuthRequest, DefaultHostBridge, EnrichmentOutput, HookContext, HostBridge, IngestDraft,
+    ItemUpdatedContext, PluginActionContext,
 };
 use crate::manifest::{
-    EmbeddedPlugin, HookName, LoadedManifest, MANIFEST_FILENAME, Permission, PluginTarget,
+    ConfigFieldType, EmbeddedPlugin, HookName, LoadedManifest, MANIFEST_FILENAME, Permission,
+    PluginTarget,
 };
 
 const DEFAULT_MEMORY_LIMIT: usize = 32 * 1024 * 1024;
@@ -92,7 +94,7 @@ impl Default for RuntimeConfig {
 #[derive(Clone)]
 struct LoadedPlugin {
     loaded: LoadedManifest,
-    source: Arc<String>,
+    bytecode: Arc<Vec<u8>>,
     config: Arc<Value>,
     enabled: bool,
 }
@@ -142,7 +144,7 @@ impl PluginRegistry {
             } else {
                 LoadedPlugin {
                     loaded,
-                    source: Arc::default(),
+                    bytecode: Arc::default(),
                     config: Arc::new(Value::Object(Map::new())),
                     enabled: false,
                 }
@@ -173,21 +175,62 @@ impl PluginRegistry {
     }
 
     pub fn reload(&mut self) -> PluginResult<()> {
-        let fresh = Self::load(self.config.clone(), Arc::clone(&self.host))?;
+        let fresh = self.reloaded()?;
         self.plugins = fresh.plugins;
         self.ordered_enabled = fresh.ordered_enabled;
         Ok(())
     }
 
+    pub fn reloaded(&self) -> PluginResult<Self> {
+        Self::load(self.config.clone(), Arc::clone(&self.host))
+    }
+
+    pub fn reload_with(
+        &self,
+        enabled: Option<Vec<String>>,
+        plugin_configs: BTreeMap<String, Map<String, Value>>,
+    ) -> PluginResult<Self> {
+        let config = RuntimeConfig {
+            enabled,
+            plugin_configs,
+            ..self.config.clone()
+        };
+        Self::load(config, Arc::clone(&self.host))
+    }
+
+    #[must_use]
+    pub const fn runtime_config(&self) -> &RuntimeConfig {
+        &self.config
+    }
+
     #[must_use]
     pub fn list_plugins(&self) -> Vec<PluginInfo> {
-        let mut list: Vec<PluginInfo> = self
-            .plugins
-            .values()
-            .map(|p| p.loaded.to_plugin_info(p.enabled))
-            .collect();
+        let mut list: Vec<PluginInfo> = self.plugins.values().map(|p| self.info_of(p)).collect();
         list.sort_by(|a, b| a.id.cmp(&b.id));
         list
+    }
+
+    #[must_use]
+    pub fn plugin_info(&self, id: &str) -> Option<PluginInfo> {
+        self.plugins.get(id).map(|p| self.info_of(p))
+    }
+
+    pub fn validate_config(&self, id: &str, overrides: &Map<String, Value>) -> PluginResult<()> {
+        self.plugins
+            .get(id)
+            .ok_or_else(|| PluginError::NotFound(id.to_string()))?
+            .loaded
+            .validate_overrides(overrides)
+    }
+
+    fn info_of(&self, plugin: &LoadedPlugin) -> PluginInfo {
+        let config = match plugin.config.as_ref() {
+            Value::Object(resolved) if plugin.enabled => resolved.clone(),
+            _ => plugin
+                .loaded
+                .effective_config(self.config.plugin_configs.get(&plugin.loaded.manifest.id)),
+        };
+        plugin.loaded.to_plugin_info(plugin.enabled, &config)
     }
 
     #[must_use]
@@ -359,6 +402,34 @@ impl PluginRegistry {
                         http_timeout: self.config.http_timeout,
                     },
                     &payload,
+                )
+                .await;
+            if let Err(err) = res {
+                errors.push((plugin_id, err));
+            }
+        }
+
+        errors
+    }
+
+    pub async fn run_updated_hooks(&self, ctx: &ItemUpdatedContext) -> Vec<(String, PluginError)> {
+        let mut errors = Vec::new();
+
+        for plugin_id in self.plugins_for_hook(HookName::ItemUpdated) {
+            let Ok(plugin) = self.get_enabled_plugin(&plugin_id) else {
+                continue;
+            };
+            let res: PluginResult<Option<Value>> = self
+                .invoke_hook(
+                    plugin,
+                    HookName::ItemUpdated,
+                    HookScope {
+                        owner_id: Some(&ctx.item.owner_id),
+                        item_id: Some(&ctx.item.id),
+                        deadline: Instant::now() + self.config.async_timeout,
+                        http_timeout: self.config.http_timeout,
+                    },
+                    ctx,
                 )
                 .await;
             if let Err(err) = res {
@@ -612,22 +683,44 @@ fn prepare_plugin(
 ) -> PluginResult<LoadedPlugin> {
     let overrides = config.plugin_configs.get(&loaded.manifest.id);
     let resolved_config = loaded.resolve_config(overrides)?;
+    prepare_with_config(loaded, resolved_config, host, config).map(|(plugin, _)| plugin)
+}
+
+fn prepare_with_config(
+    loaded: LoadedManifest,
+    resolved_config: Value,
+    host: &Arc<dyn HostBridge>,
+    config: &RuntimeConfig,
+) -> PluginResult<(LoadedPlugin, Vec<String>)> {
     let source = loaded.source.read()?;
+    let bytecode = compile_source(&loaded.manifest.id, &source)?;
     let plugin = LoadedPlugin {
         loaded,
-        source: Arc::new(source),
+        bytecode: Arc::new(bytecode),
         config: Arc::new(resolved_config),
         enabled: true,
     };
-    verify_plugin_loads(&plugin, host, config)?;
-    Ok(plugin)
+    let functions = verify_plugin_loads(&plugin, host, config)?;
+    Ok((plugin, functions))
+}
+
+fn compile_source(plugin_id: &str, source: &str) -> PluginResult<Vec<u8>> {
+    if source.bytes().next().is_some_and(|b| b < b'\t') {
+        return Err(PluginError::Manifest {
+            plugin: plugin_id.to_string(),
+            message: "entry script must be Luau source text, not precompiled bytecode".to_string(),
+        });
+    }
+    Compiler::new()
+        .compile(source)
+        .map_err(|e| map_lua_err(plugin_id, "init", &e))
 }
 
 fn verify_plugin_loads(
     plugin: &LoadedPlugin,
     host: &Arc<dyn HostBridge>,
     config: &RuntimeConfig,
-) -> PluginResult<()> {
+) -> PluginResult<Vec<String>> {
     let scope = HookScope {
         owner_id: None,
         item_id: None,
@@ -635,16 +728,62 @@ fn verify_plugin_loads(
         http_timeout: config.http_timeout,
     };
     let lua = build_sandboxed_vm(plugin, host, config, scope)?;
-    let _ = load_hooks_table(&lua, plugin)?;
-    Ok(())
+    let table = load_hooks_table(&lua, plugin)?;
+    let mut functions = Vec::new();
+    for pair in table.pairs::<LuaValue, LuaValue>() {
+        let (key, value) = pair.map_err(|e| map_lua_err(&plugin.loaded.manifest.id, "init", &e))?;
+        if let (LuaValue::String(name), LuaValue::Function(_)) = (key, value) {
+            functions.push(name.to_string_lossy());
+        }
+    }
+    Ok(functions)
+}
+
+pub fn check_plugin_dir(dir: &Path) -> PluginResult<PluginInfo> {
+    let loaded = LoadedManifest::load_from_dir(dir)?;
+    let plugin_id = loaded.manifest.id.clone();
+    let placeholders: Map<String, Value> = loaded
+        .manifest
+        .config_schema
+        .iter()
+        .filter(|(_, spec)| spec.required && spec.default.is_none())
+        .map(|(key, spec)| (key.clone(), placeholder_value(spec.field_type)))
+        .collect();
+    let resolved = loaded.resolve_config(Some(&placeholders))?;
+    let host: Arc<dyn HostBridge> = Arc::new(DefaultHostBridge);
+    let (plugin, functions) =
+        prepare_with_config(loaded, resolved, &host, &RuntimeConfig::default())?;
+    for hook in &plugin.loaded.manifest.hooks {
+        if !functions.iter().any(|name| name == hook.as_str()) {
+            return Err(PluginError::Manifest {
+                plugin: plugin_id,
+                message: format!(
+                    "declared hook `{}` is not returned by entry script",
+                    hook.as_str()
+                ),
+            });
+        }
+    }
+    let effective = plugin.loaded.effective_config(None);
+    Ok(plugin.loaded.to_plugin_info(true, &effective))
+}
+
+fn placeholder_value(field_type: ConfigFieldType) -> Value {
+    match field_type {
+        ConfigFieldType::String => Value::String(String::new()),
+        ConfigFieldType::Number => Value::from(0),
+        ConfigFieldType::Boolean => Value::Bool(false),
+        ConfigFieldType::StringArray => Value::Array(Vec::new()),
+        ConfigFieldType::Object => Value::Object(Map::new()),
+    }
 }
 
 fn load_hooks_table(lua: &Lua, plugin: &LoadedPlugin) -> PluginResult<Table> {
     let plugin_id = &plugin.loaded.manifest.id;
     let value: LuaValue = lua
-        .load(plugin.source.as_str())
+        .load(plugin.bytecode.as_slice())
         .set_name(plugin.loaded.manifest.entry.as_str())
-        .set_mode(ChunkMode::Text)
+        .set_mode(ChunkMode::Binary)
         .eval()
         .map_err(|e| map_lua_err(plugin_id, "init", &e))?;
 

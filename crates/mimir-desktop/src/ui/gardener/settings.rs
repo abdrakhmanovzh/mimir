@@ -9,10 +9,10 @@ use super::super::launcher::Launcher;
 use super::super::results::{banner, pill};
 use super::super::text_input::TextInput;
 use super::super::theme;
-use super::REMOTE_NOTICE;
 use crate::ai::draft::KeyKind;
 use crate::garden::draft::GardenerDraft;
 use crate::garden::{GARDENER_PRESETS, GardenerPreset, matching_gardener_preset};
+use crate::plugin_settings::{SavedGardener, SettingsChange, validate_gardener};
 use crate::presentation::single_line;
 
 const MODEL_WIDTH: f32 = 190.;
@@ -26,8 +26,7 @@ pub enum GardenerChoice {
 }
 
 pub struct GardenerForm {
-    saved: GardenerSettings,
-    is_remote: bool,
+    saved: SavedGardener,
     enabled: bool,
     key: KeyKind,
     enabled_focus: FocusHandle,
@@ -44,7 +43,7 @@ pub struct GardenerForm {
 }
 
 impl GardenerForm {
-    pub fn new(saved: GardenerSettings, is_remote: bool, cx: &mut App) -> Self {
+    pub fn new(saved: SavedGardener, cx: &mut App) -> Self {
         let draft = GardenerDraft::from(&saved);
         let mut input =
             |placeholder, text: &str| cx.new(|cx| TextInput::single_line(placeholder, text, cx));
@@ -60,7 +59,6 @@ impl GardenerForm {
             enabled: draft.enabled,
             key: draft.key,
             saved,
-            is_remote,
             problem: None,
             is_saving: false,
             scroll: ScrollHandle::new(),
@@ -95,12 +93,18 @@ impl GardenerForm {
     }
 
     pub fn is_ready_to_run(&self, cx: &App) -> bool {
-        self.saved.enabled && self.draft(cx) == GardenerDraft::from(&self.saved)
+        self.saved.settings.enabled && self.draft(cx) == GardenerDraft::from(&self.saved)
     }
 
-    pub fn settings(&mut self, runs: bool, cx: &App) -> Result<GardenerSettings, String> {
+    pub fn change(
+        &mut self,
+        runs: bool,
+        cx: &App,
+    ) -> Result<SettingsChange<GardenerSettings>, String> {
         self.enabled |= runs;
-        self.draft(cx).into_settings(&self.saved)
+        let change = self.draft(cx).into_change(&self.saved)?;
+        validate_gardener(&change.settings)?;
+        Ok(change)
     }
 
     pub fn focus_targets(&self, cx: &App) -> Vec<FocusHandle> {
@@ -250,12 +254,9 @@ impl GardenerForm {
     }
 
     fn render_banner(&self) -> Option<Div> {
-        match &self.problem {
-            Some(problem) => Some(banner(theme::DANGER, single_line(problem).into())),
-            None => self
-                .is_remote
-                .then(|| banner(theme::WARNING, REMOTE_NOTICE.into())),
-        }
+        self.problem
+            .as_ref()
+            .map(|problem| banner(theme::DANGER, single_line(problem).into()))
     }
 
     fn render_key(&self, window: &Window, cx: &App) -> Option<Div> {

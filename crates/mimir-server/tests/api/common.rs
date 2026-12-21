@@ -349,9 +349,21 @@ pub struct TestAppBuilder {
     max_upload_bytes: usize,
     db: Option<Arc<SqliteStorage>>,
     data_dir: Option<Arc<TempDir>>,
+    config_path: Option<PathBuf>,
+    extra_plugin_dirs: Vec<PathBuf>,
 }
 
 impl TestAppBuilder {
+    pub fn config_path(mut self, path: PathBuf) -> Self {
+        self.config_path = Some(path);
+        self
+    }
+
+    pub fn plugin_dir(mut self, dir: PathBuf) -> Self {
+        self.extra_plugin_dirs.push(dir);
+        self
+    }
+
     pub fn auth(mut self, plugin: &str) -> Self {
         self.auth_plugin = plugin.to_string();
         self
@@ -433,7 +445,11 @@ impl TestAppBuilder {
         let host = Arc::new(ServerHostBridge::new(&stores).with_env_overrides(self.env));
         let registry = PluginRegistry::load(
             RuntimeConfig {
-                plugin_dirs: vec![workspace_plugins_dir(), plugin_root],
+                plugin_dirs: [
+                    vec![workspace_plugins_dir(), plugin_root],
+                    self.extra_plugin_dirs,
+                ]
+                .concat(),
                 enabled: Some(enabled),
                 target: PluginTarget::Server,
                 plugin_configs: self.plugin_configs,
@@ -450,6 +466,7 @@ impl TestAppBuilder {
                 auth_plugin: self.auth_plugin,
                 max_upload_bytes: self.max_upload_bytes,
                 worker: self.worker,
+                config_path: self.config_path,
             },
         )
         .unwrap();
@@ -511,10 +528,13 @@ impl TestApp {
                 poll_interval_ms: 50,
                 base_backoff_ms: 0,
                 max_attempts: 3,
+                ..WorkerSettings::default()
             },
             max_upload_bytes: 1024 * 1024,
             db: None,
             data_dir: None,
+            config_path: None,
+            extra_plugin_dirs: Vec::new(),
         }
     }
 

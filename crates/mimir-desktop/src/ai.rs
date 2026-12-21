@@ -4,6 +4,8 @@ use mimir_platform::{
 };
 use url::Url;
 
+use crate::plugin_settings::Saved;
+
 pub mod commands;
 pub mod draft;
 
@@ -58,43 +60,58 @@ pub fn matching_preset(base_url: &str, protocol: &str) -> Option<AiPreset> {
 #[derive(Clone, Copy)]
 pub struct SavedKey<'a> {
     base_url: &'a str,
-    api_key: Option<&'a str>,
+    has_api_key: bool,
     api_key_env: Option<&'a str>,
 }
 
-impl<'a> From<&'a AiClassifierSettings> for SavedKey<'a> {
-    fn from(settings: &'a AiClassifierSettings) -> Self {
+impl<'a, T: Endpoint> From<&'a Saved<T>> for SavedKey<'a> {
+    fn from(saved: &'a Saved<T>) -> Self {
         Self {
-            base_url: &settings.base_url,
-            api_key: settings.api_key.as_deref(),
-            api_key_env: settings.api_key_env.as_deref(),
+            base_url: saved.settings.base_url(),
+            has_api_key: saved.has_saved_api_key,
+            api_key_env: saved.settings.api_key_env(),
         }
     }
 }
 
-impl<'a> From<&'a GardenerSettings> for SavedKey<'a> {
-    fn from(settings: &'a GardenerSettings) -> Self {
-        Self {
-            base_url: &settings.base_url,
-            api_key: settings.api_key.as_deref(),
-            api_key_env: settings.api_key_env.as_deref(),
-        }
+pub trait Endpoint {
+    fn base_url(&self) -> &str;
+    fn api_key_env(&self) -> Option<&str>;
+}
+
+impl Endpoint for AiClassifierSettings {
+    fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    fn api_key_env(&self) -> Option<&str> {
+        self.api_key_env.as_deref()
+    }
+}
+
+impl Endpoint for GardenerSettings {
+    fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    fn api_key_env(&self) -> Option<&str> {
+        self.api_key_env.as_deref()
     }
 }
 
 impl SavedKey<'_> {
     #[must_use]
     pub fn summary(self) -> String {
-        match (self.api_key, self.api_key_env) {
-            (Some(_), _) => "saved".to_string(),
-            (None, Some(env)) => format!("from ${env}"),
-            (None, None) => "none".to_string(),
+        match (self.has_api_key, self.api_key_env) {
+            (true, _) => "saved".to_string(),
+            (false, Some(env)) => format!("from ${env}"),
+            (false, None) => "none".to_string(),
         }
     }
 
     #[must_use]
     pub const fn is_missing(self) -> bool {
-        self.api_key.is_none() && self.api_key_env.is_none()
+        !self.has_api_key && self.api_key_env.is_none()
     }
 
     #[must_use]
@@ -103,10 +120,8 @@ impl SavedKey<'_> {
     }
 
     #[must_use]
-    pub fn reusable_for(self, base_url: &str) -> Option<String> {
-        self.api_key
-            .filter(|_| self.belongs_to(base_url))
-            .map(str::to_string)
+    pub fn keeps_key_for(self, base_url: &str) -> bool {
+        self.has_api_key && self.belongs_to(base_url)
     }
 }
 

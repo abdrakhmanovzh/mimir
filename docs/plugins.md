@@ -39,7 +39,8 @@ The runtime never loads `mimir.luau`. **Do not write `require("mimir")`**: `requ
 - Each direct subdirectory containing `mimir-plugin.json` is a plugin. Its identity is the manifest `id`, not the directory name.
 - Directories are scanned in the listed order, and subdirectories in sorted order. When two plugins share an `id`, **the last one found wins** and replaces the earlier one completely, including its permissions and defaults. The built-in plugins are embedded in `mimir-server` and load before any directory. To override one, put a plugin with the same `id` in any listed directory.
 - An invalid manifest stops the server from starting, even if that plugin is not enabled.
-- Plugins load once at startup. `plugins.hot_reload` is accepted but not supported by this build, so restart the server after every change.
+- Plugins load at startup. With `plugins.hot_reload = true`, the server checks `mimir-plugin.json` and `*.luau` files under `[plugins].dirs` every second and reloads every plugin when one changes. If the reload fails, the server logs a warning and keeps the previous plugins running. Without it, restart the server after every change.
+- Run `mimir-server --check-plugin <dir>` to validate one plugin directory without starting the server. It checks the manifest, compiles the entry script, runs its top level, and fails when a hook listed in `hooks` is not a function in the returned table. Required config keys without a default get an empty placeholder of their type.
 
 ### Enable and configure
 
@@ -59,6 +60,8 @@ words_per_minute = 200
 - When `enabled` is **present**, it is the complete list. Include the auth plugin, or the server refuses to start.
 - An `enabled` entry that matches no discovered plugin is silently ignored. Check `GET /v1/plugins`, which lists every discovered plugin with its `enabled` flag, hooks, and permissions.
 - Keys under `[plugins.config.<id>]` must exist in that plugin's `config_schema`.
+
+`PATCH /v1/plugins/{id}` changes these settings on a running server. Only owners may call it. The body takes `enabled` and a `config` object of keys to set; a `null` value removes that key so its default applies again. The server validates the change, reloads the plugins, writes `[plugins].enabled` and `[plugins.config.<id>]` to its `mimir.toml` (the `--config` path, else `./mimir.toml` when it exists, else `~/.config/mimir/mimir.toml`, saved with mode `0600`), and returns the updated plugin. Other sections of the file are kept, but its comments are not. The active auth plugin cannot be disabled.
 
 ## 2. Manifest Schema (`mimir-plugin.json`)
 
@@ -137,12 +140,15 @@ Matching ignores case and port. Patterns are bare hosts, so an entry with a sche
 | `type` | `string`, `number`, `boolean`, `string_array`, or `object` |
 | `default` | Used when `mimir.toml` does not set the key. Must match `type` |
 | `required` | Defaults to `false`. With no configured value and no `default`, loading fails |
+| `secret` | Defaults to `false`. Secret values are never returned by `GET /v1/plugins` |
 
 An `object` value is a TOML table. Only the outer type is checked, so validate its contents in the plugin.
 
 Resolved values are available as `mimir.config.<key>`. An optional key with neither a value nor a default is `nil`. For an enabled plugin, an unknown key, a wrong type, or a missing required key stops the server from starting. Disabled plugins are not config-checked.
 
-Prefer not to put secrets in config. Store the *name* of an environment variable, as `auth-token` does with `token_env`, and read it with `mimir.env.get`. `classifier-system1` and `taxonomy-gardener` also accept a literal `api_key`, because `mimir ai configure`, `mimir garden configure`, and the desktop settings forms write it to a `mimir.toml` that only its owner can read.
+A key is also treated as secret when its lowercase name contains `secret`, `password`, `token`, or `api_key` and does not end in `_env`. `GET /v1/plugins` returns each plugin's `config_schema` with these flags, its effective `config` without secret keys, and `configured_secrets`, the secret keys that currently have a value.
+
+Prefer not to put secrets in config. Store the *name* of an environment variable, as `auth-token` does with `token_env`, and read it with `mimir.env.get`. `classifier-system1` and `taxonomy-gardener` also accept a literal `api_key`: `mimir ai configure`, `mimir garden configure`, and the desktop settings forms send it with `PATCH /v1/plugins/{id}`, the server keeps it in a `mimir.toml` that only its owner can read, and `GET /v1/plugins` lists it in `configured_secrets` without ever returning it. Setting a literal key clears `api_key_env`, and setting `api_key_env` clears the literal key. Any field marked `secret` works the same way in the desktop's generic plugin form (`Settings → Plugins → Configure`), which leaves a saved secret alone unless you type a new one or choose Clear.
 
 ## 3. Hook Lifecycle & Contracts
 
@@ -165,6 +171,7 @@ A hook runs only if it is **both** listed in the manifest and present in the tab
 | `item.extract` | Background stage 1 | 30 s | `EnrichmentOutput` or `nil` | Recorded and retried |
 | `item.classify` | Background stage 2 | 30 s | `EnrichmentOutput` or `nil` | Recorded and retried |
 | `item.post` | Background stage 3 | 30 s | `EnrichmentOutput` or `nil` | Recorded and retried |
+| `item.updated` | After a user edit to an item | 30 s | Ignored | Logged only |
 | `item.deleted` | After an item is deleted | 30 s | Ignored | Logged only |
 | `plugin.action` | On `POST /v1/plugins/{id}/actions/{action}` | 90 s | Any JSON value or `nil` | HTTP 500 |
 
@@ -349,6 +356,27 @@ Use each stage for its purpose: `item.extract` fetches and reads content, `item.
 
 To run the pipeline again for one item, send `POST /v1/items/{id}/reprocess`. Add `{"plugin_id": "reading-time"}` to rerun a single plugin.
 
+### `item.updated`
+
+```lua
+type ItemUpdatedPrevious = {
+	user_title: string?,
+	user_note: string?,
+	user_category: string?,
+	user_tags: { string },
+	removed_tags: { string },
+	visibility: "private" | "unlisted" | "public",
+}
+
+type ItemUpdatedContext = {
+	item: ItemSummary,
+	previous: ItemUpdatedPrevious,
+	enrichments: { EnrichmentRecord },
+}
+```
+
+Runs in the background, once and without retries, after a person or client changes an item: `PATCH /v1/items/{id}`, a capture of a URL that is already saved (which merges its note and tags), and `mimir.items.update` from a plugin. `item` and `enrichments` are the state after the change and `previous` holds the user-editable fields before it, so a plugin can compute exactly what the person changed. Status changes made by the background pipeline do not trigger it. The server only reads the previous state when at least one enabled plugin declares this hook. Use it to learn from corrections, sync edits elsewhere, or keep an audit log.
+
 ### `item.deleted`
 
 ```lua
@@ -424,9 +452,8 @@ curl -s http://127.0.0.1:7420/v1/plugins/librarian/actions/count \
 | `blobs.read` | `mimir.blobs.read` |
 | `blobs.write` | `mimir.blobs.write` |
 | `items.read` | `mimir.items.*`. Pipeline hooks receive `ctx` without it |
-| `items.write` | Reserved: no host function uses it yet |
+| `items.write` | `mimir.items.create`, `mimir.items.update`, and `mimir.items.reprocess` |
 | `ui.commands`, `ui.preview` | Required to run the [client hook](#7-client-plugins-mimir-desktop) of the same name. No effect in `mimir-server` |
-| `ui.slot`, `clipboard.read`, `clipboard.write` | Reserved: no hook or host function uses them yet |
 
 `mimir.plugin_id`, `mimir.config`, `mimir.log`, `mimir.crypto`, `mimir.json`, `mimir.base64`, `mimir.html`, and `mimir.image` need no permission.
 
@@ -438,7 +465,7 @@ Permissions are checked when a function is called. Without `pcall`, a missing pe
 |---|---|
 | VM memory per invocation | 32 MiB, including HTTP bodies, blob bytes, and their JSON or base64 copies held as strings |
 | Startup load, `auth.resolve`, `item.ingest.before`, `ui.commands`, `ui.preview` | 200 ms wall clock, including all host calls |
-| `item.extract`, `item.classify`, `item.post`, `item.deleted` | 30 s wall clock, including all host calls |
+| `item.extract`, `item.classify`, `item.post`, `item.updated`, `item.deleted` | 30 s wall clock, including all host calls |
 | `plugin.action` | 90 s wall clock, including all host calls |
 
 These are not configurable in `mimir.toml`. Running past a limit fails the hook, and `pcall` cannot be used to keep running after a timeout.
@@ -477,6 +504,7 @@ The host fixes `owner_id` and the current item for each invocation. No API accep
 | `auth.resolve` | Error | Error | Error | Error |
 | `item.ingest.before` | Owner | Owner | Owner | Error |
 | `item.extract`, `item.classify`, `item.post` | Owner | Owner | Owner | Current item |
+| `item.updated` | Owner | Owner | Owner | Error |
 | `item.deleted` | Owner | Owner | Owner | Error |
 | `plugin.action` | Calling user | Calling user | Calling user | Error |
 
@@ -708,6 +736,25 @@ local preview = mimir.blobs.write({
 ```lua
 mimir.items.search(options: ItemsSearchOptions?) -> ItemsPage
 mimir.items.get(id: string) -> ItemDetail?
+mimir.items.create(options: ItemCreateOptions) -> ItemSummary
+mimir.items.update(id: string, patch: ItemUpdateOptions) -> ItemSummary
+mimir.items.reprocess(id: string, plugin_id: string?) -> ItemSummary
+
+type ItemCreateOptions = {
+	source_url: string?,
+	raw_text: string?,
+	user_note: string?,
+	user_tags: { string }?,
+	visibility: ("private" | "unlisted" | "public")?,
+}
+
+type ItemUpdateOptions = {
+	user_note: string?,
+	user_title: string?,
+	user_category: string?,
+	user_tags: { string }?,
+	removed_tags: { string }?,
+}
 
 type ItemsSearchOptions = {
 	q: string?,
@@ -732,6 +779,13 @@ Requires `items.read` and an owner scope. Deleted items are never returned.
 - `limit` defaults to 50 and is clamped to 1–100. Pass `next_cursor` back as `cursor` to read the next page. It is `nil` on the last page.
 - `get` returns `nil` if the item is missing or belongs to another owner.
 - Items count toward the 32 MiB limit, so keep only the fields you need when you read many pages.
+
+`create`, `update`, and `reprocess` require `items.write` and an owner scope, and act only on the owner's items.
+
+- `create` needs `source_url` or `raw_text`. A `source_url` that the owner already saved is merged into that item, as with `POST /v1/items`. `item.ingest.before` hooks do not run. The new item enters the pipeline like any capture.
+- `update` changes only the fields you pass. An empty string or a JSON `null` (for example from `ctx.input`) clears `user_note`, `user_title`, or `user_category`. Resolved fields are recomputed right away.
+- `reprocess` drops existing enrichments and queues the pipeline again, for every plugin or only `plugin_id`.
+- Each call publishes the same events as the HTTP API and wakes the worker.
 
 ### Calling AI models
 
@@ -758,7 +812,33 @@ There is no AI function in the host. A plugin that calls a model builds the prov
   false_description = "The item merely shows plants or mentions a garden in passing"
   ```
 
-- A tag is kept when its probability reaches `tag_threshold`, which is 0.8 by default. Set `tags` and `tag_threshold` with `mimir ai configure` or in the launcher's settings. `categories` is empty by default, so no category is asked for; list categories in `mimir.toml` only if your own plugins still need one.
+- A tag is kept when its probability reaches its threshold. Set `tags` and `tag_threshold` with `mimir ai configure` or in the launcher's settings. `categories` is empty by default, so no category is asked for; list categories in `mimir.toml` only if your own plugins still need one.
+- `kind_descriptions` replaces the description of a kind in the `taxonomy` question, for example `{ bookmark = "A product homepage or tool saved to open later" }`. Keys are matched in lowercase and a blank value keeps the built-in text.
+- `send_url_preview_image` (default `true`) also sends the cover image of a saved web page, such as its `og:image` preview, with the text. Set it to `false` to classify pages from text only. Images and screenshots are always sent.
+
+Every tag has a threshold, chosen in this order:
+
+1. `tag_thresholds`, a table of manual pins such as `{ web = 0.9 }`. A pin always wins.
+2. The threshold learned from your corrections, when `learn_from_feedback` is `true` (the default).
+3. `tag_threshold`, 0.8 by default.
+
+The classifier learns through the `item.updated` hook, and only from tag edits on items it scored: editing a title or a note changes nothing.
+
+| Correction | Recorded as | Effect on the learned threshold |
+|---|---|---|
+| You remove a tag the classifier applied or scored | `fp` | Raised to just above that item's score, plus `learning_rate` |
+| You add a tag the classifier scored below its threshold | `fn` | Lowered to just below that item's score, minus `learning_rate` |
+| You add a tag the classifier had already applied | `tp` | Moved down by half of `learning_rate`, never below that item's score |
+
+`learning_rate` (0.06 by default, clamped to 0.005–0.25) sets the step. Learned thresholds stay between `min_learned_threshold` (0.45) and `max_learned_threshold` (0.95). The state lives in the plugin's `mimir.kv` under `feedback_v1`, separately for each owner, and two actions inspect and reset it:
+
+```sh
+curl -X POST "$MIMIR/v1/plugins/classifier-system1/actions/feedback_status"
+curl -X POST "$MIMIR/v1/plugins/classifier-system1/actions/reset_feedback" -d '{"input":{"tag":"web"}}'
+curl -X POST "$MIMIR/v1/plugins/classifier-system1/actions/reset_feedback"
+```
+
+`feedback_status` returns `learn_from_feedback`, `default_threshold`, `manual_thresholds`, `learned_thresholds`, the `tp`, `fp`, and `fn` counts per tag in `stats`, and the last 40 corrections in `recent`. `reset_feedback` forgets one tag when the input names it, or everything otherwise.
 
 To add a protocol, copy the plugin directory to `~/.config/mimir/plugins`, keep its `id`, and add an entry to the `PROTOCOLS` table in `init.luau`. Then select it with `mimir ai configure --protocol <name>` or the **Protocol** field in the launcher's settings.
 
@@ -766,8 +846,9 @@ To add a protocol, copy the plugin directory to `~/.config/mimir/plugins`, keep 
 
 - `POST /v1/plugins/taxonomy-gardener/actions/propose` sends the latest `max_items` items (1 to 100, 40 by default) to `POST <base_url>/chat/completions` in JSON mode. Any OpenAI-compatible server works.
 - The optional input is `{ tags, tag_descriptions }`, the current settings of `classifier-system1`. A plugin cannot read another plugin's config, so the caller passes them.
+- Each item in the prompt carries its `user_tags` and `removed_tags`. For up to 25 corrected items per run, the plugin reads the item with `mimir.items.get` and adds the classifier's `auto_tags`, the `missed_tags` you added by hand, the `rejected_auto_tags` you removed, and their `correction_scores`. A top-level `corrections` object counts `false_positives`, `false_negatives`, and `confirmed` per tag, and the instructions ask the model to tighten or broaden the descriptions of those tags first and to propose tags you keep adding by hand.
 - The result holds `analyzed_count`, `untagged_count`, `model`, and three lists: `new_tags`, `improved_tags`, and `new_collections`. The plugin drops suggestions that repeat an existing name, and item IDs that were not in the batch. An empty vault returns empty lists without a request.
-- `mimir garden run` and the launcher (Ctrl+Shift+G) show the result and apply what you accept. Accepted tags go into `tags` and `tag_descriptions` of `classifier-system1`, so the next classification uses them.
+- `mimir garden run` and the launcher (Ctrl+Shift+G) show the result and apply what you accept. Accepted tags go into `tags` and `tag_descriptions` of `classifier-system1` through `PATCH /v1/plugins/classifier-system1`, so the next classification uses them without a restart, on local and remote servers alike.
 - `api_key` and `api_key_env` work as in `classifier-system1`. `timeout_ms` is 60000 by default.
 
 When you write your own:
@@ -879,7 +960,8 @@ Once `status` is `ready`, `resolved_tags` contains `long-read`, and `enrichments
 9. Check `response.status`, and wrap optional host calls in `pcall`.
 10. Make external side effects idempotent, because stages can be retried.
 11. Keep returned text valid UTF-8, and store binary data with `mimir.blobs.write`.
-12. Add the plugin to `[plugins].enabled` alongside the auth plugin, restart the server, and confirm it in `GET /v1/plugins`.
+12. Run `mimir-server --check-plugin <plugin-dir>` and fix every error it reports.
+13. Add the plugin to `[plugins].enabled` alongside the auth plugin (or enable it with `PATCH /v1/plugins/{id}`), restart the server unless `plugins.hot_reload` is on, and confirm it in `GET /v1/plugins`.
 
 ## 7. Client Plugins (Mimir Desktop)
 

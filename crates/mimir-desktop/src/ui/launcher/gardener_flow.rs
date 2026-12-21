@@ -1,61 +1,42 @@
 use gpui::{Context, Window};
-use mimir_platform::{
-    GardenerSettings, ProfileConfig, load_ai_settings, load_gardener_settings,
-    save_gardener_settings,
-};
+use mimir_protocol::{PluginInfo, UpdatePluginRequest};
 
 use super::super::gardener::{GardenReview, GardenerChoice, GardenerForm, Review, ReviewPhase};
 use super::super::text_input::InputEvent;
-use super::{Launcher, Page};
+use super::{Launcher, Page, Pending};
 use crate::error::DesktopResult;
 use crate::garden::{ApplyReport, GardenTarget, apply_proposal};
+use crate::plugin_settings::{
+    CLASSIFIER_PLUGIN, GARDENER_PLUGIN, SavedClassifier, SavedGardener, classifier_settings,
+    find_plugin, gardener_request, gardener_settings, missing_plugin,
+};
 use crate::recall::{ConnectionStatus, RecallCommand, RecallHandle, Toast, Tone};
-use crate::services::ProfileSwitcher;
 
 impl Launcher {
     pub(super) fn open_garden(&mut self, cx: &mut Context<Self>) {
         self.recall.send(RecallCommand::CancelDelete);
-        let Some(saved) = self.gardener_settings(cx) else {
-            return;
-        };
-        if saved.enabled {
+        self.with_server_plugins(Pending::Garden, cx);
+    }
+
+    pub fn open_gardener_settings(&mut self, cx: &mut Context<Self>) {
+        self.with_server_plugins(Pending::Gardener, cx);
+    }
+
+    pub(super) fn show_garden(&mut self, saved: SavedGardener, cx: &mut Context<Self>) {
+        if saved.settings.enabled {
             let phase = ReviewPhase::Idle {
-                model: saved.model,
-                max_items: saved.max_items,
+                model: saved.settings.model,
+                max_items: saved.settings.max_items,
             };
-            let review = GardenReview::new(phase, self.uses_remote_profile(), cx);
+            let review = GardenReview::new(phase, cx);
             self.set_page(Page::Garden(review), cx);
         } else {
             self.show_gardener_form(saved, cx);
         }
     }
 
-    pub fn open_gardener_settings(&mut self, cx: &mut Context<Self>) {
-        if let Some(saved) = self.gardener_settings(cx) {
-            self.show_gardener_form(saved, cx);
-        }
-    }
-
-    fn gardener_settings(&mut self, cx: &mut Context<Self>) -> Option<GardenerSettings> {
-        let path = self.profiles.local_server_config(&self.state.profile);
-        match load_gardener_settings(&path) {
-            Ok(saved) => Some(saved),
-            Err(err) => {
-                self.show_toast(Toast::new(Tone::Error, err.to_string()), cx);
-                None
-            }
-        }
-    }
-
-    fn uses_remote_profile(&self) -> bool {
-        matches!(
-            self.profiles.get(&self.state.profile),
-            Some(ProfileConfig::Remote(_))
-        )
-    }
-
-    fn show_gardener_form(&mut self, saved: GardenerSettings, cx: &mut Context<Self>) {
-        let form = GardenerForm::new(saved, self.uses_remote_profile(), cx);
+    pub(super) fn show_gardener_form(&mut self, saved: SavedGardener, cx: &mut Context<Self>) {
+        let form = GardenerForm::new(saved, cx);
         for input in form.inputs() {
             cx.subscribe(input, |this, _, event, cx| {
                 if let (InputEvent::Edited(_), Some(form)) = (event, this.gardener_form()) {
@@ -95,7 +76,6 @@ impl Launcher {
     }
 
     pub fn save_gardener(&mut self, runs: bool, cx: &mut Context<Self>) {
-        let path = self.profiles.local_server_config(&self.state.profile);
         let Some(form) = self.gardener_form() else {
             return;
         };
@@ -107,12 +87,8 @@ impl Launcher {
             return;
         }
         cx.notify();
-        let saved = form.settings(runs, cx).and_then(|settings| {
-            save_gardener_settings(&path, &settings).map_err(|err| err.to_string())?;
-            Ok(settings.enabled)
-        });
-        let is_enabled = match saved {
-            Ok(is_enabled) => is_enabled,
+        let change = match form.change(runs, cx) {
+            Ok(change) => change,
             Err(problem) => {
                 form.problem = Some(problem);
                 return;
@@ -120,24 +96,52 @@ impl Launcher {
         };
         form.is_saving = true;
 
+        let updated = self
+            .recall
+            .update_plugin(GARDENER_PLUGIN.to_string(), gardener_request(&change));
         let serial = self.page_serial;
-        let profiles = self.profiles.clone();
         cx.spawn(async move |this, cx| {
-            let restarted = profiles.restart_managed_server().await;
+            let updated = updated.await;
             let finished = this.update(cx, |this, cx| {
-                let is_current = this.page_serial == serial;
-                if is_current && runs {
-                    this.start_garden_review(cx);
-                } else if is_current {
-                    this.open_gardener_settings(cx);
-                }
-                this.show_toast(saved_toast(is_enabled, restarted), cx);
+                this.finish_gardener_save(serial, runs, updated, cx);
             });
             if finished.is_err() {
-                tracing::debug!("launcher closed before the server restarted");
+                tracing::debug!("launcher closed before the gardener settings were saved");
             }
         })
         .detach();
+    }
+
+    fn finish_gardener_save(
+        &mut self,
+        serial: u64,
+        runs: bool,
+        updated: DesktopResult<PluginInfo>,
+        cx: &mut Context<Self>,
+    ) {
+        let is_current = self.page_serial == serial;
+        match updated {
+            Ok(plugin) => {
+                if is_current && runs {
+                    self.start_garden_review(cx);
+                } else if is_current {
+                    self.show_gardener_form(gardener_settings(&plugin), cx);
+                }
+                let state = if plugin.enabled { "on" } else { "off" };
+                let message = format!("The gardener is {state}");
+                self.show_toast(Toast::new(Tone::Success, message), cx);
+            }
+            Err(err) => {
+                if is_current && let Some(form) = self.gardener_form() {
+                    form.is_saving = false;
+                    form.problem = Some(err.to_string());
+                    cx.notify();
+                    return;
+                }
+                let message = format!("The gardener settings were not saved: {err}");
+                self.show_toast(Toast::new(Tone::Error, message), cx);
+            }
+        }
     }
 
     pub fn rerun_gardener(&mut self, cx: &mut Context<Self>) {
@@ -150,31 +154,28 @@ impl Launcher {
     }
 
     fn start_garden_review(&mut self, cx: &mut Context<Self>) {
-        let path = self.profiles.local_server_config(&self.state.profile);
-        let phase = match (load_ai_settings(&path), self.recall.state().connection) {
-            (Err(err), _) => ReviewPhase::Failed(err.to_string()),
-            (Ok(_), ConnectionStatus::Error(reason)) => ReviewPhase::Failed(reason),
-            (Ok(taxonomy), _) => {
-                let proposed = self.recall.garden_propose(taxonomy);
-                let task = cx.spawn(async move |this, cx| {
-                    let phase = match proposed.await {
-                        Ok(proposal) => ReviewPhase::Ready(Review::new(proposal)),
-                        Err(err) => ReviewPhase::Failed(err.to_string()),
-                    };
-                    let shown = this.update(cx, |this, cx| {
-                        if let Some(review) = this.garden_review() {
-                            review.phase = phase;
-                            cx.notify();
-                        }
-                    });
-                    if shown.is_err() {
-                        tracing::debug!("launcher closed before the gardener answered");
+        let phase = if let ConnectionStatus::Error(reason) = self.recall.state().connection {
+            ReviewPhase::Failed(reason)
+        } else {
+            let proposed = self.recall.garden_propose();
+            let task = cx.spawn(async move |this, cx| {
+                let phase = match proposed.await {
+                    Ok(proposal) => ReviewPhase::Ready(Review::new(proposal)),
+                    Err(err) => ReviewPhase::Failed(err.to_string()),
+                };
+                let shown = this.update(cx, |this, cx| {
+                    if let Some(review) = this.garden_review() {
+                        review.phase = phase;
+                        cx.notify();
                     }
                 });
-                ReviewPhase::Analyzing { _task: task }
-            }
+                if shown.is_err() {
+                    tracing::debug!("launcher closed before the gardener answered");
+                }
+            });
+            ReviewPhase::Analyzing { _task: task }
         };
-        let review = GardenReview::new(phase, self.uses_remote_profile(), cx);
+        let review = GardenReview::new(phase, cx);
         self.set_page(Page::Garden(review), cx);
     }
 
@@ -197,11 +198,7 @@ impl Launcher {
     }
 
     pub fn apply_garden(&mut self, reprocesses: bool, cx: &mut Context<Self>) {
-        let path = self.profiles.local_server_config(&self.state.profile);
-        let mut target = LauncherGarden {
-            profiles: self.profiles.clone(),
-            recall: self.recall.clone(),
-        };
+        let mut target = LauncherGarden(self.recall.clone());
         let Some(GardenReview {
             phase: ReviewPhase::Ready(review),
             ..
@@ -223,7 +220,7 @@ impl Launcher {
 
         let serial = self.page_serial;
         cx.spawn(async move |this, cx| {
-            let applied = apply_proposal(&accepted, &path, reprocesses, &mut target).await;
+            let applied = apply_proposal(&accepted, reprocesses, &mut target).await;
             let finished = this.update(cx, |this, cx| this.finish_garden(serial, applied, cx));
             if finished.is_err() {
                 tracing::debug!("launcher closed before the suggestions were applied");
@@ -266,22 +263,31 @@ impl Launcher {
     }
 }
 
-struct LauncherGarden {
-    profiles: ProfileSwitcher,
-    recall: RecallHandle,
-}
+struct LauncherGarden(RecallHandle);
 
 impl GardenTarget for LauncherGarden {
-    async fn reload_taxonomy(&mut self) -> DesktopResult<bool> {
-        self.profiles.restart_managed_server().await
+    async fn taxonomy(&mut self) -> DesktopResult<SavedClassifier> {
+        let plugins = self.0.fetch_plugins().await?;
+        find_plugin(&plugins, CLASSIFIER_PLUGIN)
+            .map(classifier_settings)
+            .ok_or_else(|| missing_plugin(CLASSIFIER_PLUGIN))
+    }
+
+    async fn update_classifier(
+        &mut self,
+        request: UpdatePluginRequest,
+    ) -> DesktopResult<PluginInfo> {
+        self.0
+            .update_plugin(CLASSIFIER_PLUGIN.to_string(), request)
+            .await
     }
 
     async fn create_collections(&mut self, names: Vec<String>) -> DesktopResult<usize> {
-        self.recall.garden_apply_collections(names).await
+        self.0.garden_apply_collections(names).await
     }
 
     async fn reprocess(&mut self, item_ids: Vec<String>) -> DesktopResult<usize> {
-        self.recall.reprocess_items(item_ids).await
+        self.0.reprocess_items(item_ids).await
     }
 }
 
@@ -291,16 +297,4 @@ fn applied_toast(report: &ApplyReport) -> Toast {
     }
     let notices = report.notices.join(". ");
     Toast::new(Tone::Warning, format!("{}. {notices}", report.summary()))
-}
-
-fn saved_toast(is_enabled: bool, restarted: DesktopResult<bool>) -> Toast {
-    let state = if is_enabled { "on" } else { "off" };
-    match restarted {
-        Ok(true) => Toast::new(Tone::Success, format!("The gardener is {state}")),
-        Ok(false) => Toast::new(
-            Tone::Success,
-            format!("The gardener is {state} for the local server"),
-        ),
-        Err(err) => Toast::new(Tone::Warning, format!("Saved, but {err}")),
-    }
 }

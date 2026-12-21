@@ -1,24 +1,22 @@
 use gpui::{Context, Window};
-use mimir_platform::{ProfileConfig, load_ai_settings, save_ai_settings};
+use mimir_protocol::PluginInfo;
 
 use super::super::ai_form::{AiChoice, AiForm};
 use super::super::text_input::InputEvent;
-use super::{Launcher, Page};
+use super::{Launcher, Page, Pending};
 use crate::error::DesktopResult;
+use crate::plugin_settings::{
+    CLASSIFIER_PLUGIN, SavedClassifier, classifier_request, classifier_settings,
+};
 use crate::recall::{Toast, Tone};
 
 impl Launcher {
     pub(super) fn open_ai_form(&mut self, cx: &mut Context<Self>) {
-        let active = &self.state.profile;
-        let is_remote = matches!(self.profiles.get(active), Some(ProfileConfig::Remote(_)));
-        let saved = match load_ai_settings(&self.profiles.local_server_config(active)) {
-            Ok(saved) => saved,
-            Err(err) => {
-                self.show_toast(Toast::new(Tone::Error, err.to_string()), cx);
-                return;
-            }
-        };
-        let form = AiForm::new(saved, is_remote, cx);
+        self.with_server_plugins(Pending::Classifier, cx);
+    }
+
+    pub(super) fn show_ai_form(&mut self, saved: SavedClassifier, cx: &mut Context<Self>) {
+        let form = AiForm::new(saved, cx);
         for input in form.inputs() {
             cx.subscribe(input, |this, _, event, cx| {
                 if let (InputEvent::Edited(_), Page::Classifier(form)) = (event, &mut this.page) {
@@ -51,13 +49,8 @@ impl Launcher {
             return;
         }
         cx.notify();
-        let path = self.profiles.local_server_config(&self.state.profile);
-        let saved = form.settings(cx).and_then(|settings| {
-            save_ai_settings(&path, &settings).map_err(|err| err.to_string())?;
-            Ok(settings)
-        });
-        let settings = match saved {
-            Ok(settings) => settings,
+        let change = match form.change(cx) {
+            Ok(change) => change,
             Err(problem) => {
                 form.problem = Some(problem);
                 return;
@@ -65,32 +58,46 @@ impl Launcher {
         };
         form.is_saving = true;
 
+        let updated = self
+            .recall
+            .update_plugin(CLASSIFIER_PLUGIN.to_string(), classifier_request(&change));
         let serial = self.page_serial;
-        let profiles = self.profiles.clone();
         cx.spawn(async move |this, cx| {
-            let restarted = profiles.restart_managed_server().await;
-            let finished = this.update(cx, |this, cx| {
-                if this.page_serial == serial {
-                    this.open_ai_form(cx);
-                }
-                this.show_toast(saved_toast(settings.enabled, restarted), cx);
-            });
+            let updated = updated.await;
+            let finished = this.update(cx, |this, cx| this.finish_ai_save(serial, updated, cx));
             if finished.is_err() {
-                tracing::debug!("launcher closed before the server restarted");
+                tracing::debug!("launcher closed before the classifier settings were saved");
             }
         })
         .detach();
     }
-}
 
-fn saved_toast(is_enabled: bool, restarted: DesktopResult<bool>) -> Toast {
-    let state = if is_enabled { "on" } else { "off" };
-    match restarted {
-        Ok(true) => Toast::new(Tone::Success, format!("The AI classifier is {state}")),
-        Ok(false) => Toast::new(
-            Tone::Success,
-            format!("The AI classifier is {state} for the local server"),
-        ),
-        Err(err) => Toast::new(Tone::Warning, format!("Saved, but {err}")),
+    fn finish_ai_save(
+        &mut self,
+        serial: u64,
+        updated: DesktopResult<PluginInfo>,
+        cx: &mut Context<Self>,
+    ) {
+        let is_current = self.page_serial == serial;
+        match updated {
+            Ok(plugin) => {
+                if is_current {
+                    self.show_ai_form(classifier_settings(&plugin), cx);
+                }
+                let state = if plugin.enabled { "on" } else { "off" };
+                let message = format!("The AI classifier is {state}");
+                self.show_toast(Toast::new(Tone::Success, message), cx);
+            }
+            Err(err) => {
+                if is_current && let Page::Classifier(form) = &mut self.page {
+                    form.is_saving = false;
+                    form.problem = Some(err.to_string());
+                    cx.notify();
+                    return;
+                }
+                let message = format!("The AI classifier settings were not saved: {err}");
+                self.show_toast(Toast::new(Tone::Error, message), cx);
+            }
+        }
     }
 }

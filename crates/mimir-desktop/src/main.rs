@@ -3,12 +3,13 @@ use std::sync::Arc;
 
 use mimir_desktop::ai::commands::run_ai_command;
 use mimir_desktop::cli::{
-    Action, AiOptions, GardenOptions, Invocation, LaunchOptions, ProfileOptions, USAGE,
+    Action, AiOptions, GardenOptions, Invocation, LaunchOptions, McpOptions, ProfileOptions, USAGE,
     VaultOptions, parse_args,
 };
 use mimir_desktop::error::{DesktopError, DesktopResult};
 use mimir_desktop::garden::commands::run_garden_command;
 use mimir_desktop::instance::{Wake, wake};
+use mimir_desktop::mcp::run_mcp_command;
 use mimir_desktop::palette::palette;
 use mimir_desktop::plugins::ClientPlugins;
 use mimir_desktop::profile::ProfileStore;
@@ -26,6 +27,7 @@ use tokio::runtime::{Builder, Runtime};
 use tracing_subscriber::EnvFilter;
 
 const DEFAULT_LOG_FILTER: &str = "warn,mimir=info,mimir_desktop=info";
+const MCP_WORKER_THREADS: usize = 2;
 
 fn main() -> ExitCode {
     let invocation = match parse_args(std::env::args().skip(1)) {
@@ -53,6 +55,7 @@ fn main() -> ExitCode {
         Invocation::Ai(options) => manage_ai(options),
         Invocation::Garden(options) => manage_garden(options),
         Invocation::Vault(options) => manage_vault(options),
+        Invocation::Mcp(options) => serve_mcp(options),
         Invocation::Help => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -97,9 +100,19 @@ fn manage_garden(options: GardenOptions) -> DesktopResult<()> {
 }
 
 fn manage_vault(options: VaultOptions) -> DesktopResult<()> {
-    let report = client_runtime()?.block_on(run_vault_command(options))?;
+    let report =
+        client_runtime()?.block_on(run_vault_command(options, &mut std::io::stdin().lock()))?;
     println!("{report}");
     Ok(())
+}
+
+fn serve_mcp(options: McpOptions) -> DesktopResult<()> {
+    Builder::new_multi_thread()
+        .worker_threads(MCP_WORKER_THREADS)
+        .enable_all()
+        .build()
+        .map_err(DesktopError::Runtime)?
+        .block_on(run_mcp_command(options))
 }
 
 const fn instant_capture(action: Action) -> Option<InstantCapture> {
@@ -142,6 +155,7 @@ fn launch(options: LaunchOptions) -> DesktopResult<()> {
     let clipboard: Arc<dyn Clipboard> = Arc::new(SystemClipboard);
     let plugins = ClientPlugins::load(profiles.plugins());
     let startup_warning = plugins.startup_warning();
+    let client_plugins = plugins.statuses();
     let (recall, recall_driver) = recall(Arc::clone(&clipboard), plugins.clone());
     let (palette, palette_driver) = palette(Arc::clone(&clipboard), plugins);
     let devices = CaptureDevices {
@@ -176,6 +190,7 @@ fn launch(options: LaunchOptions) -> DesktopResult<()> {
         recall,
         palette,
         startup_warning,
+        client_plugins,
         profiles: services.profiles(),
         sources: services.capture_sources(),
         requests,

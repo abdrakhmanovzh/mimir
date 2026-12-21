@@ -8,6 +8,8 @@ mod common;
 mod garden;
 mod instance;
 mod instant;
+#[cfg(unix)]
+mod mcp;
 mod plugins;
 mod profiles;
 mod recall;

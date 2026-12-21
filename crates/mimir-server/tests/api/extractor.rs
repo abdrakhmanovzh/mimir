@@ -206,6 +206,7 @@ async fn start_worker(builder: TestAppBuilder) -> TestApp {
             poll_interval_ms: 20,
             base_backoff_ms: 0,
             max_attempts: MAX_ATTEMPTS,
+            ..WorkerSettings::default()
         })
         .build()
         .await;

@@ -17,6 +17,7 @@ use super::text_input;
 use crate::capture::CaptureDraft;
 use crate::error::{DesktopError, DesktopResult};
 use crate::palette::PaletteHandle;
+use crate::plugins::ClientPluginStatus;
 use crate::recall::{RecallCommand, RecallHandle, Toast, Tone};
 use crate::services::{
     CaptureSources, ProfileSwitcher, ShutdownHandle, WindowCommand, WindowRequest, WindowRequests,
@@ -36,6 +37,7 @@ pub struct LauncherSession {
     pub recall: RecallHandle,
     pub palette: PaletteHandle,
     pub startup_warning: Option<String>,
+    pub client_plugins: Vec<ClientPluginStatus>,
     pub profiles: ProfileSwitcher,
     pub sources: CaptureSources,
     pub requests: WindowRequests,
@@ -71,6 +73,7 @@ async fn serve_window(session: LauncherSession, cx: &mut AsyncApp) -> DesktopRes
         recall,
         palette,
         startup_warning,
+        client_plugins,
         profiles,
         sources,
         requests,
@@ -84,8 +87,14 @@ async fn serve_window(session: LauncherSession, cx: &mut AsyncApp) -> DesktopRes
             ));
         }
         Ok(cx.new(|cx| {
-            let mut launcher =
-                Launcher::new(recall.clone(), palette, profiles, requests.clone(), cx);
+            let mut launcher = Launcher::new(
+                recall.clone(),
+                palette,
+                profiles,
+                requests.clone(),
+                client_plugins,
+                cx,
+            );
             if let Some(warning) = startup_warning {
                 launcher.show_toast(Toast::new(Tone::Warning, warning), cx);
             }

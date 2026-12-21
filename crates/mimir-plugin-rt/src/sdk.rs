@@ -180,6 +180,22 @@ export type ItemsSearchOptions = {
     cursor: string?,
 }
 
+export type ItemCreateOptions = {
+    source_url: string?,
+    raw_text: string?,
+    user_note: string?,
+    user_tags: { string }?,
+    visibility: ("private" | "unlisted" | "public")?,
+}
+
+export type ItemUpdateOptions = {
+    user_note: string?,
+    user_title: string?,
+    user_category: string?,
+    user_tags: { string }?,
+    removed_tags: { string }?,
+}
+
 export type ItemsPage = {
     items: { ItemSummary },
     next_cursor: string?,
@@ -188,6 +204,21 @@ export type ItemsPage = {
 export type DeletedPayload = {
     item_id: string,
     owner_id: string,
+}
+
+export type ItemUpdatedPrevious = {
+    user_title: string?,
+    user_note: string?,
+    user_category: string?,
+    user_tags: { string },
+    removed_tags: { string },
+    visibility: "private" | "unlisted" | "public",
+}
+
+export type ItemUpdatedContext = {
+    item: ItemSummary,
+    previous: ItemUpdatedPrevious,
+    enrichments: { EnrichmentRecord },
 }
 
 export type PluginActionContext = {
@@ -205,6 +236,7 @@ export type ServerHooks = {
     ["item.extract"]: EnrichmentHook?,
     ["item.classify"]: EnrichmentHook?,
     ["item.post"]: EnrichmentHook?,
+    ["item.updated"]: ((ctx: ItemUpdatedContext) -> ())?,
     ["item.deleted"]: ((payload: DeletedPayload) -> ())?,
     ["plugin.action"]: PluginActionHook?,
 }
@@ -303,6 +335,9 @@ export type MimirSdk = {
     items: {
         search: (options: ItemsSearchOptions?) -> ItemsPage,
         get: (id: string) -> ItemDetail?,
+        create: (options: ItemCreateOptions) -> ItemSummary,
+        update: (id: string, patch: ItemUpdateOptions) -> ItemSummary,
+        reprocess: (id: string, plugin_id: string?) -> ItemSummary,
     },
 }
 

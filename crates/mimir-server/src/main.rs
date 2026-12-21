@@ -4,17 +4,21 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use mimir_core::BlobStore;
-use mimir_plugin_rt::{PluginRegistry, PluginTarget, RuntimeConfig, generate_luau_sdk};
-use mimir_server::config::{expand_home, home_dir};
+use mimir_plugin_rt::{
+    PluginRegistry, PluginTarget, RuntimeConfig, check_plugin_dir, generate_luau_sdk,
+};
+use mimir_protocol::PluginInfo;
+use mimir_server::config::{DEFAULT_CONFIG_FILENAME, expand_home, home_dir, resolve_config_path};
 use mimir_server::{
     AppSettings, AppState, ServerConfig, ServerHostBridge, Stores, build_router, bundled_plugins,
-    run_startup_recovery, spawn_worker,
+    run_startup_recovery, spawn_plugin_watcher, spawn_worker,
 };
 use mimir_storage::{LocalFsBlobStore, SqliteStorage};
 use tracing_subscriber::EnvFilter;
 
 const USAGE: &str = "Usage: mimir-server [--config <path>] [--bind <addr>] [--data-dir <dir>]
-       mimir-server --emit-sdk <path>";
+       mimir-server --emit-sdk <path>
+       mimir-server --check-plugin <dir>";
 
 #[derive(Debug, Default)]
 struct CliArgs {
@@ -22,6 +26,7 @@ struct CliArgs {
     bind: Option<SocketAddr>,
     data_dir: Option<PathBuf>,
     emit_sdk: Option<PathBuf>,
+    check_plugin: Option<PathBuf>,
     help: bool,
 }
 
@@ -55,6 +60,9 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<CliArgs, String>
             }
             "--data-dir" => parsed.data_dir = Some(PathBuf::from(value("--data-dir")?)),
             "--emit-sdk" => parsed.emit_sdk = Some(PathBuf::from(value("--emit-sdk")?)),
+            "--check-plugin" => {
+                parsed.check_plugin = Some(PathBuf::from(value("--check-plugin")?));
+            }
             "--help" | "-h" => parsed.help = true,
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -83,6 +91,10 @@ async fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    if let Some(dir) = &args.check_plugin {
+        return check_plugin(&expand_home(dir, home_dir().as_deref()));
+    }
+
     let result = match &args.emit_sdk {
         Some(path) => emit_sdk(&expand_home(path, home_dir().as_deref())),
         None => run(args).await,
@@ -106,8 +118,49 @@ fn emit_sdk(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("failed to write {}: {e}", path.display()))
 }
 
+fn check_plugin(dir: &Path) -> ExitCode {
+    match check_plugin_dir(dir) {
+        Ok(info) => {
+            println!("{}", plugin_summary(&info));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {}: {err}", dir.display());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn plugin_summary(info: &PluginInfo) -> String {
+    let list = |values: &[String]| {
+        if values.is_empty() {
+            "none".to_string()
+        } else {
+            values.join(", ")
+        }
+    };
+    format!(
+        "ok: {} {} ({})\ntarget: {}\nhooks: {}\npermissions: {}",
+        info.id,
+        info.version,
+        info.name,
+        info.target,
+        list(&info.hooks),
+        list(&info.permissions),
+    )
+}
+
 async fn run(args: CliArgs) -> Result<(), String> {
-    let mut config = ServerConfig::load(args.config.as_deref()).map_err(|e| e.to_string())?;
+    let config_path = resolve_config_path(
+        args.config.as_deref(),
+        Path::new(DEFAULT_CONFIG_FILENAME).is_file(),
+        home_dir().as_deref(),
+    );
+    let mut config = match config_path.as_deref() {
+        Some(path) if args.config.is_some() || path.is_file() => ServerConfig::load_from_path(path),
+        _ => ServerConfig::load(None),
+    }
+    .map_err(|e| e.to_string())?;
     if let Some(bind) = args.bind {
         config.server.bind = bind;
     }
@@ -128,18 +181,12 @@ async fn run(args: CliArgs) -> Result<(), String> {
     let blob_store: Arc<dyn BlobStore> = Arc::new(LocalFsBlobStore::new(blobs_dir));
     let stores = Stores::from_sqlite(&db, blob_store);
 
-    if config.plugins.hot_reload {
-        tracing::warn!(
-            "plugins.hot_reload is not supported by this build; restart to reload plugins"
-        );
-    }
-
     let host = Arc::new(ServerHostBridge::new(&stores));
     let enabled = config.effective_enabled_plugins();
     let registry = PluginRegistry::load(
         RuntimeConfig {
             embedded_plugins: bundled_plugins(),
-            plugin_dirs: config.plugins.dirs,
+            plugin_dirs: config.plugins.dirs.clone(),
             enabled: Some(enabled),
             target: PluginTarget::Server,
             plugin_configs: config.plugins.config,
@@ -156,6 +203,7 @@ async fn run(args: CliArgs) -> Result<(), String> {
             auth_plugin: config.auth.plugin.clone(),
             max_upload_bytes: config.server.max_upload_bytes,
             worker: config.worker,
+            config_path,
         },
     )
     .map_err(|e| e.to_string())?;
@@ -165,6 +213,13 @@ async fn run(args: CliArgs) -> Result<(), String> {
         .map_err(|e| format!("startup recovery failed: {e}"))?;
 
     let worker = spawn_worker(state.clone(), state.shutdown_receiver());
+    let watcher = config.plugins.hot_reload.then(|| {
+        spawn_plugin_watcher(
+            state.clone(),
+            config.plugins.dirs.clone(),
+            state.shutdown_receiver(),
+        )
+    });
 
     let listener = tokio::net::TcpListener::bind(config.server.bind)
         .await
@@ -189,6 +244,11 @@ async fn run(args: CliArgs) -> Result<(), String> {
     state.begin_shutdown();
     if let Err(err) = worker.await {
         tracing::error!(error = %err, "worker task panicked");
+    }
+    if let Some(watcher) = watcher
+        && let Err(err) = watcher.await
+    {
+        tracing::error!(error = %err, "plugin watcher task panicked");
     }
 
     served.map_err(|e| format!("server error: {e}"))
@@ -260,6 +320,7 @@ mod tests {
         assert!(parse_args(args(&["--bind"])).is_err());
         assert!(parse_args(args(&["--bind", "not-an-addr"])).is_err());
         assert!(parse_args(args(&["--emit-sdk"])).is_err());
+        assert!(parse_args(args(&["--check-plugin"])).is_err());
     }
 
     #[test]

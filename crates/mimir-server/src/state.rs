@@ -1,13 +1,16 @@
+use std::path::PathBuf;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use mimir_core::{BlobStore, CollectionStore, ItemStore, JobStore, PluginKvStore};
 use mimir_plugin_rt::{HookName, Permission, PluginRegistry};
 use mimir_storage::SqliteStorage;
 use thiserror::Error;
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Mutex, Notify, watch};
 
 use crate::config::{DEFAULT_MAX_UPLOAD_BYTES, WorkerSettings};
 use crate::events::EventBus;
+use crate::host::HostLink;
+use crate::item_writer::ItemWriter;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum StartupError {
@@ -30,6 +33,7 @@ pub struct Stores {
     pub collections: Arc<dyn CollectionStore>,
     pub jobs: Arc<dyn JobStore>,
     pub kv: Arc<dyn PluginKvStore>,
+    pub host_link: HostLink,
 }
 
 impl Stores {
@@ -41,6 +45,7 @@ impl Stores {
             collections: Arc::clone(db) as Arc<dyn CollectionStore>,
             jobs: Arc::clone(db) as Arc<dyn JobStore>,
             kv: Arc::clone(db) as Arc<dyn PluginKvStore>,
+            host_link: HostLink::default(),
         }
     }
 }
@@ -50,6 +55,7 @@ pub struct AppSettings {
     pub auth_plugin: String,
     pub max_upload_bytes: usize,
     pub worker: WorkerSettings,
+    pub config_path: Option<PathBuf>,
 }
 
 impl Default for AppSettings {
@@ -58,6 +64,7 @@ impl Default for AppSettings {
             auth_plugin: "auth-none".to_string(),
             max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
             worker: WorkerSettings::default(),
+            config_path: None,
         }
     }
 }
@@ -75,6 +82,8 @@ pub struct AppState {
     pub auth_plugin: Arc<str>,
     pub max_upload_bytes: usize,
     pub worker: WorkerSettings,
+    pub config_path: Option<Arc<PathBuf>>,
+    pub plugin_lock: Arc<Mutex<()>>,
     shutdown: Arc<watch::Sender<bool>>,
 }
 
@@ -87,7 +96,7 @@ impl AppState {
         validate_auth_plugin(&registry, &settings.auth_plugin)?;
         let (shutdown, _) = watch::channel(false);
 
-        Ok(Self {
+        let state = Self {
             items: stores.items,
             blobs: stores.blobs,
             collections: stores.collections,
@@ -99,8 +108,25 @@ impl AppState {
             auth_plugin: Arc::from(settings.auth_plugin),
             max_upload_bytes: settings.max_upload_bytes,
             worker: settings.worker,
+            config_path: settings.config_path.map(Arc::new),
+            plugin_lock: Arc::new(Mutex::new(())),
             shutdown: Arc::new(shutdown),
-        })
+        };
+        stores
+            .host_link
+            .attach(state.item_writer(), &state.registry);
+        Ok(state)
+    }
+
+    #[must_use]
+    pub fn item_writer(&self) -> ItemWriter {
+        ItemWriter {
+            items: Arc::clone(&self.items),
+            jobs: Arc::clone(&self.jobs),
+            events: self.events.clone(),
+            worker_notify: Arc::clone(&self.worker_notify),
+            max_attempts: self.worker.max_attempts,
+        }
     }
 
     #[must_use]

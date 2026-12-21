@@ -4,14 +4,14 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use mimir_protocol::BlobRole;
+use mimir_protocol::{BlobRole, PatchField, Visibility};
 use mlua::{Lua, LuaSerdeExt, LuaString, Table, Value as LuaValue};
 use serde_json::Value;
 
 use crate::error::PluginError;
 use crate::host::{
     BlobWriteRequest, DEFAULT_ITEMS_SEARCH_LIMIT, HostBridge, HttpPolicy, HttpRequest,
-    ItemsSearchRequest, MAX_ITEMS_SEARCH_LIMIT,
+    ItemCreateRequest, ItemUpdateRequest, ItemsSearchRequest, MAX_ITEMS_SEARCH_LIMIT,
 };
 use crate::html;
 use crate::image_ops::{
@@ -342,9 +342,10 @@ pub fn build_items_table(
     })?;
 
     let get_host = Arc::clone(host);
+    let get_owner = owner_id.clone();
     let get_fn = lua.create_async_function(move |lua, item_id: String| {
         let host = Arc::clone(&get_host);
-        let owner_id = owner_id.clone();
+        let owner_id = get_owner.clone();
         async move {
             access.ensure()?;
             let owner_id = require_scope(owner_id, "items.get requires an owner scope")?;
@@ -358,9 +359,146 @@ pub fn build_items_table(
         }
     })?;
 
+    let write_access = Access::of(manifest, Permission::ItemsWrite);
+
+    let create_host = Arc::clone(host);
+    let create_owner = owner_id.clone();
+    let create_fn = lua.create_async_function(move |lua, options: Table| {
+        let host = Arc::clone(&create_host);
+        let owner_id = create_owner.clone();
+        async move {
+            write_access.ensure()?;
+            let owner_id = require_scope(owner_id, "items.create requires an owner scope")?;
+            let request = item_create_request(&options)?;
+            let summary = host
+                .items_create(&owner_id, request)
+                .await
+                .map_err(|e| host_error(&e))?;
+            lua.to_value_with(&summary, lua_serialize_options())
+        }
+    })?;
+
+    let update_host = Arc::clone(host);
+    let update_owner = owner_id.clone();
+    let update_fn = lua.create_async_function(move |lua, (item_id, patch): (String, Table)| {
+        let host = Arc::clone(&update_host);
+        let owner_id = update_owner.clone();
+        async move {
+            write_access.ensure()?;
+            let owner_id = require_scope(owner_id, "items.update requires an owner scope")?;
+            let request = item_update_request(&patch)?;
+            let summary = host
+                .items_update(&owner_id, &item_id, request)
+                .await
+                .map_err(|e| host_error(&e))?;
+            lua.to_value_with(&summary, lua_serialize_options())
+        }
+    })?;
+
+    let reprocess_host = Arc::clone(host);
+    let reprocess_fn =
+        lua.create_async_function(move |lua, (item_id, plugin_id): (String, Option<String>)| {
+            let host = Arc::clone(&reprocess_host);
+            let owner_id = owner_id.clone();
+            async move {
+                write_access.ensure()?;
+                let owner_id = require_scope(owner_id, "items.reprocess requires an owner scope")?;
+                let plugin_id = plugin_id.filter(|id| !id.trim().is_empty());
+                let summary = host
+                    .items_reprocess(&owner_id, &item_id, plugin_id)
+                    .await
+                    .map_err(|e| host_error(&e))?;
+                lua.to_value_with(&summary, lua_serialize_options())
+            }
+        })?;
+
     table.set("search", search_fn)?;
     table.set("get", get_fn)?;
+    table.set("create", create_fn)?;
+    table.set("update", update_fn)?;
+    table.set("reprocess", reprocess_fn)?;
     Ok(table)
+}
+
+fn item_create_request(options: &Table) -> mlua::Result<ItemCreateRequest> {
+    let source_url = optional_text(options, "source_url")?;
+    let raw_text = optional_text(options, "raw_text")?;
+    if source_url.is_none() && raw_text.is_none() {
+        return Err(mlua::Error::RuntimeError(
+            "items.create requires source_url or raw_text".to_string(),
+        ));
+    }
+    let visibility = match optional_text(options, "visibility")? {
+        Some(raw) => Visibility::parse(raw.trim())
+            .ok_or_else(|| mlua::Error::RuntimeError(format!("invalid visibility: {raw}")))?,
+        None => Visibility::default(),
+    };
+    Ok(ItemCreateRequest {
+        source_url,
+        raw_text,
+        user_note: optional_text(options, "user_note")?,
+        user_tags: optional_strings(options, "user_tags")?.unwrap_or_default(),
+        visibility,
+    })
+}
+
+fn item_update_request(patch: &Table) -> mlua::Result<ItemUpdateRequest> {
+    Ok(ItemUpdateRequest {
+        user_note: patch_text(patch, "user_note")?,
+        user_title: patch_text(patch, "user_title")?,
+        user_category: patch_text(patch, "user_category")?,
+        user_tags: optional_strings(patch, "user_tags")?,
+        removed_tags: optional_strings(patch, "removed_tags")?,
+    })
+}
+
+fn optional_text(table: &Table, field: &str) -> mlua::Result<Option<String>> {
+    match table.get::<LuaValue>(field)? {
+        LuaValue::String(text) => {
+            let text = text.to_str()?.to_string();
+            Ok((!text.trim().is_empty()).then_some(text))
+        }
+        value if is_absent(&value) => Ok(None),
+        other => Err(field_type_error(field, "a string", &other)),
+    }
+}
+
+fn patch_text(table: &Table, field: &str) -> mlua::Result<PatchField<String>> {
+    match table.get::<LuaValue>(field)? {
+        LuaValue::Nil => Ok(PatchField::Missing),
+        LuaValue::String(text) => {
+            let text = text.to_str()?.to_string();
+            if text.trim().is_empty() {
+                Ok(PatchField::Null)
+            } else {
+                Ok(PatchField::Value(text))
+            }
+        }
+        value if is_absent(&value) => Ok(PatchField::Null),
+        other => Err(field_type_error(field, "a string or null", &other)),
+    }
+}
+
+fn optional_strings(table: &Table, field: &str) -> mlua::Result<Option<Vec<String>>> {
+    match table.get::<LuaValue>(field)? {
+        value if is_absent(&value) => Ok(None),
+        LuaValue::Table(list) => list
+            .sequence_values::<String>()
+            .collect::<mlua::Result<Vec<String>>>()
+            .map(Some),
+        other => Err(field_type_error(field, "a list of strings", &other)),
+    }
+}
+
+fn is_absent(value: &LuaValue) -> bool {
+    matches!(value, LuaValue::Nil) || *value == LuaValue::NULL
+}
+
+fn field_type_error(field: &str, expected: &str, value: &LuaValue) -> mlua::Error {
+    mlua::Error::RuntimeError(format!(
+        "{field} must be {expected}, got {}",
+        value.type_name()
+    ))
 }
 
 fn items_search_request(options: Option<&Table>) -> mlua::Result<ItemsSearchRequest> {

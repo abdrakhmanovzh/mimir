@@ -1,6 +1,8 @@
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -169,6 +171,26 @@ pub fn normalize_labels(labels: impl IntoIterator<Item = impl AsRef<str>>) -> Ve
 #[must_use]
 pub fn default_server_config_path() -> PathBuf {
     default_config_dir().join(SERVER_CONFIG_FILENAME)
+}
+
+#[must_use]
+pub fn server_restart_fingerprint(path: &Path) -> Option<u64> {
+    let raw = fs::read_to_string(path).ok()?;
+    let mut hasher = DefaultHasher::new();
+    match raw.parse::<Table>() {
+        Ok(mut table) => {
+            if let Some(Value::Table(plugins)) = table.get_mut("plugins") {
+                plugins.remove("enabled");
+                plugins.remove("config");
+                if plugins.is_empty() {
+                    table.remove("plugins");
+                }
+            }
+            table.to_string().hash(&mut hasher);
+        }
+        Err(_) => raw.hash(&mut hasher),
+    }
+    Some(hasher.finish())
 }
 
 pub fn load_ai_settings(path: &Path) -> PlatformResult<AiClassifierSettings> {

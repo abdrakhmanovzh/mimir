@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use mimir_core::{CoreError, CoreResult, EnrichmentInput, ItemPatch, JobRecord};
@@ -8,7 +9,7 @@ use mimir_protocol::{
 };
 use serde_json::Value;
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use tokio::task::{self, JoinError, JoinHandle, JoinSet};
 
 use crate::pipeline::{enqueue_stage, next_stage_after, stage_plugins};
 use crate::state::AppState;
@@ -30,14 +31,19 @@ pub async fn run_startup_recovery(state: &AppState) -> CoreResult<u64> {
 pub fn spawn_worker(state: AppState, mut shutdown: watch::Receiver<bool>) -> JoinHandle<()> {
     tokio::spawn(async move {
         let poll_interval = state.worker.poll_interval();
+        let concurrency = state.worker.concurrency.max(1);
+        let mut in_flight = InFlight::default();
         loop {
             if *shutdown.borrow() {
                 break;
             }
 
-            drain(&state, &shutdown).await;
+            in_flight.fill(&state, &shutdown, concurrency).await;
 
             tokio::select! {
+                Some(joined) = in_flight.tasks.join_next_with_id(), if !in_flight.tasks.is_empty() => {
+                    in_flight.settle(&state, joined).await;
+                }
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
                         break;
@@ -47,20 +53,60 @@ pub fn spawn_worker(state: AppState, mut shutdown: watch::Receiver<bool>) -> Joi
                 () = tokio::time::sleep(poll_interval) => {}
             }
         }
+        while let Some(joined) = in_flight.tasks.join_next_with_id().await {
+            in_flight.settle(&state, joined).await;
+        }
         tracing::debug!("worker stopped");
     })
 }
 
-async fn drain(state: &AppState, shutdown: &watch::Receiver<bool>) {
-    while !*shutdown.borrow() {
-        match process_next_job(state).await {
-            Ok(true) => {}
-            Ok(false) => break,
-            Err(err) => {
-                tracing::error!(error = %err, "worker failed to claim job");
-                break;
+#[derive(Default)]
+struct InFlight {
+    tasks: JoinSet<()>,
+    jobs: HashMap<task::Id, JobRecord>,
+}
+
+impl InFlight {
+    async fn fill(
+        &mut self,
+        state: &AppState,
+        shutdown: &watch::Receiver<bool>,
+        concurrency: usize,
+    ) {
+        while self.tasks.len() < concurrency && !*shutdown.borrow() {
+            match state.jobs.claim_next(now_ms()).await {
+                Ok(Some(job)) => {
+                    let task_state = state.clone();
+                    let task_job = job.clone();
+                    let handle = self
+                        .tasks
+                        .spawn(async move { run_job(&task_state, &task_job).await });
+                    self.jobs.insert(handle.id(), job);
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    tracing::error!(error = %err, "worker failed to claim job");
+                    break;
+                }
             }
         }
+    }
+
+    async fn settle(&mut self, state: &AppState, joined: Result<(task::Id, ()), JoinError>) {
+        let err = match joined {
+            Ok((id, ())) => {
+                self.jobs.remove(&id);
+                return;
+            }
+            Err(err) => err,
+        };
+        let Some(job) = self.jobs.remove(&err.id()) else {
+            tracing::error!(error = %err, "worker task for an unknown job aborted");
+            return;
+        };
+        tracing::error!(job = %job.id, item = %job.item_id, error = %err, "worker job task aborted");
+        let cause = CoreError::Internal(format!("job task aborted: {err}"));
+        handle_execution_error(state, &job, &cause).await;
     }
 }
 
@@ -76,13 +122,15 @@ pub async fn process_next_job(state: &AppState) -> CoreResult<bool> {
     let Some(job) = state.jobs.claim_next(now_ms()).await? else {
         return Ok(false);
     };
-
-    if let Err(err) = execute_job(state, &job).await {
-        tracing::error!(job = %job.id, item = %job.item_id, error = %err, "job execution failed");
-        handle_execution_error(state, &job, &err).await;
-    }
-
+    run_job(state, &job).await;
     Ok(true)
+}
+
+async fn run_job(state: &AppState, job: &JobRecord) {
+    if let Err(err) = execute_job(state, job).await {
+        tracing::error!(job = %job.id, item = %job.item_id, error = %err, "job execution failed");
+        handle_execution_error(state, job, &err).await;
+    }
 }
 
 async fn execute_job(state: &AppState, job: &JobRecord) -> CoreResult<()> {

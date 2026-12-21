@@ -4,7 +4,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use mimir_protocol::{
     BlobRole, BlobSummary, CollectionSummary, EnrichmentRecord, ItemDetail, ItemSummary, Page,
-    Visibility,
+    PatchField, Visibility,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -39,6 +39,36 @@ pub struct HookContext {
     pub enrichments: Vec<EnrichmentRecord>,
     #[serde(default)]
     pub collections: Vec<CollectionSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemUpdatedPrevious {
+    pub user_title: Option<String>,
+    pub user_note: Option<String>,
+    pub user_category: Option<String>,
+    pub user_tags: Vec<String>,
+    pub removed_tags: Vec<String>,
+    pub visibility: Visibility,
+}
+
+impl From<&ItemSummary> for ItemUpdatedPrevious {
+    fn from(item: &ItemSummary) -> Self {
+        Self {
+            user_title: item.user_title.clone(),
+            user_note: item.user_note.clone(),
+            user_category: item.user_category.clone(),
+            user_tags: item.user_tags.clone(),
+            removed_tags: item.removed_tags.clone(),
+            visibility: item.visibility,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ItemUpdatedContext {
+    pub item: ItemSummary,
+    pub previous: ItemUpdatedPrevious,
+    pub enrichments: Vec<EnrichmentRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,6 +146,28 @@ pub struct ItemsSearchRequest {
     pub cursor: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ItemCreateRequest {
+    pub source_url: Option<String>,
+    pub raw_text: Option<String>,
+    pub user_note: Option<String>,
+    pub user_tags: Vec<String>,
+    pub visibility: Visibility,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ItemUpdateRequest {
+    pub user_note: PatchField<String>,
+    pub user_title: PatchField<String>,
+    pub user_category: PatchField<String>,
+    pub user_tags: Option<Vec<String>>,
+    pub removed_tags: Option<Vec<String>>,
+}
+
+fn item_writes_unconfigured() -> PluginError {
+    PluginError::Host("item writes are not configured".to_string())
+}
+
 #[async_trait]
 pub trait HostBridge: Send + Sync {
     fn env_var(&self, name: &str) -> Option<String> {
@@ -190,6 +242,32 @@ pub trait HostBridge: Send + Sync {
         Err(PluginError::Host(
             "item storage is not configured".to_string(),
         ))
+    }
+
+    async fn items_create(
+        &self,
+        _owner_id: &str,
+        _req: ItemCreateRequest,
+    ) -> PluginResult<ItemSummary> {
+        Err(item_writes_unconfigured())
+    }
+
+    async fn items_update(
+        &self,
+        _owner_id: &str,
+        _item_id: &str,
+        _req: ItemUpdateRequest,
+    ) -> PluginResult<ItemSummary> {
+        Err(item_writes_unconfigured())
+    }
+
+    async fn items_reprocess(
+        &self,
+        _owner_id: &str,
+        _item_id: &str,
+        _plugin_id: Option<String>,
+    ) -> PluginResult<ItemSummary> {
+        Err(item_writes_unconfigured())
     }
 }
 

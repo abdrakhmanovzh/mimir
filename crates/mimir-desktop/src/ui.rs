@@ -8,6 +8,7 @@ mod icons;
 mod inspector;
 mod launcher;
 mod masonry;
+mod plugin_form;
 mod plugins;
 mod preview;
 mod profile_form;

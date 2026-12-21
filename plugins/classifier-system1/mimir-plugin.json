@@ -5,8 +5,8 @@
   "target": "server",
   "entry": "init.luau",
   "priority": 50,
-  "hooks": ["item.classify"],
-  "permissions": ["items.enrich", "blobs.read", "env.read", "network", "network.local"],
+  "hooks": ["item.classify", "item.updated", "plugin.action"],
+  "permissions": ["items.enrich", "blobs.read", "env.read", "kv", "network", "network.local"],
   "config_schema": {
     "protocol": {
       "type": "string",
@@ -22,7 +22,8 @@
     },
     "api_key": {
       "type": "string",
-      "default": ""
+      "default": "",
+      "secret": true
     },
     "api_key_env": {
       "type": "string",
@@ -59,6 +60,34 @@
     "tag_descriptions": {
       "type": "object",
       "default": {}
+    },
+    "send_url_preview_image": {
+      "type": "boolean",
+      "default": true
+    },
+    "kind_descriptions": {
+      "type": "object",
+      "default": {}
+    },
+    "tag_thresholds": {
+      "type": "object",
+      "default": {}
+    },
+    "learn_from_feedback": {
+      "type": "boolean",
+      "default": true
+    },
+    "learning_rate": {
+      "type": "number",
+      "default": 0.06
+    },
+    "min_learned_threshold": {
+      "type": "number",
+      "default": 0.45
+    },
+    "max_learned_threshold": {
+      "type": "number",
+      "default": 0.95
     }
   }
 }

@@ -340,18 +340,40 @@ async fn plugins_that_cannot_load_are_named_without_disabling_the_rest() {
     write_plugin(dir.path(), "toolbox", 50, TOOLBOX);
     write_plugin(dir.path(), "broken", 50, "return return");
 
+    let (on, off, failed) = (Some(true), Some(false), None);
     let cases = [
-        ("", Some("broken"), true),
-        ("enabled = [\"toolbox\"]", None, true),
-        ("enabled = [\"toolbox\", \"ghost\"]", Some("ghost"), true),
-        ("enabled = []", None, false),
+        (
+            "",
+            Some("broken"),
+            true,
+            vec![("broken", failed), ("toolbox", on)],
+        ),
+        (
+            "enabled = [\"toolbox\"]",
+            None,
+            true,
+            vec![("broken", off), ("toolbox", on)],
+        ),
+        (
+            "enabled = [\"toolbox\", \"ghost\"]",
+            Some("ghost"),
+            true,
+            vec![("broken", off), ("ghost", failed), ("toolbox", on)],
+        ),
+        (
+            "enabled = []",
+            None,
+            false,
+            vec![("broken", off), ("toolbox", off)],
+        ),
         (
             "enabled = [\"toolbox\"]\n[plugins.config.toolbox]\nnmae = \"Ada\"",
             Some("toolbox"),
             false,
+            vec![("broken", off), ("toolbox", failed)],
         ),
     ];
-    for (settings, blamed, has_commands) in cases {
+    for (settings, blamed, has_commands, statuses) in cases {
         let plugins = load_plugins(&dir, settings);
         let warning = plugins.startup_warning();
         match blamed {
@@ -360,5 +382,15 @@ async fn plugins_that_cannot_load_are_named_without_disabling_the_rest() {
         }
         let commands = plugins.commands(String::new(), None).await;
         assert_eq!(!commands.is_empty(), has_commands, "{settings}");
+        let listed: Vec<_> = plugins
+            .statuses()
+            .into_iter()
+            .map(|status| (status.id, status.error.is_none().then_some(status.enabled)))
+            .collect();
+        let expected: Vec<_> = statuses
+            .into_iter()
+            .map(|(id, state)| (id.to_string(), state))
+            .collect();
+        assert_eq!(listed, expected, "{settings}");
     }
 }

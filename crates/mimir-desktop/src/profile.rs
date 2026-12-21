@@ -6,8 +6,7 @@ use std::time::Duration;
 use mimir_client_sdk::{ClientAuth, ClientConfig, ClientError, MimirClient};
 use mimir_platform::{
     DesktopConfig, DesktopPluginsConfig, LocalServerConfig, ProfileConfig, RemoteAuth,
-    RemoteProfileConfig, default_server_config_path, paths::default_desktop_config_path,
-    profile::DEFAULT_PROFILE,
+    RemoteProfileConfig, paths::default_desktop_config_path,
 };
 use url::Url;
 
@@ -259,19 +258,6 @@ impl ProfileStore {
         }
         self.config = config;
     }
-}
-
-#[must_use]
-pub fn local_server_config(profiles: &Profiles, active: &str) -> PathBuf {
-    [active, DEFAULT_PROFILE]
-        .into_iter()
-        .filter_map(|name| profiles.get(name))
-        .chain(profiles.values())
-        .find_map(|profile| match profile {
-            ProfileConfig::LocalManaged(local) => Some(local.server_config_path()),
-            ProfileConfig::Remote(_) => None,
-        })
-        .unwrap_or_else(default_server_config_path)
 }
 
 #[must_use]

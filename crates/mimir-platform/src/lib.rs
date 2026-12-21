@@ -29,6 +29,6 @@ pub use server_config::{
     DEFAULT_AI_TAG_THRESHOLD, DEFAULT_AI_TAGS, DEFAULT_GARDENER_BASE_URL,
     DEFAULT_GARDENER_MAX_ITEMS, DEFAULT_GARDENER_MODEL, GardenerSettings, MAX_GARDENER_ITEMS,
     TagDescription, default_server_config_path, load_ai_settings, load_gardener_settings,
-    normalize_labels, save_ai_settings, save_gardener_settings,
+    normalize_labels, save_ai_settings, save_gardener_settings, server_restart_fingerprint,
 };
 pub use tray::{TrayEvent, TrayHandle};

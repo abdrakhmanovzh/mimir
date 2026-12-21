@@ -182,6 +182,11 @@ impl Launcher {
                     self.choose_in_gardener_form(choice, window, cx);
                 }
             }
+            Page::PluginConfig(form) => {
+                if let Some(choice) = form.neighbor_choice(is_forward, window) {
+                    self.choose_in_plugin_form(choice, window, cx);
+                }
+            }
             _ => {}
         }
     }

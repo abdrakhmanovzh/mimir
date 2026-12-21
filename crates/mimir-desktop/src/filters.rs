@@ -132,6 +132,9 @@ fn written(filter: &SearchFilter) -> String {
         SearchFilter::HasBlob => ("has", "blob"),
         SearchFilter::After(date) => ("after", date.as_str()),
         SearchFilter::Before(date) => ("before", date.as_str()),
+        SearchFilter::Status(status) => ("status", status.as_str()),
+        SearchFilter::Untagged => ("is", "untagged"),
+        SearchFilter::HasNote => ("has", "note"),
     };
     let value = value.replace('"', "");
     if value.contains(char::is_whitespace) {

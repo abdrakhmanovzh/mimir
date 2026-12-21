@@ -1,14 +1,15 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock, Weak};
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use mimir_core::{
     BlobStore, CoreError, CoreResult, ItemPatch, ItemStore, NewBlob, PluginKvStore, new_id,
+    normalize_tags,
 };
 use mimir_plugin_rt::{
-    BlobData, BlobWriteRequest, HostBridge, ItemsSearchRequest, MAX_ITEMS_SEARCH_LIMIT,
-    PluginError, PluginResult,
+    BlobData, BlobWriteRequest, HostBridge, ItemCreateRequest, ItemUpdateRequest,
+    ItemsSearchRequest, MAX_ITEMS_SEARCH_LIMIT, PluginError, PluginRegistry, PluginResult,
 };
 use mimir_protocol::{
     BlobRole, BlobSummary, ItemDetail, ItemSummary, Page, PatchField, SearchQuery,
@@ -17,13 +18,51 @@ use mimir_protocol::{
 use mimir_storage::{sha256_hex, storage_key_for_sha};
 use serde_json::Value;
 
+use crate::item_writer::{ItemWriter, NewCapture, clean_override, reprocess_target};
 use crate::state::Stores;
 use crate::time::now_ms;
+
+type SharedRegistry = RwLock<Arc<PluginRegistry>>;
+
+#[derive(Clone)]
+struct LinkedRuntime {
+    writer: ItemWriter,
+    registry: Weak<SharedRegistry>,
+}
+
+#[derive(Clone, Default)]
+pub struct HostLink(Arc<RwLock<Option<LinkedRuntime>>>);
+
+impl HostLink {
+    pub fn attach(&self, writer: ItemWriter, registry: &Arc<SharedRegistry>) {
+        let mut guard = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        *guard = Some(LinkedRuntime {
+            writer,
+            registry: Arc::downgrade(registry),
+        });
+    }
+
+    fn resolve(&self) -> PluginResult<(ItemWriter, Arc<PluginRegistry>)> {
+        let linked = self
+            .0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| PluginError::Host("item writes are not configured".to_string()))?;
+        let registry = linked
+            .registry
+            .upgrade()
+            .map(|shared| Arc::clone(&shared.read().unwrap_or_else(PoisonError::into_inner)))
+            .ok_or_else(|| PluginError::Host("server is shutting down".to_string()))?;
+        Ok((linked.writer, registry))
+    }
+}
 
 pub struct ServerHostBridge {
     items: Arc<dyn ItemStore>,
     blobs: Arc<dyn BlobStore>,
     kv: Arc<dyn PluginKvStore>,
+    link: HostLink,
     env_overrides: HashMap<String, String>,
 }
 
@@ -34,6 +73,7 @@ impl ServerHostBridge {
             items: Arc::clone(&stores.items),
             blobs: Arc::clone(&stores.blobs),
             kv: Arc::clone(&stores.kv),
+            link: stores.host_link.clone(),
             env_overrides: HashMap::new(),
         }
     }
@@ -192,6 +232,68 @@ impl HostBridge for ServerHostBridge {
     async fn items_get(&self, owner_id: &str, item_id: &str) -> PluginResult<Option<ItemDetail>> {
         self.items
             .get_item(owner_id, item_id)
+            .await
+            .map_err(|e| PluginError::Host(e.to_string()))
+    }
+
+    async fn items_create(
+        &self,
+        owner_id: &str,
+        req: ItemCreateRequest,
+    ) -> PluginResult<ItemSummary> {
+        let (writer, registry) = self.link.resolve()?;
+        let capture = NewCapture {
+            source_url: req.source_url,
+            raw_text: req.raw_text,
+            user_note: req.user_note,
+            user_tags: req.user_tags,
+            visibility: req.visibility,
+        };
+        writer
+            .capture(&registry, owner_id, capture, now_ms())
+            .await
+            .map_err(|e| PluginError::Host(e.to_string()))
+    }
+
+    async fn items_update(
+        &self,
+        owner_id: &str,
+        item_id: &str,
+        req: ItemUpdateRequest,
+    ) -> PluginResult<ItemSummary> {
+        let (writer, registry) = self.link.resolve()?;
+        let patch = ItemPatch {
+            user_note: req.user_note,
+            user_title: clean_override(req.user_title),
+            user_category: clean_override(req.user_category),
+            user_tags: req.user_tags,
+            removed_tags: req.removed_tags.as_deref().map(normalize_tags),
+            updated_at: now_ms(),
+            ..ItemPatch::default()
+        };
+        writer
+            .apply_user_patch(&registry, owner_id, item_id, patch)
+            .await
+            .map_err(|e| PluginError::Host(e.to_string()))
+    }
+
+    async fn items_reprocess(
+        &self,
+        owner_id: &str,
+        item_id: &str,
+        plugin_id: Option<String>,
+    ) -> PluginResult<ItemSummary> {
+        let (writer, registry) = self.link.resolve()?;
+        let reprocess = async {
+            if self.items.get_item(owner_id, item_id).await?.is_none() {
+                return Err(CoreError::NotFound(format!("item {item_id}")));
+            }
+            let target = reprocess_target(&registry, plugin_id)?;
+            writer
+                .reprocess(&registry, owner_id, item_id, &target, now_ms())
+                .await
+        };
+        reprocess
             .await
             .map_err(|e| PluginError::Host(e.to_string()))
     }

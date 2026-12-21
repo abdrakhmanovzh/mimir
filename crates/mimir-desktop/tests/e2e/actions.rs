@@ -7,12 +7,17 @@ use mimir_desktop::edit::{Details, add_tags, preview_tags, remove_tag};
 use mimir_desktop::files::{attached, opened_path};
 use mimir_desktop::recall::{Loadable, RecallCommand, RecallState, Tone};
 use mimir_platform::ClipboardContent;
-use mimir_protocol::{BlobSummary, ItemStatus, ItemSummary, PatchField, UpdateItemRequest};
+use mimir_protocol::{
+    BlobSummary, ItemStatus, ItemSummary, PatchField, UpdateItemRequest, UpdatePluginRequest,
+};
+use serde_json::{Map, Value, json};
 
 use crate::common::{
     FakeClipboard, LiveServer, encoded_image, select, start_recall, start_recall_with, wait_for,
     wait_for_toast,
 };
+
+const GARDENER: &str = "taxonomy-gardener";
 
 #[tokio::test]
 async fn copy_writes_text_or_a_png_image_to_the_clipboard() {
@@ -255,6 +260,109 @@ async fn trash_restores_items_and_purges_only_after_a_second_press() {
     wait_for(&recall, holds(&[&kept])).await;
     server.client.restore_item(&kept).await.unwrap();
     wait_for(&recall, holds(&[])).await;
+
+    for id in [&kept, &restored] {
+        server.client.delete_item(id).await.unwrap();
+    }
+    wait_for(&recall, holds(&[&kept, &restored])).await;
+    let is_emptying = |state: &RecallState| state.trash.pending_empty;
+    recall.send(RecallCommand::Purge(kept.clone()));
+    wait_for(&recall, is_armed).await;
+    recall.send(RecallCommand::EmptyTrash);
+    let emptying = wait_for(&recall, is_emptying).await;
+    assert_eq!(emptying.trash.pending_purge, None);
+    recall.send(RecallCommand::CancelDelete);
+    wait_for(&recall, |state| !is_emptying(state)).await;
+    assert!(holds(&[&kept, &restored])(&recall.state()));
+    server.client.get_item(&kept).await.unwrap_err();
+
+    recall.send(RecallCommand::EmptyTrash);
+    recall.send(RecallCommand::EmptyTrash);
+    wait_for_toast(&recall, "Emptied trash (2 item(s))").await;
+    let emptied = wait_for(&recall, holds(&[])).await;
+    assert!(!emptied.trash.pending_empty);
+    for id in [&kept, &restored] {
+        let gone = server.client.restore_item(id).await.unwrap_err();
+        assert!(gone.is_not_found());
+    }
+    assert_eq!(server.client.facets().await.unwrap().trash, 0);
+}
+
+#[tokio::test]
+async fn plugin_updates_apply_live_and_replace_the_listed_plugin() {
+    let server = LiveServer::start().await;
+    let recall = start_recall(&server.client);
+    recall.send(RecallCommand::LoadPlugins);
+    wait_for(&recall, |state| state.plugins.ready().is_some()).await;
+    let listed = |state: &RecallState| {
+        state
+            .plugins
+            .ready()
+            .and_then(|plugins| plugins.iter().find(|plugin| plugin.id == GARDENER))
+            .cloned()
+    };
+    assert!(!listed(&recall.state()).unwrap().enabled);
+
+    let config: Map<String, Value> = [
+        ("model".to_string(), json!("thinker")),
+        ("api_key".to_string(), json!("sk-live")),
+    ]
+    .into_iter()
+    .collect();
+    let enable = UpdatePluginRequest {
+        enabled: Some(true),
+        config: Some(config),
+    };
+    let enabled = recall
+        .update_plugin(GARDENER.to_string(), enable)
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            enabled.enabled,
+            enabled.config["model"].clone(),
+            enabled.configured_secrets.clone()
+        ),
+        (true, json!("thinker"), vec!["api_key".to_string()])
+    );
+    assert!(!format!("{enabled:?}").contains("sk-live"));
+    wait_for(&recall, |state| listed(state).as_ref() == Some(&enabled)).await;
+    let health = server.client.health().await.unwrap();
+    assert!(health.plugins.contains(&GARDENER.to_string()));
+
+    let disable = UpdatePluginRequest {
+        enabled: Some(false),
+        config: None,
+    };
+    let disabled = recall
+        .update_plugin(GARDENER.to_string(), disable.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            disabled.enabled,
+            disabled.config["model"].clone(),
+            disabled.configured_secrets.clone()
+        ),
+        (false, json!("thinker"), vec!["api_key".to_string()])
+    );
+    let fetched = recall.fetch_plugins().await.unwrap();
+    assert_eq!(
+        fetched.iter().find(|plugin| plugin.id == GARDENER),
+        Some(&disabled)
+    );
+    assert_eq!(listed(&recall.state()), Some(disabled));
+
+    let missing = recall
+        .update_plugin("ghost".to_string(), disable.clone())
+        .await
+        .unwrap_err();
+    assert!(missing.to_string().contains("not installed"), "{missing}");
+    let auth = recall
+        .update_plugin("auth-none".to_string(), disable)
+        .await
+        .unwrap_err();
+    assert!(auth.to_string().contains("auth plugin"), "{auth}");
 }
 
 #[tokio::test]

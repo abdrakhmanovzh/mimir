@@ -10,6 +10,9 @@ pub enum SearchFilter {
     HasBlob,
     After(String),
     Before(String),
+    Status(String),
+    Untagged,
+    HasNote,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +69,12 @@ fn parse_filter(key: &str, value: &str) -> Option<SearchFilter> {
         Some(SearchFilter::Domain(value.to_ascii_lowercase()))
     } else if key.eq_ignore_ascii_case("has") && value.eq_ignore_ascii_case("blob") {
         Some(SearchFilter::HasBlob)
+    } else if key.eq_ignore_ascii_case("has") && value.eq_ignore_ascii_case("note") {
+        Some(SearchFilter::HasNote)
+    } else if key.eq_ignore_ascii_case("is") && value.eq_ignore_ascii_case("untagged") {
+        Some(SearchFilter::Untagged)
+    } else if key.eq_ignore_ascii_case("status") {
+        Some(SearchFilter::Status(value.to_ascii_lowercase()))
     } else if key.eq_ignore_ascii_case("after") {
         Some(SearchFilter::After(value.to_string()))
     } else if key.eq_ignore_ascii_case("before") {
@@ -155,6 +164,52 @@ mod tests {
                         filter: SearchFilter::After("2026-01-01".into()),
                     },
                 ]
+            );
+        }
+
+        #[test]
+        fn parses_status_untagged_and_note_filters_with_negation() {
+            let cases = [
+                (
+                    "status:Failed",
+                    false,
+                    SearchFilter::Status("failed".into()),
+                ),
+                ("-STATUS:ready", true, SearchFilter::Status("ready".into())),
+                (
+                    "status:pending",
+                    false,
+                    SearchFilter::Status("pending".into()),
+                ),
+                (
+                    "status:processing",
+                    false,
+                    SearchFilter::Status("processing".into()),
+                ),
+                ("is:untagged", false, SearchFilter::Untagged),
+                ("-IS:Untagged", true, SearchFilter::Untagged),
+                ("has:note", false, SearchFilter::HasNote),
+                ("-Has:NOTE", true, SearchFilter::HasNote),
+            ];
+            for (input, negated, filter) in cases {
+                let query = parse_search_query(input);
+                assert_eq!(
+                    (query.text, query.filters),
+                    (Vec::<String>::new(), vec![FilterTerm { negated, filter }]),
+                    "{input}"
+                );
+            }
+        }
+
+        #[test]
+        fn keeps_unrecognized_is_and_has_values_as_free_text() {
+            let query = parse_search_query("is:starred has:tags");
+            assert_eq!(
+                (query.text, query.filters),
+                (
+                    vec!["is:starred".to_string(), "has:tags".to_string()],
+                    vec![]
+                )
             );
         }
 

@@ -265,11 +265,12 @@ async fn extracted_article_is_decided_in_one_call_and_filed_into_matching_collec
         (
             "/v1/systemone",
             Some("Bearer sk-test"),
-            None,
+            Some("true"),
             &json!("jev-latest")
         )
     );
-    let state = call.body["state"].as_str().unwrap();
+    assert_eq!(call.body["state"]["images"], json!(["image-1"]));
+    let state = call.body["state"]["text"].as_str().unwrap();
     for signal in ["Glacier Field Notes", "thylacine survey", "article"] {
         assert!(state.contains(signal), "missing {signal}");
     }
@@ -689,6 +690,7 @@ async fn failed_classification(upstream: &Upstream, config: &Value) -> (String, 
             poll_interval_ms: 50,
             base_backoff_ms: 0,
             max_attempts: 1,
+            ..WorkerSettings::default()
         })
         .build()
         .await;
@@ -808,4 +810,239 @@ async fn bad_tag_answers_and_unusable_config_fail_with_a_clear_reason() {
         assert!(error.contains(expected), "{error} vs {expected}");
         assert_eq!(calls, 0);
     }
+}
+
+#[tokio::test]
+async fn url_cover_images_and_kind_descriptions_follow_the_config() {
+    let upstream = Upstream::start().await;
+    let app = upstream
+        .app(&json!({
+            "send_url_preview_image": false,
+            "kind_descriptions": {
+                " Bookmark ": "A saved product homepage",
+                "article": "  ",
+                "reference": 3,
+            },
+        }))
+        .build()
+        .await;
+    upstream.reply_with([Reply::Decide(decision("bookmark"))]);
+
+    let item = capture(&app, json!({ "source_url": upstream.url("/glacier") })).await;
+
+    let call = only_call(&upstream);
+    assert!(item.summary.preview_blob_id.is_some());
+    assert_eq!(call.header("typesafe-danger-zone-images"), None);
+    assert!(call.body.get("assets").is_none());
+    assert!(call.body["state"].is_string());
+    let criteria = &call.body["questions"]["detected_kind"]["criteria"];
+    assert_eq!(criteria["bookmark"], "A saved product homepage");
+    assert!(
+        criteria["article"]
+            .as_str()
+            .unwrap()
+            .starts_with("A long-form written piece")
+    );
+    assert!(
+        criteria["reference"]
+            .as_str()
+            .unwrap()
+            .starts_with("Documentation")
+    );
+}
+
+const LEARNED_TAGS: [(&str, f64); 2] = [("web", 0.84), ("design", 0.70)];
+
+fn learned_scores() -> Value {
+    decision_with(
+        "note",
+        LEARNED_TAGS.map(|(tag, score)| (format!("tag:{tag}"), score)),
+    )
+}
+
+async fn classified_tags(app: &TestApp, upstream: &Upstream, text: &str) -> (String, Vec<String>) {
+    upstream.reply_with([Reply::Decide(learned_scores())]);
+    let item = capture(app, json!({ "raw_text": text })).await;
+    upstream.take_calls();
+    let tags = enrichment(&item, CLASSIFIER).auto_tags.clone();
+    (item.summary.id, tags)
+}
+
+async fn classifier_action(app: &TestApp, action: &str, input: Value) -> Value {
+    let response = app
+        .post(
+            &format!("/v1/plugins/{CLASSIFIER}/actions/{action}"),
+            json!({ "input": input }),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::OK, "{:?}", response.value());
+    response.value()["result"].clone()
+}
+
+async fn feedback_once(app: &TestApp, recorded: usize) -> Value {
+    for _ in 0..100 {
+        let status = classifier_action(app, "feedback_status", Value::Null).await;
+        if status["recent"]
+            .as_array()
+            .is_some_and(|recent| recent.len() >= recorded)
+        {
+            return status;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("classifier never recorded {recorded} feedback events");
+}
+
+async fn configure_classifier(app: &TestApp, config: Value) {
+    let response = app
+        .patch(
+            &format!("/v1/plugins/{CLASSIFIER}"),
+            json!({ "config": config }),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::OK, "{:?}", response.value());
+}
+
+fn number(value: &Value) -> f64 {
+    value.as_f64().unwrap()
+}
+
+fn is_empty(value: &Value) -> bool {
+    value.as_object().is_some_and(Map::is_empty) || value.as_array().is_some_and(Vec::is_empty)
+}
+
+async fn learn_from_a_first_correction(app: &TestApp, upstream: &Upstream) {
+    let (first, tags) = classified_tags(app, upstream, "first visit").await;
+    assert_eq!(tags, ["web"]);
+
+    let patched = app
+        .patch(
+            &format!("/v1/items/{first}"),
+            json!({ "removed_tags": ["web"], "user_tags": ["design"] }),
+        )
+        .await;
+    assert_eq!(patched.status, StatusCode::OK);
+    let status = feedback_once(app, 2).await;
+    let learned = &status["learned_thresholds"];
+    assert!(number(&learned["web"]) > 0.84, "{status}");
+    assert!(number(&learned["design"]) < 0.70, "{status}");
+    assert_eq!(
+        (
+            number(&status["stats"]["web"]["fp"]),
+            number(&status["stats"]["design"]["fn"]),
+            &status["learn_from_feedback"],
+            number(&status["default_threshold"]),
+        ),
+        (1.0, 1.0, &json!(true), 0.8)
+    );
+    assert_eq!(
+        status["recent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| (
+                entry["tag"].as_str().unwrap(),
+                entry["outcome"].as_str().unwrap()
+            ))
+            .collect::<Vec<_>>(),
+        [("web", "fp"), ("design", "fn")]
+    );
+}
+
+#[tokio::test]
+async fn user_corrections_tune_the_tag_thresholds_until_reset() {
+    let upstream = Upstream::start().await;
+    let app = upstream
+        .app(&json!({ "taxonomy": ["note"], "tags": ["web", "design"] }))
+        .build()
+        .await;
+
+    learn_from_a_first_correction(&app, &upstream).await;
+
+    let (second, tags) = classified_tags(&app, &upstream, "second visit").await;
+    assert_eq!(tags, ["design"]);
+    app.patch(
+        &format!("/v1/items/{second}"),
+        json!({ "user_note": "only a note" }),
+    )
+    .await;
+    app.patch(
+        &format!("/v1/items/{second}"),
+        json!({ "user_tags": ["design"] }),
+    )
+    .await;
+    let status = feedback_once(&app, 3).await;
+    assert_eq!(
+        (
+            number(&status["stats"]["design"]["tp"]),
+            status["recent"].as_array().unwrap().len(),
+        ),
+        (1.0, 3)
+    );
+
+    manual_pins_and_the_learning_switch_override_what_was_learned(&app, &upstream).await;
+
+    let reset = classifier_action(&app, "reset_feedback", json!({ "tag": "Web" })).await;
+    assert_eq!(reset, json!({ "reset": "web" }));
+    let status = classifier_action(&app, "feedback_status", Value::Null).await;
+    assert!(
+        status["learned_thresholds"].get("web").is_none(),
+        "{status}"
+    );
+    assert!(
+        status["learned_thresholds"].get("design").is_some(),
+        "{status}"
+    );
+    assert!(
+        status["recent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["tag"] == "design")
+    );
+
+    let reset = classifier_action(&app, "reset_feedback", Value::Null).await;
+    assert_eq!(reset, json!({ "reset": "all" }));
+    let status = classifier_action(&app, "feedback_status", Value::Null).await;
+    assert!(is_empty(&status["learned_thresholds"]), "{status}");
+    assert!(is_empty(&status["stats"]), "{status}");
+    let (_, tags) = classified_tags(&app, &upstream, "fresh start").await;
+    assert_eq!(tags, ["web"]);
+
+    let unknown = app
+        .post(
+            &format!("/v1/plugins/{CLASSIFIER}/actions/retrain"),
+            json!({}),
+        )
+        .await;
+    assert!(
+        unknown.value().to_string().contains("unknown action"),
+        "{:?}",
+        unknown.value()
+    );
+}
+
+async fn manual_pins_and_the_learning_switch_override_what_was_learned(
+    app: &TestApp,
+    upstream: &Upstream,
+) {
+    configure_classifier(app, json!({ "tag_thresholds": { "Web": 0.5 } })).await;
+    let (_, tags) = classified_tags(app, upstream, "pinned web").await;
+    assert_eq!(tags, ["web", "design"]);
+
+    configure_classifier(
+        app,
+        json!({ "tag_thresholds": null, "learn_from_feedback": false }),
+    )
+    .await;
+    let (ignored, tags) = classified_tags(app, upstream, "learning off").await;
+    assert_eq!(tags, ["web"]);
+    app.patch(
+        &format!("/v1/items/{ignored}"),
+        json!({ "removed_tags": ["web"] }),
+    )
+    .await;
+    configure_classifier(app, json!({ "learn_from_feedback": null })).await;
+    let status = classifier_action(app, "feedback_status", Value::Null).await;
+    assert_eq!(number(&status["stats"]["web"]["fp"]), 1.0);
 }

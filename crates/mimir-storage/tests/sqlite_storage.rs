@@ -1,6 +1,6 @@
 use mimir_core::{
-    CollectionStore, CoreError, DeleteMode, EnrichmentInput, ItemPatch, ItemStore, JobStore,
-    NewBlob, NewCollection, NewItem, NewJob, PluginKvStore, new_id,
+    CollectionStore, CoreError, DeleteMode, DeleteOutcome, EnrichmentInput, ItemPatch, ItemStore,
+    JobStore, NewBlob, NewCollection, NewItem, NewJob, PluginKvStore, new_id,
 };
 use mimir_protocol::{
     BlobRole, CollectionKind, ItemStatus, JobStage, JobStatus, PatchField, SearchQuery, Visibility,
@@ -54,7 +54,7 @@ async fn soft_delete_hides_item_from_get_and_search() {
         .delete_item("local", &created.id, DeleteMode::Soft, 2_000)
         .await
         .unwrap();
-    assert!(deleted);
+    assert!(deleted.deleted);
 
     let found = db.get_item("local", &created.id).await.unwrap();
     assert_eq!(found, None);
@@ -483,7 +483,13 @@ async fn hard_delete_cascades_blobs_and_enrichments() {
         .delete_item("local", &created.id, DeleteMode::Hard, 2_000)
         .await
         .unwrap();
-    assert!(deleted);
+    assert_eq!(
+        deleted,
+        DeleteOutcome {
+            deleted: true,
+            unreferenced_blob_keys: vec!["ab/cd/abcdef01".to_string()],
+        }
+    );
     assert!(db.get_blob_meta("local", &blob_id).await.unwrap().is_none());
 }
 

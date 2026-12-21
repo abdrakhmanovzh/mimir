@@ -113,6 +113,7 @@ pub struct WorkerSettings {
     pub poll_interval_ms: u64,
     pub base_backoff_ms: u64,
     pub max_attempts: u32,
+    pub concurrency: usize,
 }
 
 impl Default for WorkerSettings {
@@ -121,6 +122,7 @@ impl Default for WorkerSettings {
             poll_interval_ms: 1000,
             base_backoff_ms: 2000,
             max_attempts: 3,
+            concurrency: 4,
         }
     }
 }
@@ -187,6 +189,11 @@ impl ServerConfig {
                 "worker.poll_interval_ms must be greater than zero".into(),
             ));
         }
+        if self.worker.concurrency == 0 {
+            return Err(ConfigError::Invalid(
+                "worker.concurrency must be at least 1".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -229,6 +236,25 @@ impl ServerConfig {
     pub fn blobs_dir(&self) -> PathBuf {
         self.server.data_dir.join("blobs")
     }
+}
+
+#[must_use]
+pub fn resolve_config_path(
+    explicit: Option<&Path>,
+    local_exists: bool,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(path) = explicit {
+        return Some(expand_home(path, home));
+    }
+    if local_exists {
+        return Some(PathBuf::from(DEFAULT_CONFIG_FILENAME));
+    }
+    home.map(|h| {
+        h.join(".config")
+            .join("mimir")
+            .join(DEFAULT_CONFIG_FILENAME)
+    })
 }
 
 #[must_use]
@@ -327,6 +353,7 @@ mod tests {
             poll_interval_ms = 250
             base_backoff_ms = 10
             max_attempts = 5
+            concurrency = 8
             "#,
         )
         .unwrap();
@@ -339,6 +366,7 @@ mod tests {
                 config.auth.plugin,
                 config.plugins.config["classifier-system1"]["model"].clone(),
                 config.worker.max_attempts,
+                config.worker.concurrency,
             ),
             (
                 9000,
@@ -347,6 +375,7 @@ mod tests {
                 "auth-token".to_string(),
                 Value::String("jev-latest".into()),
                 5,
+                8,
             )
         );
     }
@@ -364,9 +393,14 @@ mod tests {
     }
 
     #[test]
-    fn rejects_zero_max_attempts() {
-        let err = ServerConfig::from_toml_str("[worker]\nmax_attempts = 0\n").unwrap_err();
-        assert!(matches!(err, ConfigError::Invalid(_)));
+    fn rejects_zero_max_attempts_and_concurrency() {
+        for raw in [
+            "[worker]\nmax_attempts = 0\n",
+            "[worker]\nconcurrency = 0\n",
+        ] {
+            let err = ServerConfig::from_toml_str(raw).unwrap_err();
+            assert!(matches!(err, ConfigError::Invalid(_)), "{raw}");
+        }
     }
 
     #[test]

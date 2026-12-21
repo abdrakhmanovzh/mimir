@@ -10,6 +10,7 @@ use super::text_input::TextInput;
 use super::theme;
 use crate::ai::draft::{AiDraft, KeyKind};
 use crate::ai::{AiPreset, PRESETS, SavedKey, matching_preset};
+use crate::plugin_settings::{SavedClassifier, SettingsChange, validate_classifier};
 use crate::presentation::single_line;
 
 pub const STATES: [(bool, &str); 2] = [(true, "Enabled"), (false, "Disabled")];
@@ -21,8 +22,6 @@ pub const KEY_KINDS: [(KeyKind, &str); 3] = [
 const PROTOCOL_WIDTH: f32 = 110.;
 const MODEL_WIDTH: f32 = 150.;
 const THRESHOLD_WIDTH: f32 = 110.;
-pub const REMOTE_NOTICE: &str =
-    "The active profile is remote. These settings apply to the server on this computer.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AiChoice {
@@ -32,8 +31,7 @@ pub enum AiChoice {
 }
 
 pub struct AiForm {
-    saved: AiClassifierSettings,
-    is_remote: bool,
+    saved: SavedClassifier,
     enabled: bool,
     key: KeyKind,
     enabled_focus: FocusHandle,
@@ -52,7 +50,7 @@ pub struct AiForm {
 }
 
 impl AiForm {
-    pub fn new(saved: AiClassifierSettings, is_remote: bool, cx: &mut App) -> Self {
+    pub fn new(saved: SavedClassifier, cx: &mut App) -> Self {
         let draft = AiDraft::from(&saved);
         let mut input =
             |placeholder, text: &str| cx.new(|cx| TextInput::single_line(placeholder, text, cx));
@@ -70,7 +68,6 @@ impl AiForm {
             enabled: draft.enabled,
             key: draft.key,
             saved,
-            is_remote,
             problem: None,
             is_saving: false,
             scroll: ScrollHandle::new(),
@@ -108,8 +105,10 @@ impl AiForm {
         }
     }
 
-    pub fn settings(&self, cx: &App) -> Result<AiClassifierSettings, String> {
-        self.draft(cx).into_settings(&self.saved)
+    pub fn change(&self, cx: &App) -> Result<SettingsChange<AiClassifierSettings>, String> {
+        let change = self.draft(cx).into_change(&self.saved)?;
+        validate_classifier(&change.settings)?;
+        Ok(change)
     }
 
     pub fn focus_targets(&self, cx: &App) -> Vec<FocusHandle> {
@@ -266,12 +265,9 @@ impl AiForm {
     }
 
     fn render_banner(&self) -> Option<Div> {
-        match &self.problem {
-            Some(problem) => Some(banner(theme::DANGER, single_line(problem).into())),
-            None => self
-                .is_remote
-                .then(|| banner(theme::WARNING, REMOTE_NOTICE.into())),
-        }
+        self.problem
+            .as_ref()
+            .map(|problem| banner(theme::DANGER, single_line(problem).into()))
     }
 
     fn render_key(&self, window: &Window, cx: &App) -> Option<Div> {
@@ -300,7 +296,7 @@ impl AiForm {
 }
 
 pub fn key_label(saved: SavedKey<'_>, base_url: &str) -> &'static str {
-    if saved.reusable_for(base_url).is_some() {
+    if saved.keeps_key_for(base_url) {
         "API key (leave blank to keep the saved one)"
     } else {
         "API key"

@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
-use mimir_protocol::PluginInfo;
+use mimir_protocol::{PluginConfigFieldSpec, PluginConfigFieldType, PluginInfo};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -55,12 +55,6 @@ pub enum Permission {
     UiCommands,
     #[serde(rename = "ui.preview")]
     UiPreview,
-    #[serde(rename = "ui.slot")]
-    UiSlot,
-    #[serde(rename = "clipboard.read")]
-    ClipboardRead,
-    #[serde(rename = "clipboard.write")]
-    ClipboardWrite,
 }
 
 impl Permission {
@@ -79,9 +73,6 @@ impl Permission {
             Self::Kv => "kv",
             Self::UiCommands => "ui.commands",
             Self::UiPreview => "ui.preview",
-            Self::UiSlot => "ui.slot",
-            Self::ClipboardRead => "clipboard.read",
-            Self::ClipboardWrite => "clipboard.write",
         }
     }
 }
@@ -98,6 +89,8 @@ pub enum HookName {
     ItemClassify,
     #[serde(rename = "item.post")]
     ItemPost,
+    #[serde(rename = "item.updated")]
+    ItemUpdated,
     #[serde(rename = "item.deleted")]
     ItemDeleted,
     #[serde(rename = "plugin.action")]
@@ -117,6 +110,7 @@ impl HookName {
             Self::ItemExtract => "item.extract",
             Self::ItemClassify => "item.classify",
             Self::ItemPost => "item.post",
+            Self::ItemUpdated => "item.updated",
             Self::ItemDeleted => "item.deleted",
             Self::PluginAction => "plugin.action",
             Self::UiCommands => "ui.commands",
@@ -125,24 +119,21 @@ impl HookName {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ConfigFieldType {
-    String,
-    Number,
-    Boolean,
-    StringArray,
-    Object,
-}
+pub type ConfigFieldType = PluginConfigFieldType;
+pub type ConfigFieldSpec = PluginConfigFieldSpec;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConfigFieldSpec {
-    #[serde(rename = "type")]
-    pub field_type: ConfigFieldType,
-    #[serde(default)]
-    pub default: Option<Value>,
-    #[serde(default)]
-    pub required: bool,
+const SECRET_KEY_MARKERS: [&str; 4] = ["secret", "password", "token", "api_key"];
+
+#[must_use]
+pub fn is_secret_config_key(name: &str, spec: &ConfigFieldSpec) -> bool {
+    if spec.secret {
+        return true;
+    }
+    let lowered = name.to_ascii_lowercase();
+    !lowered.ends_with("_env")
+        && SECRET_KEY_MARKERS
+            .iter()
+            .any(|marker| lowered.contains(marker))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,6 +272,19 @@ impl LoadedManifest {
         self.hooks.contains(&hook)
     }
 
+    pub fn validate_overrides(&self, overrides: &Map<String, Value>) -> PluginResult<()> {
+        for (key, value) in overrides {
+            let Some(spec) = self.manifest.config_schema.get(key) else {
+                return Err(PluginError::Manifest {
+                    plugin: self.manifest.id.clone(),
+                    message: format!("unknown config key: {key}"),
+                });
+            };
+            validate_config_value(&self.manifest.id, key, spec.field_type, value)?;
+        }
+        Ok(())
+    }
+
     pub fn resolve_config(&self, overrides: Option<&Map<String, Value>>) -> PluginResult<Value> {
         if let Some(overrides) = overrides {
             for key in overrides.keys() {
@@ -320,7 +324,54 @@ impl LoadedManifest {
     }
 
     #[must_use]
-    pub fn to_plugin_info(&self, enabled: bool) -> PluginInfo {
+    pub fn effective_config(&self, overrides: Option<&Map<String, Value>>) -> Map<String, Value> {
+        self.manifest
+            .config_schema
+            .iter()
+            .filter_map(|(key, spec)| {
+                overrides
+                    .and_then(|o| o.get(key))
+                    .filter(|value| !value.is_null())
+                    .or(spec.default.as_ref())
+                    .map(|value| (key.clone(), value.clone()))
+            })
+            .collect()
+    }
+
+    #[must_use]
+    pub fn is_secret_key(&self, key: &str) -> bool {
+        self.manifest
+            .config_schema
+            .get(key)
+            .is_some_and(|spec| is_secret_config_key(key, spec))
+    }
+
+    #[must_use]
+    pub fn to_plugin_info(&self, enabled: bool, config: &Map<String, Value>) -> PluginInfo {
+        let config_schema = self
+            .manifest
+            .config_schema
+            .iter()
+            .map(|(key, spec)| {
+                let mut spec = spec.clone();
+                spec.secret = is_secret_config_key(key, &spec);
+                if spec.secret {
+                    spec.default = None;
+                }
+                (key.clone(), spec)
+            })
+            .collect();
+        let mut configured_secrets: Vec<String> = config
+            .iter()
+            .filter(|(key, value)| self.is_secret_key(key) && is_configured_secret(value))
+            .map(|(key, _)| key.clone())
+            .collect();
+        configured_secrets.sort();
+        let visible_config = config
+            .iter()
+            .filter(|(key, _)| !self.is_secret_key(key))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
         PluginInfo {
             id: self.manifest.id.clone(),
             name: self.manifest.name.clone(),
@@ -339,7 +390,20 @@ impl LoadedManifest {
                 .iter()
                 .map(|p| p.as_str().to_string())
                 .collect(),
+            config_schema,
+            config: visible_config,
+            configured_secrets,
         }
+    }
+}
+
+fn is_configured_secret(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
+        Value::Bool(_) | Value::Number(_) => true,
     }
 }
 
@@ -435,17 +499,7 @@ fn validate_config_value(
     expected: ConfigFieldType,
     value: &Value,
 ) -> PluginResult<()> {
-    let valid = match expected {
-        ConfigFieldType::String => value.is_string(),
-        ConfigFieldType::Number => value.is_number(),
-        ConfigFieldType::Boolean => value.is_boolean(),
-        ConfigFieldType::StringArray => value
-            .as_array()
-            .is_some_and(|arr| arr.iter().all(Value::is_string)),
-        ConfigFieldType::Object => value.is_object(),
-    };
-
-    if !valid {
+    if !expected.accepts(value) {
         return Err(PluginError::Manifest {
             plugin: plugin_id.to_string(),
             message: format!("invalid type for config key {key}"),

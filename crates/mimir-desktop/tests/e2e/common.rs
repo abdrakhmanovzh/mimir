@@ -20,7 +20,7 @@ use mimir_plugin_rt::{PluginRegistry, PluginTarget, RuntimeConfig};
 use mimir_protocol::{CreateItemRequest, ItemDetail, ItemSummary, JobStage, PatchField};
 use mimir_server::{
     AppSettings, AppState, ServerHostBridge, Stores, WorkerSettings, build_router, bundled_plugins,
-    spawn_worker,
+    run_startup_recovery, spawn_worker,
 };
 use mimir_storage::{LocalFsBlobStore, SqliteStorage};
 use serde_json::{Map, Value};
@@ -125,6 +125,7 @@ pub struct ServerSetup {
     pub data_dir: Option<PathBuf>,
     pub runs_jobs: bool,
     pub token: Option<String>,
+    pub config_path: Option<PathBuf>,
 }
 
 pub struct LiveServer {
@@ -153,6 +154,7 @@ impl LiveServer {
             data_dir: None,
             runs_jobs: false,
             token: token.map(str::to_string),
+            config_path: None,
         })
         .await
     }
@@ -166,6 +168,7 @@ impl LiveServer {
             data_dir,
             runs_jobs,
             token,
+            config_path,
         } = setup;
         let secrets = token
             .clone()
@@ -197,11 +200,13 @@ impl LiveServer {
                 auth_plugin,
                 max_upload_bytes: 4 * 1024 * 1024,
                 worker: WorkerSettings::default(),
+                config_path,
             },
         )
         .unwrap();
 
         if runs_jobs {
+            run_startup_recovery(&state).await.unwrap();
             drop(spawn_worker(state.clone(), state.shutdown_receiver()));
         }
 

@@ -380,3 +380,112 @@ async fn applied_descriptions_drive_the_system_1_classifier() {
         ["baking".to_string()]
     );
 }
+
+fn prompt_of(call: &Call) -> Value {
+    serde_json::from_str(call.body["messages"][1]["content"].as_str().unwrap()).unwrap()
+}
+
+fn prompt_item<'a>(prompt: &'a Value, id: &str) -> &'a Value {
+    ["untagged_items", "tagged_items"]
+        .iter()
+        .flat_map(|list| prompt[*list].as_array().unwrap())
+        .find(|item| item["id"] == id)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn propose_shows_the_classifier_mistakes_the_person_corrected() {
+    let model = Model::start().await;
+    let classifier = json!({
+        "base_url": model.base_url(),
+        "taxonomy": ["note"],
+        "tags": ["web", "design", "rust"],
+    });
+    let app = model
+        .garden(&json!({}))
+        .builtin(CLASSIFIER)
+        .plugin_config(CLASSIFIER, classifier.as_object().unwrap().clone())
+        .build()
+        .await;
+    let answers = json!({
+        "answers": {
+            "detected_kind": { "choice": "note", "confidence": 0.9 },
+            "tag:web": { "noul": 0.91 },
+            "tag:design": { "noul": 0.42 },
+            "tag:rust": { "noul": 0.05 },
+        },
+    });
+    model.reply_with(StatusCode::OK, answers.to_string());
+    let rejected = id_of(&app.create_text("kerning pairs in print", &[]).await);
+    let kept = id_of(&app.create_text("css container queries", &[]).await);
+    let untouched = id_of(&app.create_text("http caching headers", &[]).await);
+    app.run_jobs().await;
+    model.take_calls();
+
+    let corrections = [
+        (
+            &rejected,
+            json!({ "removed_tags": ["web"], "user_tags": ["design", "typography"] }),
+        ),
+        (&kept, json!({ "user_tags": ["web"] })),
+    ];
+    for (id, patch) in corrections {
+        let response = app.patch(&format!("/v1/items/{id}"), patch).await;
+        assert_eq!(response.status, StatusCode::OK);
+    }
+    model.complete_with("{}");
+
+    let proposal = propose(&app, json!({ "tags": ["web", "design", "rust"] })).await;
+    assert_eq!(proposal["analyzed_count"], json!(3));
+
+    let calls = model.take_calls();
+    let call = calls.iter().find(|call| call.path == COMPLETIONS).unwrap();
+    let instructions = call.body["messages"][0]["content"].as_str().unwrap();
+    for term in ["missed_tags", "rejected_auto_tags", "corrections"] {
+        assert!(instructions.contains(term), "{term}");
+    }
+    let prompt = prompt_of(call);
+    assert_eq!(
+        prompt["corrections"],
+        json!({
+            "false_positives": { "web": 1 },
+            "false_negatives": { "design": 1, "typography": 1 },
+            "confirmed": { "web": 1 },
+        })
+    );
+    let item = prompt_item(&prompt, &rejected);
+    assert_eq!(
+        json!([
+            item["removed_tags"],
+            item["auto_tags"],
+            item["missed_tags"],
+            item["rejected_auto_tags"],
+            item["correction_scores"],
+        ]),
+        json!([
+            ["web"],
+            ["web"],
+            ["design", "typography"],
+            ["web"],
+            { "web": 0.91, "design": 0.42 },
+        ])
+    );
+    let confirmed = prompt_item(&prompt, &kept);
+    assert_eq!(
+        json!([
+            confirmed["user_tags"],
+            confirmed["missed_tags"],
+            confirmed["rejected_auto_tags"]
+        ]),
+        json!([["web"], [], []])
+    );
+    let plain = prompt_item(&prompt, &untouched);
+    assert_eq!(
+        json!([
+            plain["user_tags"],
+            plain["removed_tags"],
+            plain.get("auto_tags")
+        ]),
+        json!([[], [], null])
+    );
+}

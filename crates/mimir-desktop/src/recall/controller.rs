@@ -9,8 +9,8 @@ use mimir_client_sdk::{ClientError, ClientResult, ListItemsParams, MimirClient};
 use mimir_platform::{Clipboard, open_url};
 use mimir_plugin_rt::{HookName, PluginPreview};
 use mimir_protocol::{
-    CollectionSummary, ItemDetail, ItemSummary, Page, PluginInfo, ServerEvent, UpdateItemRequest,
-    VaultFacets,
+    CollectionSummary, EmptyTrashResponse, ItemDetail, ItemSummary, Page, PluginInfo, ServerEvent,
+    UpdateItemRequest, VaultFacets,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinError, JoinSet};
@@ -20,14 +20,15 @@ use super::actions::{copy_primary, save_blob};
 use super::blob_cache::{BlobCache, CachedBlob};
 use super::live::{LiveUpdate, follow_events};
 use super::{
-    ConnectionStatus, GardenRequest, Loadable, Message, RecallCommand, RecallState, Reply, Toast,
-    Tone,
+    ConnectionStatus, GardenRequest, Loadable, Message, PluginRequest, RecallCommand, RecallState,
+    Reply, Toast, Tone,
 };
 use crate::capture::Capture;
-use crate::error::DesktopResult;
+use crate::error::{DesktopError, DesktopResult};
 use crate::files::preview_blob_id;
 use crate::filters::effective_query;
 use crate::garden;
+use crate::plugin_settings::missing_plugin;
 use crate::plugins::ClientPlugins;
 use crate::vault::{deleted_items, purge_item};
 
@@ -108,6 +109,7 @@ impl RecallDriver {
                         controller.save_blob(item_id, blob_id, path, reply);
                     }
                     Some(Message::Garden(request)) => controller.garden(request),
+                    Some(Message::Plugins(request)) => controller.plugins_request(request),
                     None => break,
                 },
                 Some(update) = live.recv() => controller.apply_live(update),
@@ -166,7 +168,17 @@ enum Outcome {
         result: ClientResult<()>,
     },
     Trash(ClientResult<Vec<ItemSummary>>),
+    Emptied(ClientResult<EmptyTrashResponse>),
     Plugins(ClientResult<Vec<PluginInfo>>),
+    PluginsFetched {
+        result: ClientResult<Vec<PluginInfo>>,
+        reply: Reply<Arc<Vec<PluginInfo>>>,
+    },
+    PluginUpdated {
+        plugin_id: String,
+        result: ClientResult<Box<PluginInfo>>,
+        reply: Reply<PluginInfo>,
+    },
     Restored {
         item_id: String,
         result: ClientResult<()>,
@@ -284,6 +296,7 @@ impl Controller {
             RecallCommand::LoadTrash => self.load_trash(),
             RecallCommand::Restore(id) => self.restore(id),
             RecallCommand::Purge(id) => self.purge(id),
+            RecallCommand::EmptyTrash => self.empty_trash(),
             RecallCommand::LoadPlugins => self.load_plugins(),
         }
     }
@@ -449,8 +462,10 @@ impl Controller {
     fn purge(&mut self, item_id: String) {
         let is_confirmed = self.state.borrow().trash.pending_purge.as_ref() == Some(&item_id);
         if !is_confirmed {
-            self.state
-                .send_modify(|state| state.trash.pending_purge = Some(item_id));
+            self.state.send_modify(|state| {
+                state.trash.pending_purge = Some(item_id);
+                state.trash.pending_empty = false;
+            });
             return;
         }
         self.cancel_delete();
@@ -462,6 +477,45 @@ impl Controller {
                 result: result.map(|purged| purged.is_some()),
             }
         });
+    }
+
+    fn empty_trash(&mut self) {
+        if !self.state.borrow().trash.pending_empty {
+            self.state.send_modify(|state| {
+                state.trash.pending_empty = true;
+                state.trash.pending_purge = None;
+            });
+            return;
+        }
+        self.cancel_delete();
+        let client = self.client.clone();
+        self.tasks
+            .spawn(async move { Outcome::Emptied(client.empty_trash().await) });
+    }
+
+    fn plugins_request(&mut self, request: PluginRequest) {
+        let client = self.client.clone();
+        match request {
+            PluginRequest::Fetch { reply } => self.tasks.spawn(async move {
+                let result = client.list_plugins().await;
+                Outcome::PluginsFetched { result, reply }
+            }),
+            PluginRequest::Update {
+                plugin_id,
+                request,
+                reply,
+            } => self.tasks.spawn(async move {
+                let result = client
+                    .update_plugin(&plugin_id, &request)
+                    .await
+                    .map(Box::new);
+                Outcome::PluginUpdated {
+                    plugin_id,
+                    result,
+                    reply,
+                }
+            }),
+        };
     }
 
     fn load_collections(&mut self) {
@@ -716,12 +770,9 @@ impl Controller {
     fn garden(&mut self, request: GardenRequest) {
         let client = self.client.clone();
         match request {
-            GardenRequest::Propose {
-                taxonomy,
-                mut reply,
-            } => self.tasks.spawn(async move {
+            GardenRequest::Propose { mut reply } => self.tasks.spawn(async move {
                 let proposed = tokio::select! {
-                    proposed = garden::propose(&client, &taxonomy) => Some(proposed),
+                    proposed = garden::propose_on_server(&client) => Some(proposed),
                     () = reply.closed() => None,
                 };
                 if let Some(proposed) = proposed {
@@ -807,7 +858,8 @@ impl Controller {
         self.state.send_if_modified(|state| {
             let deletes = state.pending_delete.take().is_some();
             let purges = state.trash.pending_purge.take().is_some();
-            deletes || purges
+            let empties = mem::take(&mut state.trash.pending_empty);
+            deletes || purges || empties
         });
     }
 
@@ -889,12 +941,34 @@ impl Controller {
                 self.apply_update(result, reply);
             }
             Ok(Outcome::Trash(result)) => self.apply_trash(result),
+            Ok(Outcome::Emptied(result)) => self.apply_emptied(result),
             Ok(Outcome::Plugins(result)) => self.state.send_modify(|state| {
                 state.plugins = match result {
                     Ok(plugins) => Loadable::Ready(Arc::new(plugins)),
                     Err(err) => Loadable::Failed(err.to_string()),
                 };
             }),
+            Ok(Outcome::PluginsFetched { result, reply }) => {
+                let fetched = result.map(Arc::new);
+                if let Ok(plugins) = &fetched {
+                    cancel(&mut self.plugins_task);
+                    let plugins = Arc::clone(plugins);
+                    self.state
+                        .send_modify(|state| state.plugins = Loadable::Ready(plugins));
+                }
+                respond(reply, fetched.map_err(Into::into));
+            }
+            Ok(Outcome::PluginUpdated {
+                plugin_id,
+                result,
+                reply,
+            }) => {
+                if let Ok(plugin) = &result {
+                    self.replace_plugin(plugin);
+                }
+                let result = result.map(|plugin| *plugin);
+                respond(reply, result.map_err(|err| plugin_error(err, &plugin_id)));
+            }
             Ok(Outcome::Restored { item_id, result }) => {
                 if result.is_ok() {
                     self.schedule_refresh();
@@ -962,6 +1036,42 @@ impl Controller {
         }
     }
 
+    fn apply_emptied(&mut self, result: ClientResult<EmptyTrashResponse>) {
+        let emptied = match result {
+            Ok(emptied) => emptied,
+            Err(err) => {
+                self.notify(Toast::new(Tone::Error, err.to_string()));
+                return;
+            }
+        };
+        let trashed = self.state.borrow().trash.items.ready().map(Arc::clone);
+        for item in trashed.iter().flat_map(|items| items.iter()) {
+            self.blobs.invalidate_item(&item.id);
+        }
+        self.notify(Toast::new(
+            Tone::Success,
+            format!("Emptied trash ({} item(s))", emptied.purged),
+        ));
+        self.load_trash();
+        self.load_facets();
+    }
+
+    fn replace_plugin(&mut self, plugin: &PluginInfo) {
+        let is_listed = self.state.send_if_modified(|state| {
+            let Loadable::Ready(plugins) = &mut state.plugins else {
+                return false;
+            };
+            let Some(index) = plugins.iter().position(|listed| listed.id == plugin.id) else {
+                return false;
+            };
+            Arc::make_mut(plugins)[index] = plugin.clone();
+            true
+        });
+        if !is_listed {
+            self.load_plugins();
+        }
+    }
+
     fn apply_trash(&self, result: ClientResult<Vec<ItemSummary>>) {
         self.state.send_modify(|state| match result {
             Ok(items) => {
@@ -969,6 +1079,7 @@ impl Controller {
                     .trash
                     .pending_purge
                     .take_if(|pending| !items.iter().any(|item| item.id == *pending));
+                state.trash.pending_empty &= !items.is_empty();
                 state.trash.items = Loadable::Ready(Arc::new(items));
             }
             Err(err) => state.trash.items = Loadable::Failed(err.to_string()),
@@ -1157,6 +1268,14 @@ impl Controller {
             .borrow()
             .selected_item()
             .map(|item| item.id.clone())
+    }
+}
+
+fn plugin_error(err: ClientError, plugin_id: &str) -> DesktopError {
+    if err.is_not_found() {
+        missing_plugin(plugin_id)
+    } else {
+        err.into()
     }
 }
 

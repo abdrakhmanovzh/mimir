@@ -60,6 +60,25 @@ pub fn remove_tag(item: &ItemSummary, tag: &str) -> Option<UpdateItemRequest> {
     tag_changes(item, user_tags, removed_tags)
 }
 
+#[must_use]
+pub fn retag(item: &ItemSummary, add: &[String], remove: &[String]) -> Option<UpdateItemRequest> {
+    let mut user_tags = item.user_tags.clone();
+    let mut removed_tags = item.removed_tags.clone();
+    for tag in add {
+        if !user_tags.contains(tag) {
+            user_tags.push(tag.clone());
+        }
+        removed_tags.retain(|removed| removed != tag);
+    }
+    for tag in remove {
+        user_tags.retain(|kept| kept != tag);
+        if item.resolved_tags.contains(tag) && !removed_tags.contains(tag) {
+            removed_tags.push(tag.clone());
+        }
+    }
+    tag_changes(item, user_tags, removed_tags)
+}
+
 fn tag_changes(
     item: &ItemSummary,
     user_tags: Vec<String>,

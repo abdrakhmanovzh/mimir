@@ -35,6 +35,16 @@ pub fn render(trash: &TrashState, scroll: &UniformListScrollHandle, cx: &Context
         Loadable::Ready(items) => Arc::clone(items),
     };
     let pending = trash.pending_purge.clone();
+    let (empty, confirm) = ("Empty trash", "Confirm empty");
+    let (label, color) = if trash.pending_empty {
+        (confirm, theme::DANGER)
+    } else {
+        (empty, theme::TEXT_MUTED)
+    };
+    let top_bar = div().flex().flex_none().justify_end().px_5().pt_3().child(
+        steady_button("empty-trash", label, &[empty, confirm], color)
+            .on_click(cx.listener(|launcher, _, _, _| launcher.empty_trash())),
+    );
     let rows = uniform_list(
         "trash",
         items.len(),
@@ -49,7 +59,7 @@ pub fn render(trash: &TrashState, scroll: &UniformListScrollHandle, cx: &Context
                 .collect::<Vec<_>>()
         }),
     );
-    pane.child(scrollbar::overlay(
+    pane.child(top_bar).child(scrollbar::overlay(
         rows.track_scroll(scroll).flex_1().py_2(),
         scrollbar::for_list("trash-scrollbar", scroll),
     ))

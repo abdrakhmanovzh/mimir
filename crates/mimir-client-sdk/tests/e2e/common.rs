@@ -223,7 +223,9 @@ impl ServerBuilder {
                     poll_interval_ms: 20,
                     base_backoff_ms: 0,
                     max_attempts: 1,
+                    ..WorkerSettings::default()
                 },
+                config_path: None,
             },
         )
         .unwrap();

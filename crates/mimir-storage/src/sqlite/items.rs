@@ -1,8 +1,9 @@
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate};
 use mimir_core::{
-    CoreError, CoreResult, DeleteMode, EnrichmentInput, ItemPatch, ItemStore, NewBlob, NewItem,
-    StoredBlob, UserOverrides, normalize_tags, resolve_enrichments,
+    CoreError, CoreResult, DeleteMode, DeleteOutcome, EmptyTrashOutcome, EnrichmentInput,
+    ItemPatch, ItemStore, NewBlob, NewItem, StoredBlob, UserOverrides, normalize_tags,
+    resolve_enrichments,
 };
 use mimir_protocol::{
     BlobRole, BlobSummary, CollectionKind, EnrichmentRecord, FacetCount, FilterTerm, ItemDetail,
@@ -308,8 +309,25 @@ impl ItemStore for SqliteStorage {
         id: &str,
         mode: DeleteMode,
         now_ms: i64,
-    ) -> CoreResult<bool> {
+    ) -> CoreResult<DeleteOutcome> {
         let mut tx = self.begin_write().await?;
+
+        let candidate_keys = match mode {
+            DeleteMode::Soft => Vec::new(),
+            DeleteMode::Hard => {
+                let rows = sqlx::query(
+                    "SELECT DISTINCT storage_key FROM blobs WHERE item_id = ? AND owner_id = ?",
+                )
+                .bind(id)
+                .bind(owner_id)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+                rows.iter()
+                    .map(|row| row.try_get("storage_key").map_err(map_sqlx_err))
+                    .collect::<CoreResult<Vec<String>>>()?
+            }
+        };
 
         let affected = match mode {
             DeleteMode::Soft => sqlx::query(
@@ -333,6 +351,7 @@ impl ItemStore for SqliteStorage {
                 .rows_affected(),
         };
 
+        let mut unreferenced_blob_keys = Vec::new();
         if affected > 0 {
             sqlx::query("DELETE FROM items_fts WHERE item_id = ? AND owner_id = ?")
                 .bind(id)
@@ -351,10 +370,74 @@ impl ItemStore for SqliteStorage {
                 .await
                 .map_err(map_sqlx_err)?;
             }
+
+            unreferenced_blob_keys = unreferenced_keys(&mut tx, candidate_keys).await?;
         }
 
         tx.commit().await.map_err(map_sqlx_err)?;
-        Ok(affected > 0)
+        Ok(DeleteOutcome {
+            deleted: affected > 0,
+            unreferenced_blob_keys,
+        })
+    }
+
+    async fn empty_trash(&self, owner_id: &str) -> CoreResult<EmptyTrashOutcome> {
+        let mut tx = self.begin_write().await?;
+
+        let deleted_ids = sqlx::query(
+            "SELECT id FROM items WHERE owner_id = ? AND deleted_at IS NOT NULL
+             ORDER BY deleted_at DESC, id DESC",
+        )
+        .bind(owner_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?
+        .iter()
+        .map(|row| row.try_get("id").map_err(map_sqlx_err))
+        .collect::<CoreResult<Vec<String>>>()?;
+
+        if deleted_ids.is_empty() {
+            tx.commit().await.map_err(map_sqlx_err)?;
+            return Ok(EmptyTrashOutcome::default());
+        }
+
+        let candidate_keys = sqlx::query(
+            "SELECT DISTINCT b.storage_key FROM blobs b
+             INNER JOIN items i ON i.id = b.item_id
+             WHERE i.owner_id = ? AND i.deleted_at IS NOT NULL",
+        )
+        .bind(owner_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?
+        .iter()
+        .map(|row| row.try_get("storage_key").map_err(map_sqlx_err))
+        .collect::<CoreResult<Vec<String>>>()?;
+
+        sqlx::query(
+            "DELETE FROM items_fts WHERE owner_id = ? AND item_id IN (
+                 SELECT id FROM items WHERE owner_id = ? AND deleted_at IS NOT NULL
+             )",
+        )
+        .bind(owner_id)
+        .bind(owner_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        sqlx::query("DELETE FROM items WHERE owner_id = ? AND deleted_at IS NOT NULL")
+            .bind(owner_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+
+        let unreferenced_blob_keys = unreferenced_keys(&mut tx, candidate_keys).await?;
+        tx.commit().await.map_err(map_sqlx_err)?;
+
+        Ok(EmptyTrashOutcome {
+            deleted_ids,
+            unreferenced_blob_keys,
+        })
     }
 
     async fn restore_item(
@@ -732,6 +815,25 @@ impl ItemStore for SqliteStorage {
     }
 }
 
+async fn unreferenced_keys(
+    conn: &mut SqliteConnection,
+    candidates: Vec<String>,
+) -> CoreResult<Vec<String>> {
+    let mut unreferenced = Vec::new();
+    for key in candidates {
+        let referenced = sqlx::query("SELECT 1 FROM blobs WHERE storage_key = ? LIMIT 1")
+            .bind(&key)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?
+            .is_some();
+        if !referenced {
+            unreferenced.push(key);
+        }
+    }
+    Ok(unreferenced)
+}
+
 async fn resolve_collection_scope(
     pool: &sqlx::SqlitePool,
     owner_id: &str,
@@ -961,6 +1063,31 @@ fn apply_filter(qb: &mut QueryBuilder<'_, Sqlite>, term: FilterTerm) -> CoreResu
                 qb.push(" AND NOT EXISTS (SELECT 1 FROM blobs b WHERE b.item_id = i.id)");
             } else {
                 qb.push(" AND EXISTS (SELECT 1 FROM blobs b WHERE b.item_id = i.id)");
+            }
+        }
+        SearchFilter::Status(value) => {
+            if term.negated {
+                qb.push(" AND i.status != ");
+            } else {
+                qb.push(" AND i.status = ");
+            }
+            qb.push_bind(value);
+        }
+        SearchFilter::Untagged => {
+            if term.negated {
+                qb.push(" AND EXISTS (");
+            } else {
+                qb.push(" AND NOT EXISTS (");
+            }
+            qb.push(
+                "SELECT 1 FROM json_each(i.resolved_tags_json) WHERE type = 'text' AND value != '')",
+            );
+        }
+        SearchFilter::HasNote => {
+            if term.negated {
+                qb.push(" AND (i.user_note IS NULL OR trim(i.user_note) = '')");
+            } else {
+                qb.push(" AND i.user_note IS NOT NULL AND trim(i.user_note) != ''");
             }
         }
         SearchFilter::After(raw) => {

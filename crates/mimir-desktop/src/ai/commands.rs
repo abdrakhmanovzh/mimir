@@ -1,66 +1,85 @@
 use std::io::BufRead;
-use std::path::Path;
 
-use mimir_platform::paths::default_ipc_socket_path;
-use mimir_platform::{AiClassifierSettings, load_ai_settings, save_ai_settings};
+use mimir_client_sdk::MimirClient;
+use mimir_platform::AiClassifierSettings;
 
 use super::SavedKey;
 use crate::capture::format_tags;
 use crate::cli::{AiChange, AiCommand, AiOptions, ApiKeySource};
-use crate::error::DesktopResult;
-use crate::instance::reload_profiles;
+use crate::connection::ServerConnection;
+use crate::error::{DesktopError, DesktopResult};
+use crate::plugin_settings::{
+    CLASSIFIER_PLUGIN, KeyChange, SavedClassifier, SettingsChange, classifier_request,
+    classifier_settings, server_plugin, update_plugin, validate_classifier,
+};
 use crate::profile::commands::read_secret;
-use crate::profile::{ProfileStore, hide_password, local_server_config};
+use crate::profile::{ProfileStore, hide_password};
+use crate::vault::to_json;
 
 pub async fn run_ai_command(options: AiOptions, input: &mut impl BufRead) -> DesktopResult<String> {
     let AiOptions {
         command,
         config,
-        socket,
+        profile,
+        json,
     } = options;
-    let store = ProfileStore::load(config, None)?;
-    let path = local_server_config(store.profiles(), store.active());
-    let saved = load_ai_settings(&path)?;
+    let store = ProfileStore::load(config, profile)?;
+    let connection = ServerConnection::open(store.resolve(store.active())?).await?;
+    let outcome = run(connection.client(), store.active(), command, json, input).await;
+    connection.close().await;
+    outcome
+}
+
+async fn run(
+    client: &MimirClient,
+    profile: &str,
+    command: AiCommand,
+    json: bool,
+    input: &mut impl BufRead,
+) -> DesktopResult<String> {
+    let plugin = server_plugin(client, CLASSIFIER_PLUGIN).await?;
+    let saved = classifier_settings(&plugin);
     let change = match command {
-        AiCommand::Status => return Ok(status(&saved, &path)),
+        AiCommand::Status if json => return to_json(&plugin),
+        AiCommand::Status => return Ok(status(&saved, profile)),
         AiCommand::Configure(change) => change,
     };
 
-    let settings = changed_settings(change, &saved, input)?;
-    save_ai_settings(&path, &settings)?;
-    let mut report = status(&settings, &path);
-    if SavedKey::from(&settings).is_missing() && !SavedKey::from(&saved).is_missing() {
+    let change = changed_settings(change, &saved, input)?;
+    validate_classifier(&change.settings).map_err(DesktopError::Rejected)?;
+    let updated = update_plugin(client, CLASSIFIER_PLUGIN, &classifier_request(&change)).await?;
+    if json {
+        return to_json(&updated);
+    }
+    let now = classifier_settings(&updated);
+    let mut report = status(&now, profile);
+    if SavedKey::from(&now).is_missing() && !SavedKey::from(&saved).is_missing() {
         report.push_str("\nThe previous API key was removed");
-    }
-    if store.active_server_config().is_none() {
-        report.push_str("\nThese settings apply to the local server, but the active profile is ");
-        report.push_str(store.active());
-    }
-
-    let socket = socket.unwrap_or_else(default_ipc_socket_path);
-    if let Err(err) = reload_profiles(&socket).await {
-        tracing::warn!("saved, but the running launcher did not pick it up: {err}");
     }
     Ok(report)
 }
 
 fn changed_settings(
     change: AiChange,
-    saved: &AiClassifierSettings,
+    saved: &SavedClassifier,
     input: &mut impl BufRead,
-) -> DesktopResult<AiClassifierSettings> {
-    let base_url = change.base_url.unwrap_or_else(|| saved.base_url.clone());
-    let (api_key, api_key_env) = changed_key(change.api_key, saved.into(), &base_url, input)?;
-    Ok(AiClassifierSettings {
-        enabled: change.enabled.unwrap_or(saved.enabled),
-        protocol: change.protocol.unwrap_or_else(|| saved.protocol.clone()),
-        base_url,
-        model: change.model.unwrap_or_else(|| saved.model.clone()),
-        api_key,
-        api_key_env,
-        tags: change.tags.unwrap_or_else(|| saved.tags.clone()),
-        tag_threshold: change.tag_threshold.unwrap_or(saved.tag_threshold),
-        tag_descriptions: saved.tag_descriptions.clone(),
+) -> DesktopResult<SettingsChange<AiClassifierSettings>> {
+    let current = &saved.settings;
+    let base_url = change.base_url.unwrap_or_else(|| current.base_url.clone());
+    let key = changed_key(change.api_key, saved.into(), &base_url, input)?;
+    Ok(SettingsChange {
+        settings: AiClassifierSettings {
+            enabled: change.enabled.unwrap_or(current.enabled),
+            protocol: change.protocol.unwrap_or_else(|| current.protocol.clone()),
+            base_url,
+            model: change.model.unwrap_or_else(|| current.model.clone()),
+            api_key: None,
+            api_key_env: None,
+            tags: change.tags.unwrap_or_else(|| current.tags.clone()),
+            tag_threshold: change.tag_threshold.unwrap_or(current.tag_threshold),
+            tag_descriptions: current.tag_descriptions.clone(),
+        },
+        key,
     })
 }
 
@@ -69,35 +88,32 @@ pub(crate) fn changed_key(
     saved: SavedKey<'_>,
     base_url: &str,
     input: &mut impl BufRead,
-) -> DesktopResult<(Option<String>, Option<String>)> {
+) -> DesktopResult<KeyChange> {
     Ok(match source {
-        Some(ApiKeySource::Given(key)) => (Some(key), None),
-        Some(ApiKeySource::Stdin) => (Some(read_secret(input)?), None),
-        Some(ApiKeySource::Env(env)) => (None, Some(env)),
-        None if saved.belongs_to(base_url) => (
-            saved.api_key.map(str::to_string),
-            saved.api_key_env.map(str::to_string),
-        ),
-        Some(ApiKeySource::Clear) | None => (None, None),
+        Some(ApiKeySource::Given(key)) => KeyChange::Set(key),
+        Some(ApiKeySource::Stdin) => KeyChange::Set(read_secret(input)?),
+        Some(ApiKeySource::Env(env)) => KeyChange::Env(env),
+        None if saved.belongs_to(base_url) => KeyChange::Keep,
+        Some(ApiKeySource::Clear) | None => KeyChange::Clear,
     })
 }
 
-fn status(settings: &AiClassifierSettings, path: &Path) -> String {
+fn status(saved: &SavedClassifier, profile: &str) -> String {
+    let settings = &saved.settings;
     let state = if settings.enabled {
         "enabled"
     } else {
         "disabled"
     };
     format!(
-        "Classifier     {state}\nProtocol       {}\nBase URL       {}\nModel          {}\nAPI key        {}\nTags           {}\nTag threshold  {}\nDescribed tags {}\nSaved in       {}",
+        "Classifier     {state}\nProtocol       {}\nBase URL       {}\nModel          {}\nAPI key        {}\nTags           {}\nTag threshold  {}\nDescribed tags {}\nProfile        {profile}",
         settings.protocol,
         hide_password(&settings.base_url),
         settings.model,
-        SavedKey::from(settings).summary(),
+        SavedKey::from(saved).summary(),
         label_summary(&settings.tags),
         settings.tag_threshold,
         settings.tag_descriptions.len(),
-        path.display()
     )
 }
 

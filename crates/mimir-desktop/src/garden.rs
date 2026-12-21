@@ -1,23 +1,25 @@
 use std::collections::{BTreeSet, HashSet};
-use std::path::Path;
 
 use mimir_client_sdk::{ClientResult, MimirClient};
 use mimir_platform::{
     AiClassifierSettings, DEFAULT_GARDENER_BASE_URL, DEFAULT_GARDENER_MODEL, TagDescription,
-    load_ai_settings, save_ai_settings,
 };
-use mimir_protocol::{CollectionKind, CreateCollectionRequest, Visibility};
+use mimir_protocol::{
+    CollectionKind, CreateCollectionRequest, PluginInfo, UpdatePluginRequest, Visibility,
+};
 use serde::de::{DeserializeOwned, Error as _};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 use crate::error::{DesktopError, DesktopResult};
+pub use crate::plugin_settings::{CLASSIFIER_PLUGIN, GARDENER_PLUGIN};
+use crate::plugin_settings::{
+    SavedClassifier, classifier_settings, server_plugin, taxonomy_request, update_plugin,
+};
 
 pub mod commands;
 pub mod draft;
 
-pub const GARDENER_PLUGIN: &str = "taxonomy-gardener";
-pub const CLASSIFIER_PLUGIN: &str = "classifier-system1";
 const PROPOSE_ACTION: &str = "propose";
 pub const NOTHING_TO_SUGGEST: &str = "Your taxonomy looks good — no changes suggested.";
 
@@ -64,7 +66,7 @@ pub fn matching_gardener_preset(base_url: &str) -> Option<GardenerPreset> {
         .find(|preset| preset.base_url == base_url)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProposedTag {
     pub name: String,
     pub true_description: String,
@@ -75,7 +77,7 @@ pub struct ProposedTag {
     pub matching_item_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImprovedTag {
     pub name: String,
     pub true_description: String,
@@ -84,7 +86,7 @@ pub struct ImprovedTag {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProposedCollection {
     pub name: String,
     #[serde(default)]
@@ -93,7 +95,7 @@ pub struct ProposedCollection {
     pub matching_item_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GardenProposal {
     pub analyzed_count: usize,
     pub untagged_count: usize,
@@ -227,6 +229,11 @@ impl GardenSelection {
     }
 }
 
+pub async fn propose_on_server(client: &MimirClient) -> DesktopResult<GardenProposal> {
+    let classifier = server_plugin(client, CLASSIFIER_PLUGIN).await?;
+    propose(client, &classifier_settings(&classifier).settings).await
+}
+
 pub async fn propose(
     client: &MimirClient,
     taxonomy: &AiClassifierSettings,
@@ -306,12 +313,40 @@ pub async fn reprocess_items(client: &MimirClient, item_ids: &[String]) -> Clien
 }
 
 pub(crate) trait GardenTarget {
-    async fn reload_taxonomy(&mut self) -> DesktopResult<bool>;
+    async fn taxonomy(&mut self) -> DesktopResult<SavedClassifier>;
+    async fn update_classifier(
+        &mut self,
+        request: UpdatePluginRequest,
+    ) -> DesktopResult<PluginInfo>;
     async fn create_collections(&mut self, names: Vec<String>) -> DesktopResult<usize>;
     async fn reprocess(&mut self, item_ids: Vec<String>) -> DesktopResult<usize>;
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ClientGarden<'a>(pub &'a MimirClient);
+
+impl GardenTarget for ClientGarden<'_> {
+    async fn taxonomy(&mut self) -> DesktopResult<SavedClassifier> {
+        let classifier = server_plugin(self.0, CLASSIFIER_PLUGIN).await?;
+        Ok(classifier_settings(&classifier))
+    }
+
+    async fn update_classifier(
+        &mut self,
+        request: UpdatePluginRequest,
+    ) -> DesktopResult<PluginInfo> {
+        update_plugin(self.0, CLASSIFIER_PLUGIN, &request).await
+    }
+
+    async fn create_collections(&mut self, names: Vec<String>) -> DesktopResult<usize> {
+        Ok(create_collections(self.0, &names).await?)
+    }
+
+    async fn reprocess(&mut self, item_ids: Vec<String>) -> DesktopResult<usize> {
+        Ok(reprocess_items(self.0, &item_ids).await?)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ApplyReport {
     pub tags: usize,
     pub collections: usize,
@@ -346,34 +381,21 @@ pub fn counted(count: usize, noun: &str) -> String {
 
 pub(crate) async fn apply_proposal(
     accepted: &GardenProposal,
-    server_config: &Path,
     reprocesses: bool,
     target: &mut impl GardenTarget,
 ) -> DesktopResult<ApplyReport> {
     let mut report = ApplyReport::default();
-    let mut has_current_taxonomy = true;
     if accepted.changes_tags() {
-        let mut settings = load_ai_settings(server_config)?;
-        accepted.merge_tags_into(&mut settings);
-        save_ai_settings(server_config, &settings)?;
+        let mut taxonomy = target.taxonomy().await?.settings;
+        accepted.merge_tags_into(&mut taxonomy);
+        let classifier = target
+            .update_classifier(taxonomy_request(&taxonomy))
+            .await?;
         report.tags = accepted.new_tags.len() + accepted.improved_tags.len();
-        if !settings.enabled {
+        if !classifier.enabled {
             report.notices.push(
                 "The System 1 classifier is off, so the tags wait until you turn it on".to_string(),
             );
-        }
-        match target.reload_taxonomy().await {
-            Ok(true) => {}
-            Ok(false) => report.notices.push(
-                "The active profile is remote, so only the tags of the local server changed"
-                    .to_string(),
-            ),
-            Err(err) => {
-                has_current_taxonomy = false;
-                report
-                    .notices
-                    .push(format!("The tags are saved, but {err}"));
-            }
         }
     }
 
@@ -387,13 +409,7 @@ pub(crate) async fn apply_proposal(
 
     let item_ids = accepted.matching_item_ids();
     if reprocesses && !item_ids.is_empty() {
-        if has_current_taxonomy {
-            report.reprocessed = target.reprocess(item_ids).await?;
-        } else {
-            report
-                .notices
-                .push("Nothing was reprocessed, because the server still uses the old tags".into());
-        }
+        report.reprocessed = target.reprocess(item_ids).await?;
     }
     Ok(report)
 }

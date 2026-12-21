@@ -27,6 +27,10 @@ pub enum DesktopError {
     UnexpectedAnswer { url: String, reason: String },
     #[error("failed to read the secret from standard input: {0}")]
     SecretInput(#[source] io::Error),
+    #[error("failed to read standard input: {0}")]
+    Input(#[source] io::Error),
+    #[error("the MCP connection failed: {0}")]
+    Mcp(#[source] io::Error),
     #[error("environment variable {0} is required by the selected profile but is missing or empty")]
     MissingAuthEnv(String),
     #[error(

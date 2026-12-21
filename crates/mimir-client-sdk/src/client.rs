@@ -3,9 +3,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mimir_protocol::{
-    Actor, AddCollectionItemRequest, CollectionSummary, CreateCollectionRequest, CreateItemRequest,
+    Actor, AddCollectionItemRequest, BulkReprocessRequest, BulkReprocessResponse,
+    CollectionSummary, CreateCollectionRequest, CreateItemRequest, EmptyTrashResponse,
     HealthResponse, ItemDetail, ItemSummary, Page, PluginActionRequest, PluginActionResponse,
-    PluginInfo, ReprocessRequest, UpdateCollectionRequest, UpdateItemRequest, VaultFacets,
+    PluginInfo, ReprocessRequest, UpdateCollectionRequest, UpdateItemRequest, UpdatePluginRequest,
+    VaultFacets,
 };
 use reqwest::header::{
     ACCEPT, CONTENT_DISPOSITION, CONTENT_TYPE, ETAG, HeaderMap, HeaderValue, IF_NONE_MATCH,
@@ -110,6 +112,15 @@ impl MimirClient {
         send_json(self.request(Method::GET, url)).await
     }
 
+    pub async fn update_plugin(
+        &self,
+        plugin_id: &str,
+        request: &UpdatePluginRequest,
+    ) -> ClientResult<PluginInfo> {
+        let url = self.endpoint(&["v1", "plugins", plugin_id])?;
+        send_json(self.request(Method::PATCH, url).json(request)).await
+    }
+
     pub async fn run_plugin_action(
         &self,
         plugin_id: &str,
@@ -172,6 +183,11 @@ impl MimirClient {
         send_empty(self.request(Method::DELETE, url)).await
     }
 
+    pub async fn empty_trash(&self) -> ClientResult<EmptyTrashResponse> {
+        let url = self.endpoint(&["v1", "trash"])?;
+        send_json(self.request(Method::DELETE, url)).await
+    }
+
     pub async fn restore_item(&self, id: &str) -> ClientResult<ItemSummary> {
         let url = self.endpoint(&["v1", "items", id, "restore"])?;
         send_json(self.request(Method::POST, url)).await
@@ -187,6 +203,14 @@ impl MimirClient {
             plugin_id: plugin_id.map(str::to_string),
         };
         send_json(self.request(Method::POST, url).json(&body)).await
+    }
+
+    pub async fn bulk_reprocess_items(
+        &self,
+        request: &BulkReprocessRequest,
+    ) -> ClientResult<BulkReprocessResponse> {
+        let url = self.endpoint(&["v1", "items", "reprocess"])?;
+        send_json(self.request(Method::POST, url).json(request)).await
     }
 
     pub async fn get_blob(

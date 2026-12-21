@@ -6,6 +6,8 @@ local MAX_RESIZED_IMAGE_BYTES = 2 * 1024 * 1024
 local MAX_IMAGE_EDGE = 1600
 local MAX_ERROR_CHARS = 300
 local REDACTED = "[redacted]"
+local FEEDBACK_KEY = "feedback_v1"
+local MAX_RECENT_FEEDBACK = 40
 
 local VISUAL_KINDS = { image = true, screenshot = true }
 local NON_WEB_KINDS = { screenshot = true, image = true, file = true, note = true }
@@ -235,9 +237,16 @@ local function prepare_original_image(blob)
 	return nil
 end
 
+local function read_preview(blobs)
+	local preview = find_image(blobs, "preview", MAX_IMAGE_BYTES)
+	local blob = preview and mimir.blobs.read(preview.id)
+	return blob and { mime_type = blob.mime_type, data = blob.bytes }
+end
+
 local function read_image(ctx)
 	if has_text(ctx) and not VISUAL_KINDS[ctx.item.resolved_kind] then
-		return nil
+		local sends_cover = mimir.config.send_url_preview_image == true and non_empty(ctx.item.source_url) ~= nil
+		return if sends_cover then read_preview(ctx.blobs) else nil
 	end
 	local original = find_image(ctx.blobs, "original", MAX_READ_IMAGE_BYTES)
 	if original then
@@ -247,9 +256,7 @@ local function read_image(ctx)
 			return prepared
 		end
 	end
-	local preview = find_image(ctx.blobs, "preview", MAX_IMAGE_BYTES)
-	local blob = preview and mimir.blobs.read(preview.id)
-	return blob and { mime_type = blob.mime_type, data = blob.bytes }
+	return read_preview(ctx.blobs)
 end
 
 local function choice_question(instructions, labels, descriptions, noun)
@@ -342,12 +349,31 @@ local function taxonomy_for(ctx)
 	return if #filtered > 0 then filtered else all
 end
 
+local function kind_descriptions()
+	local merged = {}
+	for kind, description in KIND_DESCRIPTIONS do
+		merged[kind] = description
+	end
+	local custom = mimir.config.kind_descriptions
+	if type(custom) ~= "table" then
+		return merged
+	end
+	for kind, description in custom do
+		local label = type(kind) == "string" and non_empty(kind)
+		local text = type(description) == "string" and non_empty(description)
+		if label and text then
+			merged[string.lower(label)] = text
+		end
+	end
+	return merged
+end
+
 local function build_questions(ctx, tags, collections)
 	local questions = {
 		detected_kind = choice_question(
 			"What kind of item is this?",
 			taxonomy_for(ctx),
-			KIND_DESCRIPTIONS,
+			kind_descriptions(),
 			"kind"
 		),
 		category = choice_question(
@@ -588,11 +614,45 @@ local function decide(state, questions, image)
 	return if ok then answers else error(safe_text(tostring(answers), api_key), 0)
 end
 
-local function accepted_tags(answers, tags)
+local function unit_number(value)
+	return if type(value) == "number" and value >= 0 and value <= 1 then value else nil
+end
+
+local function lookup_label(map, label)
+	if type(map) ~= "table" then
+		return nil
+	end
+	local exact = map[label]
+	if exact ~= nil then
+		return exact
+	end
+	for key, value in map do
+		if type(key) == "string" and string.lower(non_empty(key) or "") == label then
+			return value
+		end
+	end
+	return nil
+end
+
+local function threshold_for(tag, learned)
+	local manual = unit_number(lookup_label(mimir.config.tag_thresholds, tag))
+	if manual then
+		return manual
+	end
+	if mimir.config.learn_from_feedback and type(learned) == "table" then
+		local learned_threshold = unit_number(lookup_label(learned.thresholds, tag))
+		if learned_threshold then
+			return learned_threshold
+		end
+	end
+	return mimir.config.tag_threshold
+end
+
+local function accepted_tags(answers, tags, learned)
 	local accepted = {}
 	for order, tag in tags do
 		local probability = answers[`tag:{tag}`].probability
-		if probability >= mimir.config.tag_threshold then
+		if probability >= threshold_for(tag, learned) then
 			table.insert(accepted, { tag = tag, probability = probability, order = order })
 		end
 	end
@@ -628,7 +688,253 @@ local function collect_scores(answers)
 	return scores
 end
 
+local function round4(value)
+	return math.floor(value * 10000 + 0.5) / 10000
+end
+
+local function empty_array()
+	return mimir.json.decode("[]")
+end
+
+local function empty_feedback()
+	return { thresholds = {}, stats = {}, recent = empty_array() }
+end
+
+local function as_table(value)
+	return if type(value) == "table" then value else {}
+end
+
+local function as_array(value)
+	if type(value) ~= "table" or #value == 0 then
+		return empty_array()
+	end
+	return value
+end
+
+local function read_feedback()
+	local stored = mimir.kv.get(FEEDBACK_KEY)
+	if type(stored) ~= "table" then
+		return empty_feedback()
+	end
+	return {
+		thresholds = as_table(stored.thresholds),
+		stats = as_table(stored.stats),
+		recent = as_array(stored.recent),
+	}
+end
+
+local function learned_feedback()
+	if not mimir.config.learn_from_feedback then
+		return nil
+	end
+	local ok, state = pcall(read_feedback)
+	if ok then
+		return state
+	end
+	mimir.log.warn(`could not read learned thresholds, using configured ones: {tostring(state)}`)
+	return nil
+end
+
+local function as_set(values)
+	local set = {}
+	if type(values) == "table" then
+		for _, value in values do
+			if type(value) == "string" then
+				set[value] = true
+			end
+		end
+	end
+	return set
+end
+
+local function newly_present(current, previous)
+	local before = as_set(previous)
+	local added = {}
+	if type(current) == "table" then
+		for _, value in current do
+			if type(value) == "string" and not before[value] then
+				table.insert(added, value)
+			end
+		end
+	end
+	return added
+end
+
+local function own_enrichment(enrichments)
+	local latest = nil
+	for _, enrichment in enrichments do
+		local usable = enrichment.plugin_id == mimir.plugin_id
+			and enrichment.error == nil
+			and type(enrichment.data) == "table"
+			and type(enrichment.data.scores) == "table"
+		if usable and (latest == nil or enrichment.updated_at >= latest.updated_at) then
+			latest = enrichment
+		end
+	end
+	return latest
+end
+
+local function learning_bounds()
+	local min_t = math.clamp(tonumber(mimir.config.min_learned_threshold) or 0.45, 0.05, 0.95)
+	local max_t = math.clamp(tonumber(mimir.config.max_learned_threshold) or 0.95, min_t, 0.99)
+	local lr = math.clamp(tonumber(mimir.config.learning_rate) or 0.06, 0.005, 0.25)
+	return min_t, max_t, lr
+end
+
+local function tag_stats(state, tag)
+	local stats = state.stats[tag]
+	if type(stats) ~= "table" then
+		stats = {}
+		state.stats[tag] = stats
+	end
+	for _, field in { "tp", "fp", "fn" } do
+		if type(stats[field]) ~= "number" then
+			stats[field] = 0
+		end
+	end
+	return stats
+end
+
+local function remember(state, entry)
+	table.insert(state.recent, entry)
+	while #state.recent > MAX_RECENT_FEEDBACK do
+		table.remove(state.recent, 1)
+	end
+end
+
+local function base_threshold(state, tag)
+	return unit_number(state.thresholds[tag]) or mimir.config.tag_threshold
+end
+
+local function learn_rejection(state, item_id, tag, score, bounds)
+	local min_t, max_t, lr = table.unpack(bounds)
+	local base = base_threshold(state, tag)
+	local raised = if score then math.max(base, score) + lr else base + lr
+	local next_t = round4(math.clamp(raised, min_t, max_t))
+	tag_stats(state, tag).fp += 1
+	state.thresholds[tag] = next_t
+	remember(state, { item_id = item_id, tag = tag, outcome = "fp", score = score, threshold = next_t })
+end
+
+local function learn_confirmation(state, item_id, tag, score, bounds)
+	local min_t, max_t, lr = table.unpack(bounds)
+	tag_stats(state, tag).tp += 1
+	local current = unit_number(state.thresholds[tag])
+	if score and current and current > score then
+		state.thresholds[tag] = round4(math.clamp(math.max(score, current - lr * 0.5), min_t, max_t))
+	end
+	remember(state, {
+		item_id = item_id,
+		tag = tag,
+		outcome = "tp",
+		score = score,
+		threshold = state.thresholds[tag],
+	})
+end
+
+local function learn_miss(state, item_id, tag, score, bounds)
+	local min_t, max_t, lr = table.unpack(bounds)
+	local base = base_threshold(state, tag)
+	local next_t = round4(math.clamp(math.min(base, score) - lr, min_t, max_t))
+	tag_stats(state, tag).fn += 1
+	state.thresholds[tag] = next_t
+	remember(state, { item_id = item_id, tag = tag, outcome = "fn", score = score, threshold = next_t })
+end
+
+local function learn_from_update(ctx)
+	if not mimir.config.learn_from_feedback then
+		return nil
+	end
+	local enrichment = own_enrichment(ctx.enrichments)
+	if enrichment == nil then
+		return nil
+	end
+	local removed = newly_present(ctx.item.removed_tags, ctx.previous.removed_tags)
+	local added = newly_present(ctx.item.user_tags, ctx.previous.user_tags)
+	if #removed == 0 and #added == 0 then
+		return nil
+	end
+
+	local scores = enrichment.data.scores
+	local auto_tags = as_set(enrichment.auto_tags)
+	local bounds = { learning_bounds() }
+	local state = read_feedback()
+	local changed = false
+	local item_id = ctx.item.id
+
+	for _, tag in removed do
+		local score = unit_number(scores[`tag:{tag}`])
+		if score or auto_tags[tag] then
+			learn_rejection(state, item_id, tag, score, bounds)
+			changed = true
+		end
+	end
+	for _, tag in added do
+		local score = unit_number(scores[`tag:{tag}`])
+		if auto_tags[tag] then
+			learn_confirmation(state, item_id, tag, score, bounds)
+			changed = true
+		elseif score then
+			learn_miss(state, item_id, tag, score, bounds)
+			changed = true
+		end
+	end
+
+	if changed then
+		mimir.kv.set(FEEDBACK_KEY, state)
+	end
+	return nil
+end
+
+local function feedback_status()
+	local state = read_feedback()
+	return {
+		learn_from_feedback = mimir.config.learn_from_feedback,
+		default_threshold = mimir.config.tag_threshold,
+		manual_thresholds = mimir.config.tag_thresholds,
+		learned_thresholds = state.thresholds,
+		stats = state.stats,
+		recent = state.recent,
+	}
+end
+
+local function reset_feedback(input)
+	local tag = type(input) == "table" and type(input.tag) == "string" and non_empty(input.tag)
+	if not tag then
+		mimir.kv.delete(FEEDBACK_KEY)
+		return { reset = "all" }
+	end
+	tag = string.lower(tag)
+	local state = read_feedback()
+	state.thresholds[tag] = nil
+	state.stats[tag] = nil
+	local kept = empty_array()
+	for _, entry in state.recent do
+		if type(entry) ~= "table" or entry.tag ~= tag then
+			table.insert(kept, entry)
+		end
+	end
+	state.recent = kept
+	mimir.kv.set(FEEDBACK_KEY, state)
+	return { reset = tag }
+end
+
+local ACTIONS = {
+	feedback_status = function()
+		return feedback_status()
+	end,
+	reset_feedback = reset_feedback,
+}
+
 return {
+	["item.updated"] = learn_from_update,
+	["plugin.action"] = function(ctx)
+		local action = ACTIONS[ctx.action]
+		if action == nil then
+			error(`unknown action "{ctx.action}", expected feedback_status or reset_feedback`, 0)
+		end
+		return action(ctx.input)
+	end,
 	["item.classify"] = function(ctx)
 		local state = build_state(ctx)
 		if state == nil then
@@ -642,6 +948,7 @@ return {
 			return nil
 		end
 
+		local learned = learned_feedback()
 		local answers = decide(state, questions, read_image(ctx))
 		local kind = answers.detected_kind or {}
 		local category = answers.category or {}
@@ -649,7 +956,7 @@ return {
 		return {
 			detected_kind = kind.choice,
 			category = category.choice,
-			auto_tags = accepted_tags(answers, tags),
+			auto_tags = accepted_tags(answers, tags, learned),
 			collection_ids = accepted_collections(answers, collections),
 			confidence = kind.confidence or category.confidence,
 			data = {

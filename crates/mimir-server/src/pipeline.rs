@@ -1,4 +1,4 @@
-use mimir_core::{CoreResult, NewJob, new_id};
+use mimir_core::CoreResult;
 use mimir_plugin_rt::{HookName, PluginRegistry};
 use mimir_protocol::JobStage;
 
@@ -56,18 +56,7 @@ pub async fn enqueue_stage(
     plugin_id: Option<String>,
     now_ms: i64,
 ) -> CoreResult<String> {
-    let id = app
-        .jobs
-        .enqueue(NewJob {
-            id: new_id(),
-            owner_id: owner_id.to_string(),
-            item_id: item_id.to_string(),
-            stage,
-            plugin_id,
-            max_attempts: app.worker.max_attempts,
-            run_after: now_ms,
-            created_at: now_ms,
-        })
-        .await?;
-    Ok(id)
+    app.item_writer()
+        .enqueue_stage(owner_id, item_id, stage, plugin_id, now_ms)
+        .await
 }

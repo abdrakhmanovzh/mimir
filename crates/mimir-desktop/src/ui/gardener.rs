@@ -3,7 +3,6 @@ use gpui::{
     prelude::*, px, rgb,
 };
 
-use super::ai_form::REMOTE_NOTICE;
 use super::form::{button, frame};
 use super::launcher::Launcher;
 use super::results::{banner, pill};
@@ -58,16 +57,14 @@ impl Review {
 pub struct GardenReview {
     pub focus: FocusHandle,
     scroll: ScrollHandle,
-    is_remote: bool,
     pub phase: ReviewPhase,
 }
 
 impl GardenReview {
-    pub fn new(phase: ReviewPhase, is_remote: bool, cx: &App) -> Self {
+    pub fn new(phase: ReviewPhase, cx: &App) -> Self {
         Self {
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
-            is_remote,
             phase,
         }
     }
@@ -111,12 +108,6 @@ impl GardenReview {
                 .key_context(REVIEW_KEY_CONTEXT)
                 .track_focus(&self.focus)
                 .child(self.render_header())
-                .children(self.is_remote.then(|| {
-                    banner(
-                        theme::WARNING,
-                        "The active profile is remote. Tag changes apply to the server on this computer.".into(),
-                    )
-                }))
                 .child(self.render_body(cx))
                 .child(self.render_buttons(cx)),
         )

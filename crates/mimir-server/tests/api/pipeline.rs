@@ -421,6 +421,7 @@ async fn failed_attempt_is_delayed_by_backoff() {
             poll_interval_ms: 50,
             base_backoff_ms: 60_000,
             max_attempts: 3,
+            ..WorkerSettings::default()
         })
         .build()
         .await;
@@ -476,6 +477,7 @@ async fn terminal_failure_still_advances_to_later_stages() {
             poll_interval_ms: 50,
             base_backoff_ms: 0,
             max_attempts: 1,
+            ..WorkerSettings::default()
         })
         .build()
         .await;
@@ -561,6 +563,7 @@ async fn spawned_worker_processes_jobs_and_stops_on_shutdown() {
             poll_interval_ms: 60_000,
             base_backoff_ms: 0,
             max_attempts: 3,
+            ..WorkerSettings::default()
         })
         .build()
         .await;

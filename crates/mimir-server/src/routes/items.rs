@@ -5,21 +5,23 @@ use bytes::Bytes;
 use mimir_core::{CoreError, DeleteMode, ItemPatch, NewBlob, NewItem, new_id, normalize_tags};
 use mimir_plugin_rt::{IngestDraft, PluginError};
 use mimir_protocol::{
-    BlobRole, BlobSummary, CreateItemRequest, FilterTerm, ItemDetail, ItemStatus, ItemSummary,
-    Page, PatchField, ReprocessRequest, SearchFilter, SearchQuery, ServerEvent, UpdateItemRequest,
-    Visibility, parse_search_query,
+    BlobRole, BlobSummary, BulkReprocessRequest, BulkReprocessResponse, CreateItemRequest,
+    EmptyTrashResponse, FilterTerm, ItemDetail, ItemStatus, ItemSummary, Page, PatchField,
+    ReprocessRequest, SearchFilter, SearchQuery, ServerEvent, UpdateItemRequest, Visibility,
+    parse_search_query,
 };
 use mimir_storage::{sha256_hex, storage_key_for_sha};
 use serde::Deserialize;
 
 use crate::auth::AuthenticatedActor;
 use crate::error::ApiError;
-use crate::pipeline::{enqueue_stage, first_stage};
+use crate::item_writer::{clean_override, clean_text, reprocess_target};
 use crate::routes::optional_json;
 use crate::state::AppState;
 use crate::time::now_ms;
 
 const DEFAULT_MIME: &str = "application/octet-stream";
+const BULK_REPROCESS_LIMIT: u32 = 200;
 
 struct UploadedFile {
     filename: Option<String>,
@@ -73,16 +75,19 @@ pub async fn create(
             .find_active_by_source_url(&actor.id, url)
             .await?
     {
-        let merged = merge_capture(
-            &state,
-            &actor.id,
-            existing,
-            user_note,
-            &draft.user_tags,
-            now,
-        )
-        .await?;
-        return Ok((StatusCode::OK, Json(merged)));
+        let merged = state
+            .item_writer()
+            .merge_capture(
+                &registry,
+                &actor.id,
+                existing,
+                user_note,
+                &draft.user_tags,
+                now,
+            )
+            .await?;
+        let detail = load_detail(&state, &actor.id, &merged.id).await?;
+        return Ok((StatusCode::OK, Json(detail)));
     }
 
     let item = state
@@ -101,54 +106,26 @@ pub async fn create(
 
     match persist_capture(&state, &actor.id, item, input.files, now).await {
         Ok(detail) => {
-            state.events.publish(
-                &actor.id,
-                ServerEvent::ItemCreated {
-                    item_id: detail.summary.id.clone(),
-                    status: detail.summary.status,
-                },
-            );
-            state.worker_notify.notify_one();
+            state
+                .item_writer()
+                .announce_created(&actor.id, &detail.summary);
             Ok((StatusCode::CREATED, Json(detail)))
         }
         Err((item_id, err)) => {
-            if let Err(cleanup) = state
+            match state
                 .items
                 .delete_item(&actor.id, &item_id, DeleteMode::Hard, now)
                 .await
             {
-                tracing::error!(item = %item_id, error = %cleanup, "failed to roll back item");
+                Ok(outcome) => {
+                    delete_unreferenced_blobs(&state, &outcome.unreferenced_blob_keys).await;
+                }
+                Err(cleanup) => {
+                    tracing::error!(item = %item_id, error = %cleanup, "failed to roll back item");
+                }
             }
             Err(err.into())
         }
-    }
-}
-
-async fn merge_capture(
-    state: &AppState,
-    owner_id: &str,
-    existing: ItemSummary,
-    note: Option<String>,
-    tags: &[String],
-    now: i64,
-) -> Result<ItemDetail, ApiError> {
-    let user_tags = normalize_tags(&[existing.user_tags.as_slice(), tags].concat());
-    let patch = ItemPatch {
-        user_note: merge_note(existing.user_note, note),
-        user_tags: (user_tags != existing.user_tags).then_some(user_tags),
-        updated_at: now,
-        ..ItemPatch::default()
-    };
-    apply_user_patch(state, owner_id, &existing.id, patch).await?;
-    load_detail(state, owner_id, &existing.id).await
-}
-
-fn merge_note(existing: Option<String>, added: Option<String>) -> PatchField<String> {
-    match (clean_text(existing), added) {
-        (_, None) => PatchField::Missing,
-        (Some(existing), Some(added)) if existing.contains(added.trim()) => PatchField::Missing,
-        (Some(existing), Some(added)) => PatchField::Value(format!("{existing}\n\n{added}")),
-        (None, Some(added)) => PatchField::Value(added),
     }
 }
 
@@ -188,21 +165,9 @@ async fn start_pipeline(
     item: ItemSummary,
     now: i64,
 ) -> Result<ItemSummary, CoreError> {
-    if let Some(first) = first_stage(&state.registry(), None) {
-        enqueue_stage(state, owner_id, &item.id, first, None, now).await?;
-        return Ok(item);
-    }
     state
-        .items
-        .update_item(
-            owner_id,
-            &item.id,
-            ItemPatch {
-                status: Some(ItemStatus::Ready),
-                updated_at: now,
-                ..ItemPatch::default()
-            },
-        )
+        .item_writer()
+        .start_pipeline(&state.registry(), owner_id, item, now)
         .await
 }
 
@@ -349,20 +314,6 @@ fn parse_tag_field(raw: &str) -> Result<Vec<String>, ApiError> {
     }
 }
 
-fn clean_text(value: Option<String>) -> Option<String> {
-    value.filter(|v| !v.trim().is_empty())
-}
-
-fn clean_override(field: PatchField<String>) -> PatchField<String> {
-    match field {
-        PatchField::Value(value) => match value.trim() {
-            "" => PatchField::Null,
-            trimmed => PatchField::Value(trimmed.to_string()),
-        },
-        other => other,
-    }
-}
-
 fn ingest_error(err: PluginError) -> ApiError {
     match err {
         PluginError::Runtime { plugin, message } => ApiError::new(
@@ -503,28 +454,10 @@ async fn apply_user_patch(
     id: &str,
     patch: ItemPatch,
 ) -> Result<ItemSummary, ApiError> {
-    let now = patch.updated_at;
-    let affects_resolved = !patch.user_title.is_missing()
-        || !patch.user_category.is_missing()
-        || patch.user_tags.is_some()
-        || patch.removed_tags.is_some();
-
-    let mut summary = state.items.update_item(owner_id, id, patch).await?;
-    if affects_resolved {
-        summary = state
-            .items
-            .recompute_resolved(id, state.registry().enabled_ids(), now)
-            .await?;
-    }
-
-    state.events.publish(
-        owner_id,
-        ServerEvent::ItemUpdated {
-            item_id: summary.id.clone(),
-            status: summary.status,
-        },
-    );
-    Ok(summary)
+    Ok(state
+        .item_writer()
+        .apply_user_patch(&state.registry(), owner_id, id, patch)
+        .await?)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -546,30 +479,62 @@ pub async fn remove(
         DeleteMode::Soft
     };
 
-    let deleted = state
+    let outcome = state
         .items
         .delete_item(&actor.id, &id, mode, now_ms())
         .await?;
-    if !deleted {
+    if !outcome.deleted {
         return Err(ApiError::not_found(format!("item {id}")));
     }
 
-    state.events.publish(
-        &actor.id,
-        ServerEvent::ItemDeleted {
-            item_id: id.clone(),
-        },
-    );
-
-    let registry = state.registry();
-    let owner_id = actor.id;
-    tokio::spawn(async move {
-        for (plugin_id, err) in registry.run_deleted_hooks(&id, &owner_id).await {
-            tracing::warn!(plugin = %plugin_id, item = %id, error = %err, "item.deleted hook failed");
-        }
-    });
+    delete_unreferenced_blobs(&state, &outcome.unreferenced_blob_keys).await;
+    announce_deleted(&state, actor.id, vec![id]);
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn empty_trash(
+    State(state): State<AppState>,
+    AuthenticatedActor(actor): AuthenticatedActor,
+) -> Result<Json<EmptyTrashResponse>, ApiError> {
+    let outcome = state.items.empty_trash(&actor.id).await?;
+    delete_unreferenced_blobs(&state, &outcome.unreferenced_blob_keys).await;
+
+    let purged = outcome.deleted_ids.len() as u64;
+    announce_deleted(&state, actor.id, outcome.deleted_ids);
+
+    Ok(Json(EmptyTrashResponse { purged }))
+}
+
+async fn delete_unreferenced_blobs(state: &AppState, keys: &[String]) {
+    for key in keys {
+        if let Err(err) = state.blobs.delete(key).await {
+            tracing::warn!(key = %key, error = %err, "failed to delete unreferenced blob");
+        }
+    }
+}
+
+fn announce_deleted(state: &AppState, owner_id: String, item_ids: Vec<String>) {
+    if item_ids.is_empty() {
+        return;
+    }
+    for item_id in &item_ids {
+        state.events.publish(
+            &owner_id,
+            ServerEvent::ItemDeleted {
+                item_id: item_id.clone(),
+            },
+        );
+    }
+
+    let registry = state.registry();
+    tokio::spawn(async move {
+        for id in item_ids {
+            for (plugin_id, err) in registry.run_deleted_hooks(&id, &owner_id).await {
+                tracing::warn!(plugin = %plugin_id, item = %id, error = %err, "item.deleted hook failed");
+            }
+        }
+    });
 }
 
 pub async fn restore(
@@ -612,65 +577,52 @@ pub async fn reprocess(
     }
 
     let registry = state.registry();
-    let plugin_id = request.plugin_id.filter(|p| !p.is_empty());
-    if let Some(pid) = plugin_id.as_deref()
-        && !registry.enabled_ids().iter().any(|enabled| enabled == pid)
-    {
-        return Err(ApiError::not_found(format!("plugin {pid} is not enabled")));
-    }
-
-    let next = first_stage(&registry, plugin_id.as_deref());
-    if let (Some(pid), None) = (plugin_id.as_deref(), next) {
-        return Err(ApiError::bad_request(format!(
-            "plugin {pid} does not declare any pipeline stage hooks"
-        )));
-    }
-
-    let now = now_ms();
-    state
-        .items
-        .delete_enrichments(&id, plugin_id.as_deref())
-        .await?;
-    state
-        .jobs
-        .cancel_queued_for_item(&id, plugin_id.as_deref())
-        .await?;
-    state
-        .items
-        .recompute_resolved(&id, registry.enabled_ids(), now)
-        .await?;
-
-    let status = if next.is_some() {
-        ItemStatus::Pending
-    } else {
-        ItemStatus::Ready
-    };
-
+    let target = reprocess_target(&registry, request.plugin_id)?;
     let summary = state
-        .items
-        .update_item(
-            &actor.id,
-            &id,
-            ItemPatch {
-                status: Some(status),
-                updated_at: now,
-                ..ItemPatch::default()
-            },
-        )
+        .item_writer()
+        .reprocess(&registry, &actor.id, &id, &target, now_ms())
         .await?;
-
-    if let Some(stage) = next {
-        enqueue_stage(&state, &actor.id, &id, stage, plugin_id, now).await?;
-    }
-
-    state.events.publish(
-        &actor.id,
-        ServerEvent::ItemUpdated {
-            item_id: summary.id.clone(),
-            status: summary.status,
-        },
-    );
-    state.worker_notify.notify_one();
 
     Ok((StatusCode::ACCEPTED, Json(summary)))
+}
+
+pub async fn bulk_reprocess(
+    State(state): State<AppState>,
+    AuthenticatedActor(actor): AuthenticatedActor,
+    body: Bytes,
+) -> Result<(StatusCode, Json<BulkReprocessResponse>), ApiError> {
+    let request: BulkReprocessRequest = optional_json(&body, "bulk reprocess request")?;
+
+    let registry = state.registry();
+    let target = reprocess_target(&registry, request.plugin_id)?;
+
+    let mut query = request
+        .q
+        .as_deref()
+        .map_or_else(SearchQuery::default, parse_search_query);
+    query.collection_id = request.collection_id.filter(|c| !c.is_empty());
+    query.limit = Some(
+        request
+            .limit
+            .unwrap_or(BULK_REPROCESS_LIMIT)
+            .clamp(1, BULK_REPROCESS_LIMIT),
+    );
+    query.cursor = None;
+    query.deleted = false;
+
+    let page = state.items.search(&actor.id, query).await?;
+    let now = now_ms();
+    let writer = state.item_writer();
+    let mut queued_ids = Vec::with_capacity(page.items.len());
+    for item in page.items {
+        writer
+            .reprocess(&registry, &actor.id, &item.id, &target, now)
+            .await?;
+        queued_ids.push(item.id);
+    }
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(BulkReprocessResponse { queued_ids }),
+    ))
 }

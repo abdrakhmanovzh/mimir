@@ -24,6 +24,10 @@ impl Launcher {
         self.recall.send(RecallCommand::Purge(id));
     }
 
+    pub fn empty_trash(&self) {
+        self.recall.send(RecallCommand::EmptyTrash);
+    }
+
     pub fn open_card(&mut self, id: String, cx: &mut Context<Self>) {
         self.recall.send(RecallCommand::Select(id));
         self.is_detail_open = true;

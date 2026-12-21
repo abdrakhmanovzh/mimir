@@ -14,6 +14,18 @@ pub enum DeleteMode {
     Hard,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeleteOutcome {
+    pub deleted: bool,
+    pub unreferenced_blob_keys: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EmptyTrashOutcome {
+    pub deleted_ids: Vec<String>,
+    pub unreferenced_blob_keys: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct NewItem {
     pub id: String,
@@ -142,7 +154,8 @@ pub trait ItemStore: Send + Sync {
         id: &str,
         mode: DeleteMode,
         now_ms: i64,
-    ) -> CoreResult<bool>;
+    ) -> CoreResult<DeleteOutcome>;
+    async fn empty_trash(&self, owner_id: &str) -> CoreResult<EmptyTrashOutcome>;
     async fn restore_item(
         &self,
         owner_id: &str,

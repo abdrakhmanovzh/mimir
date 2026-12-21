@@ -1,11 +1,8 @@
-use std::fs;
 use std::future::pending;
-use std::hash::{DefaultHasher, Hash, Hasher};
-use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::Arc;
 
-use mimir_platform::ProfileConfig;
+use mimir_platform::{ProfileConfig, server_restart_fingerprint};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -13,8 +10,8 @@ use super::session::{ServerOwnership, run_session};
 use super::stopped;
 use crate::error::{DesktopError, DesktopResult};
 use crate::profile::{
-    ConnectionCheck, ProfileStore, ProfileSummary, Profiles, ServerTarget, env_var,
-    local_server_config, summarize, test_connection,
+    ConnectionCheck, ProfileStore, ProfileSummary, Profiles, ServerTarget, env_var, summarize,
+    test_connection,
 };
 use crate::recall::RecallDriver;
 
@@ -94,11 +91,6 @@ impl ProfileSwitcher {
     #[must_use]
     pub fn get(&self, name: &str) -> Option<ProfileConfig> {
         self.profiles.borrow().get(name).cloned()
-    }
-
-    #[must_use]
-    pub fn local_server_config(&self, active: &str) -> PathBuf {
-        local_server_config(&self.profiles.borrow(), active)
     }
 
     #[must_use]
@@ -274,10 +266,7 @@ impl ProfileDriver {
     }
 
     fn current_server_settings(&self) -> Option<u64> {
-        let contents = fs::read(self.store.active_server_config()?).ok()?;
-        let mut hasher = DefaultHasher::new();
-        contents.hash(&mut hasher);
-        Some(hasher.finish())
+        server_restart_fingerprint(&self.store.active_server_config()?)
     }
 
     fn publish(&self) {

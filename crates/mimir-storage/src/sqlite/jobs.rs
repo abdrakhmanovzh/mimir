@@ -38,6 +38,9 @@ impl JobStore for SqliteStorage {
                  SELECT id FROM jobs
                  WHERE status = 'queued' AND run_after <= ?
                    AND EXISTS (SELECT 1 FROM items i WHERE i.id = jobs.item_id AND i.deleted_at IS NULL)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM jobs r WHERE r.item_id = jobs.item_id AND r.status = 'running'
+                   )
                  ORDER BY run_after ASC, created_at ASC, id ASC
                  LIMIT 1
              ) AND status = 'queued'

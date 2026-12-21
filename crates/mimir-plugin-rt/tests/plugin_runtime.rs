@@ -6,7 +6,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use mimir_plugin_rt::{
     AuthRequest, DefaultHostBridge, HookContext, HostBridge, IngestDraft, PluginActionContext,
-    PluginError, PluginRegistry, PluginResult, PluginTarget, RuntimeConfig, generate_luau_sdk,
+    PluginError, PluginRegistry, PluginResult, PluginTarget, RuntimeConfig, check_plugin_dir,
+    generate_luau_sdk,
 };
 use mimir_protocol::{Actor, ActorRole, ItemStatus, ItemSummary, JobStage, Visibility};
 use mlua::Lua;
@@ -768,4 +769,168 @@ fn object_config_fields_accept_only_json_objects() {
             "{rejected}"
         );
     }
+}
+
+#[test]
+fn check_plugin_dir_accepts_bundled_plugins_and_rejects_broken_ones() {
+    for id in [
+        "auth-none",
+        "auth-token",
+        "extractor-web",
+        "classifier-system1",
+        "taxonomy-gardener",
+    ] {
+        let info = check_plugin_dir(&workspace_plugins_dir().join(id))
+            .unwrap_or_else(|e| panic!("{id}: {e}"));
+        assert_eq!((info.id.as_str(), info.enabled), (id, true));
+    }
+
+    let dir = tempdir().unwrap();
+    let manifest = |id: &str| {
+        json!({
+            "id": id,
+            "name": "Broken",
+            "version": "0.1.0",
+            "target": "server",
+            "hooks": ["plugin.action", "item.deleted"],
+            "config_schema": { "endpoint": { "type": "string", "required": true } },
+        })
+        .to_string()
+    };
+    let bytecode = mlua::chunk::Compiler::new()
+        .compile("return { [\"plugin.action\"] = function() end }")
+        .unwrap();
+    write_plugin(
+        dir.path(),
+        "complete",
+        &manifest("complete"),
+        r#"return {
+            ["plugin.action"] = function() return mimir.config.endpoint end,
+            ["item.deleted"] = function() end,
+        }"#,
+    );
+    write_plugin(
+        dir.path(),
+        "missing-hook",
+        &manifest("missing-hook"),
+        r#"return { ["plugin.action"] = function() end, ["item.deleted"] = "nope" }"#,
+    );
+    write_plugin(
+        dir.path(),
+        "bad-syntax",
+        &manifest("bad-syntax"),
+        "return { [\"plugin.action\"] = function( end",
+    );
+    write_plugin(dir.path(), "precompiled", &manifest("precompiled"), "");
+    std::fs::write(dir.path().join("precompiled").join("init.luau"), bytecode).unwrap();
+
+    let complete = check_plugin_dir(&dir.path().join("complete")).unwrap();
+    assert_eq!(complete.hooks, ["plugin.action", "item.deleted"]);
+    match check_plugin_dir(&dir.path().join("missing-hook")) {
+        Err(PluginError::Manifest { plugin, message }) => assert_eq!(
+            (plugin.as_str(), message.as_str()),
+            (
+                "missing-hook",
+                "declared hook `item.deleted` is not returned by entry script"
+            )
+        ),
+        other => panic!("unexpected: {other:?}"),
+    }
+    assert!(matches!(
+        check_plugin_dir(&dir.path().join("bad-syntax")),
+        Err(PluginError::Runtime { .. })
+    ));
+    assert!(check_plugin_dir(&dir.path().join("precompiled")).is_err());
+}
+
+#[tokio::test]
+async fn precompiled_plugins_reload_with_updated_config_and_hide_secrets() {
+    let dir = tempdir().unwrap();
+    write_plugin(
+        dir.path(),
+        "secretive",
+        &json!({
+            "id": "secretive",
+            "name": "Secretive",
+            "version": "0.1.0",
+            "target": "server",
+            "hooks": ["plugin.action"],
+            "config_schema": {
+                "label": { "type": "string", "default": "one" },
+                "password": { "type": "string", "default": "" },
+                "token_env": { "type": "string", "default": "TOKEN" },
+                "webhook": { "type": "string", "secret": true },
+            },
+        })
+        .to_string(),
+        r#"return { ["plugin.action"] = function() return mimir.config.label end }"#,
+    );
+    let registry = PluginRegistry::load(
+        RuntimeConfig {
+            plugin_dirs: vec![dir.path().to_path_buf()],
+            plugin_configs: BTreeMap::from([(
+                "secretive".to_string(),
+                Map::from_iter([("webhook".to_string(), json!("https://hook"))]),
+            )]),
+            ..RuntimeConfig::default()
+        },
+        Arc::new(DefaultHostBridge),
+    )
+    .unwrap();
+    let context = action_context("label", Value::Null);
+    assert_eq!(
+        registry
+            .run_action_hook("secretive", "alice", &context)
+            .await
+            .unwrap(),
+        json!("one")
+    );
+
+    let updated = registry
+        .reload_with(
+            None,
+            BTreeMap::from([(
+                "secretive".to_string(),
+                Map::from_iter([
+                    ("label".to_string(), json!("two")),
+                    ("password".to_string(), json!("hunter2")),
+                ]),
+            )]),
+        )
+        .unwrap();
+    assert_eq!(
+        updated
+            .run_action_hook("secretive", "alice", &context)
+            .await
+            .unwrap(),
+        json!("two")
+    );
+
+    let secrets = |registry: &PluginRegistry| {
+        let info = registry.plugin_info("secretive").unwrap();
+        let flags: Vec<(String, bool)> = info
+            .config_schema
+            .iter()
+            .map(|(key, spec)| (key.clone(), spec.secret))
+            .collect();
+        (
+            flags,
+            info.config.keys().cloned().collect::<Vec<_>>(),
+            info.configured_secrets,
+        )
+    };
+    assert_eq!(
+        secrets(&registry),
+        (
+            vec![
+                ("label".to_string(), false),
+                ("password".to_string(), true),
+                ("token_env".to_string(), false),
+                ("webhook".to_string(), true),
+            ],
+            vec!["label".to_string(), "token_env".to_string()],
+            vec!["webhook".to_string()],
+        )
+    );
+    assert_eq!(secrets(&updated).2, vec!["password".to_string()]);
 }

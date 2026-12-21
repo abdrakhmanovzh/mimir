@@ -300,8 +300,8 @@ plugins/classifier-system1/
   "target": "server",
   "entry": "init.luau",
   "priority": 50,
-  "hooks": ["item.classify"],
-  "permissions": ["items.enrich", "blobs.read", "env.read", "network", "network.local"],
+  "hooks": ["item.classify", "item.updated", "plugin.action"],
+  "permissions": ["items.enrich", "blobs.read", "env.read", "kv", "network", "network.local"],
   "config_schema": {
     "protocol": { "type": "string", "default": "systemone" },
     "base_url": { "type": "string", "default": "https://api.typesafe.ai/v1" },
@@ -321,7 +321,14 @@ plugins/classifier-system1/
       "type": "string_array",
       "default": ["rust", "ai", "web", "linux", "docs", "tutorial", "tool", "idea", "quote", "bug", "receipt", "todo", "design", "reading", "security", "database", "cli", "api", "ui", "video"]
     },
-    "tag_descriptions": { "type": "object", "default": {} }
+    "tag_descriptions": { "type": "object", "default": {} },
+    "send_url_preview_image": { "type": "boolean", "default": true },
+    "kind_descriptions": { "type": "object", "default": {} },
+    "tag_thresholds": { "type": "object", "default": {} },
+    "learn_from_feedback": { "type": "boolean", "default": true },
+    "learning_rate": { "type": "number", "default": 0.06 },
+    "min_learned_threshold": { "type": "number", "default": 0.45 },
+    "max_learned_threshold": { "type": "number", "default": 0.95 }
   }
 }
 ```
@@ -338,7 +345,7 @@ Every host API call checks the calling plugin's manifest permissions at runtime.
 |---|---|---|
 | Server | `auth.provide` | Register `auth.resolve` hook to authenticate HTTP requests |
 | Server | `items.read` | Read item metadata, enrichments, and search within authorized owner scope via `mimir.items.search` and `mimir.items.get` |
-| Server | `items.write` | Create/update item metadata or trigger reprocessing |
+| Server | `items.write` | Create items, update user metadata, or trigger reprocessing within the owner scope via `mimir.items.create`, `mimir.items.update`, and `mimir.items.reprocess` |
 | Server | `items.enrich` | Write namespaced enrichment output for an item |
 | Server | `blobs.read` | Read blob bytes (e.g., images to classify or thumbnail) |
 | Server | `blobs.write` | Store derived blobs (`preview`, `archive`) |
@@ -347,8 +354,6 @@ Every host API call checks the calling plugin's manifest permissions at runtime.
 | Server | `kv` | Per-plugin persistent key-value storage |
 | Client | `ui.commands` | Register launcher commands and quick capture actions |
 | Client | `ui.preview` | Register custom item preview renderers for specific `detected_kind` values |
-| Client | `ui.slot` | Mount UI widgets into named GPUI layout slots |
-| Client | `clipboard.read` / `clipboard.write` | Access system clipboard through `mimir-platform` |
 
 ### Server Hook Lifecycle
 
@@ -371,6 +376,7 @@ flowchart LR
 - **`item.extract(ctx)`**: Async job stage. Fetches remote URLs, sniffs MIME/content types, extracts readable text, generates thumbnails.
 - **`item.classify(ctx)`**: Async job stage. Runs after extraction so System 1 models receive clean extracted text, or the image itself for screenshots and pictures, and emit a classification (`detected_kind`, `category`, `auto_tags`, `collection_ids`, `confidence`).
 - **`item.post(ctx)`**: Async job stage. Runs after classification for archivers, external sync, or notifications.
+- **`item.updated(ctx)`**: Async notification after a user or client edit (`PATCH /v1/items/:id`, a merged duplicate-URL capture, or `mimir.items.update`). Receives the updated `item`, its `enrichments`, and the `previous` user-editable fields, so learners, sync plugins, and audit logs can react to exactly what changed. The server reads the previous state only when an enabled plugin declares the hook, and pipeline status changes never trigger it.
 - **`item.deleted(ctx)`**: Async cleanup notification.
 - **`plugin.action(ctx)`**: Runs on demand through `POST /v1/plugins/:id/actions/:action`, outside the item pipeline. Receives `{ action, input, collections }` in the calling actor's owner scope and returns any JSON value. Server plugins only.
 
@@ -439,11 +445,13 @@ return {
 
 The plugin builds each request with `mimir.json` and `mimir.base64`, sends it with `mimir.http`, and normalizes the answers. It asks for the kind, every configured tag, and every manual collection in one call, plus a category only when `categories` is set by hand. To support another provider, put a directory with the id `classifier-system1` in `~/.config/mimir/plugins`; it replaces the bundled plugin and can accept any `protocol` name. Rust does not need to be recompiled.
 
+**Learning from corrections also lives in Luau.** The classifier declares `item.updated` and compares `previous` with the edited item. Removing a tag it applied raises that tag's threshold, adding a tag it scored too low lowers it, and re-adding a tag it applied confirms it. The learned thresholds are kept in the plugin's `mimir.kv` and read once per classification. Every knob is in `config_schema`: `learn_from_feedback`, `learning_rate`, `min_learned_threshold`, `max_learned_threshold`, manual `tag_thresholds` that always win, `kind_descriptions`, and `send_url_preview_image`, which also sends a saved page's cover image to the model. The `feedback_status` and `reset_feedback` actions inspect and clear what it learned.
+
 ### System 2 Taxonomy Gardener
 
 The classifier can only pick from the tags it is given. `taxonomy-gardener` improves those tags: on request, it sends a batch of recent items to a reasoning model behind an OpenAI-compatible `/chat/completions` endpoint and proposes new tags, sharper descriptions for existing tags, and new manual collections. It is off by default and never runs in the item pipeline.
 
-1. **Propose**: `mimir garden run` or the launcher's gardener (Ctrl+Shift+G) calls the plugin's `propose` action with the current tags and `tag_descriptions`. Items without tags are sent as `untagged_items`, so the model sees which subjects the tags miss. The plugin validates the model's answer before it returns it.
+1. **Propose**: `mimir garden run` or the launcher's gardener (Ctrl+Shift+G) calls the plugin's `propose` action with the current tags and `tag_descriptions`. Items without tags are sent as `untagged_items`, so the model sees which subjects the tags miss. Items the person corrected also show the classifier's `auto_tags`, the `missed_tags` and `rejected_auto_tags`, and a `corrections` summary of false positives, false negatives, and confirmed tags, so the model sharpens the descriptions of the tags that misfire. The plugin validates the model's answer before it returns it.
 2. **Review**: The launcher lists every suggestion with a checkbox. The CLI prints them and changes nothing without `--apply`.
 3. **Apply**: The client writes accepted tags to `tags` and `tag_descriptions` of `classifier-system1` in the local `mimir.toml`, restarts the managed server, and then creates the accepted collections through the public API.
 4. **Reprocess** (optional): The matching items run through `classifier-system1` again with the new taxonomy. If the classifier is not enabled, they run through the full pipeline.
@@ -455,7 +463,9 @@ Tags are a setting of the local server. With a remote profile active, proposals 
 - Luau runs with standard `io`, `os.execute`, `debug`, and arbitrary file-loading stripped.
 - Each hook invocation runs in a bounded VM execution context with configurable memory cap (default 32 MB) and wall-clock timeout (200 ms for sync hooks, 30 s for async stages, and 90 s for `plugin.action`, whose HTTP requests may use the whole budget instead of 15 s).
 - A panicking, timing-out, or misconfigured plugin records its error on `item_enrichments.error` and transitions only that job—raw item capture always succeeds.
-- In development mode (`plugins.hot_reload = true`), file-system watching reloads modified plugin scripts without restarting `mimir-server`.
+- In development mode (`plugins.hot_reload = true`), a one-second polling watcher reloads all plugins when a `mimir-plugin.json` or `*.luau` file under `[plugins].dirs` changes, keeping the previous plugins if the reload fails.
+- `PATCH /v1/plugins/{id}` enables, disables, or reconfigures a plugin on a running server, persists the result to `mimir.toml`, and swaps in the reloaded registry without a restart.
+- Entry scripts are compiled to Luau bytecode once at load; each hook call loads that bytecode into a fresh sandboxed VM.
 
 ---
 
@@ -476,11 +486,15 @@ All endpoints are mounted under `/v1` and speak JSON (with multipart/binary stre
 | `DELETE /v1/items/:id` | Soft-delete item (optional `?hard=true`) and emit `item.deleted` |
 | `POST /v1/items/:id/restore` | Restore a soft-deleted item and emit `item.updated`; `404` if it is not in the trash. An item deleted before its enrichment finished is queued again |
 | `POST /v1/items/:id/reprocess` | Re-enqueue enrichment pipeline (all plugins or specific `plugin_id`) |
+| `POST /v1/items/reprocess` | Re-enqueue enrichment for every item matching `q` (search syntax) and `collection_id`, newest first up to `limit`, for all plugins or one `plugin_id`; returns the queued ids |
+| `DELETE /v1/trash` | Permanently delete every item in the trash, emit `item.deleted` for each, and return how many were purged |
 | `GET /v1/blobs/:id` | Stream raw or preview blob with `ETag`, `Cache-Control`, and `Content-Type` |
 | `GET /v1/collections` / `POST /v1/collections` | List or create manual/smart collections |
 | `PATCH /v1/collections/:id` / `DELETE /v1/collections/:id` | Update or remove a collection |
 | `POST /v1/collections/:id/items` / `DELETE /v1/collections/:id/items/:item_id` | Add or remove manual collection membership |
-| `GET /v1/plugins` | Inspect loaded plugins, status, permissions, and sanitized config |
+| `GET /v1/facets` | Item and trash totals plus per-kind, per-tag, and per-category counts for the rail |
+| `GET /v1/plugins` | Inspect loaded plugins, status, permissions, config schema, sanitized config, and which secrets are set |
+| `PATCH /v1/plugins/:id` | Owner only. Enable, disable, or reconfigure a plugin (`{ "enabled": bool, "config": { key: value \| null } }`); reloads the registry live and persists to `mimir.toml` |
 | `POST /v1/plugins/:id/actions/:action` | Run the `plugin.action` hook of an enabled plugin with an optional `{ "input": ... }` body and return `{ plugin_id, action, result }` |
 | `GET /v1/events` | Server-Sent Events stream (`item.created`, `item.updated`, `item.deleted`, `job.failed`) scoped to the authenticated actor |
 
@@ -489,8 +503,13 @@ All endpoints are mounted under `/v1` and speak JSON (with multipart/binary stre
 `mimir-protocol` parses search queries into a structured AST supported uniformly by SQLite FTS5 and PostgreSQL:
 
 - Free text: `gpui shader bloom`
-- Structured filters: `kind:screenshot`, `tag:rust`, `category:design`, `domain:github.com`, `has:blob`, `after:2026-01-01`, `before:2026-12-01`
+- Structured filters: `kind:screenshot`, `tag:rust`, `category:design`, `domain:github.com`, `has:blob`, `has:note`, `is:untagged`, `status:failed` (any enrichment status, such as `pending` or `ready`), `after:2026-01-01`, `before:2026-12-01`
 - Negation: `-tag:archive`, `-kind:image`
+
+### Blob Lifecycle & Worker
+
+- Blobs are reference-counted by storage key. Hard-deleting an item, purging it from the trash, or emptying the trash removes its blob rows in the same transaction, and the server deletes a stored file only once no remaining blob row refers to its key.
+- The enrichment worker runs at most `[worker].concurrency` jobs at once (default 4, must be at least 1), alongside `poll_interval_ms`, `base_backoff_ms`, and `max_attempts`.
 
 ---
 
@@ -522,14 +541,14 @@ All endpoints are mounted under `/v1` and speak JSON (with multipart/binary stre
   - `--note`, or the shortcuts inside the window, open the form instead → optional 1-line note/tag → Enter saves. The form opens inside the overlay when it is already open, and as a small overlay otherwise. Ctrl+Shift+S hides the overlay before taking the screenshot and brings it back with the form.
   - Drag & drop any file onto the window → saves as blob item.
 - **Workspace**: Two columns in the 1200×720 overlay: a 200px tags rail, and a search box above a 3-column masonry wall that fills the rest (about 1000px). Every view is a route: Browse, Trash, or Settings (Classifier, Profiles, Gardener, Plugins). Esc goes back one step at a time: lightbox, pending delete, focused field, reading sheet, then search, and finally closes the overlay. Other views return to Browse.
-  - **Rail**: All, the top 16 tags, and collections, each tag with a live count from `GET /v1/facets`, then Trash and Settings. Counts reload on connect, refresh, and every change to the vault. A tag writes `tag:<name>` into the search box, which is the only place filters live, and replaces any other topic there.
+  - **Rail**: All, Types, the top 16 tags, and Collections, with live counts from `GET /v1/facets`, then Trash and Settings. Counts reload on connect, refresh, and every change to the vault. Picking a type, tag, or collection sets `active_kind`, `active_tag`, or `active_collection` in the recall state, tracked separately from the search box and combined with whatever is typed there; picking the same row again clears it, and All clears every rail filter and the search box. A tag the search box already filters by (`tag:<name>`) also shows as active.
   - **Search** (`/` or Ctrl+K): Type to live-search (`kind:screenshot rust`, free text, tags). `>` lists commands across the full width right of the rail, with no reading pane.
   - **Masonry wall**: Items flow in result order into whichever of the three columns is currently shortest (`ui/masonry.rs`), so mixed content stays balanced. Each card renders by content: bare screenshots and images as full-bleed images at their natural aspect, items with a preview as a cover image above a title footer, notes as their text, snippets as mono text, and links and files as compact cards with a kind glyph. Image heights come from `preview_width` and `preview_height` on `ItemSummary`, which storage reads by joining the preview blob, so cards never jump when their image arrives. Thumbnails load in the background, six at a time, and only cards near the viewport decode their image. The next page loads as the wall scrolls near its end. Up/Down and Ctrl+N/Ctrl+P move the selection, which scrolls into view. Enter, or a click, opens the reading sheet; Ctrl+C copies, Ctrl+O opens the link, Ctrl+R reprocesses, and Ctrl+D twice deletes, with or without the sheet.
   - **Reading sheet** (a 540px sheet over the right of the wall, beside a dimmed backdrop; Ctrl+E opens it and edits the title): Enter copies while it is open. Clicking the backdrop, `×`, or Esc closes it, and so does changing route, picking a rail topic, filtering from the sheet, or closing the overlay. It shows the full-resolution original image in a 360px frame, which opens in a lightbox over the whole overlay. Title and note save when they lose focus. Your tags are bronze and automatic tags are teal; `+` accepts an automatic tag and `×` removes a tag for good, also after reprocessing. The top row shows the kind, which filters by `kind:<kind>` when clicked, and `Open ↗` for items with a link, then `×` to close. Below the title are the time and, while it is not ready, the status. Click a tag to filter by it. Attached files open from a private runtime directory or save to a chosen path.
-  - **Trash**: Restore an item, or click twice to delete it forever.
-  - **Plugins** (`Settings → Plugins`, or `Plugins` in the command palette): The server's plugins from `GET /v1/plugins`, with their version, status, hooks, and permissions. `Configure` opens the classifier or gardener settings.
+  - **Trash**: Restore an item, or click twice to delete it forever. `Empty trash` in the top bar arms, then `Confirm empty` deletes everything in the trash with `DELETE /v1/trash`; Esc or leaving the page disarms it.
+  - **Plugins** (`Settings → Plugins`, or `Plugins` in the command palette): The server's plugins from `GET /v1/plugins`, with their version, status, hooks, and permissions. Every plugin except the auth plugin has an Enable/Disable button. `Configure` opens the classifier or gardener settings, or, for any other plugin with a config schema, a form built from that schema: on/off toggles, text, numbers, comma-separated lists, and JSON objects. Secret fields stay masked, show "Saved (leave blank to keep)" when set, and have a Clear toggle. Every change goes through `PATCH /v1/plugins/:id` and applies live, on local and remote profiles alike. Below them, the client plugins loaded by the desktop app, with their status and any load error.
 - **Taxonomy Gardener (Ctrl+Shift+G, or `Taxonomy Gardener` in the command palette)**:
-  - Opens the settings form until the gardener is enabled, then the review. `Settings → Gardener` always opens the form, where `Run review` starts a review, saving any changes first.
+  - Opens the settings form until the gardener is enabled, then the review. `Settings → Gardener` always opens the form, where `Run review` starts a review, saving any changes first. The classifier and gardener forms read their settings from `GET /v1/plugins` and save them with `PATCH /v1/plugins/:id`, so they work on remote profiles and never restart the server. Applying a review updates the classifier's `tags` and `tag_descriptions` the same way.
   - Review list: Up/Down moves, Space or a click toggles a suggestion, Enter applies, Ctrl+Enter applies and reprocesses the matching items, Ctrl+R runs it again.
 
 ---
@@ -543,7 +562,7 @@ All built-in plugins use the exact same `mimir-plugin-rt` interface as third-par
 | `auth-none` | Server | 1 | Default local owner (`id = "local"`), zero auth friction |
 | `auth-token` | Server | 1 | Constant-time bearer token validation against env/config secret |
 | `extractor-web` | Server | 2 | HEAD/GET content sniffing (direct image/PDF vs HTML), OpenGraph, readability extraction, thumbnail generation. X, YouTube, and Reddit links are read through the site's oEmbed endpoint first and fall back to the page when that fails; `oembed_base_urls` (`twitter`, `youtube`, `reddit`) points them at other endpoints |
-| `classifier-system1` | Server | 2 | System 1 classification in one decision call: kind, tags above a probability threshold, and filing into matching manual collections. Sends images and screenshots to the model and falls back to text when it rejects them. Generates no text, so titles and summaries come only from extractors |
+| `classifier-system1` | Server | 2 | System 1 classification in one decision call: kind, tags above a per-tag probability threshold, and filing into matching manual collections. Sends images, screenshots, and web page cover images to the model and falls back to text when it rejects them. Learns per-tag thresholds from the person's tag corrections. Generates no text, so titles and summaries come only from extractors |
 | `taxonomy-gardener` | Server | 4 | On-demand System 2 review of recent items: proposes new tags, sharper tag descriptions, and new manual collections for a person to accept |
 | `auth-accounts` | Server | 4 | Multi-user accounts, password/passkey/OAuth sessions, JWT/cookie validation |
 | `archiver-web` | Server | 4 | Stores local readable snapshot/assets to protect against link rot |
@@ -610,22 +629,23 @@ Each phase delivers complete, tested modules rather than shallow prototypes:
   - `mimir-platform` (global shortcuts, IPC wake CLI, region screenshots, clipboard, tray) and `mimir-desktop` (GPUI window, capture flows, live search, rich native previews, local managed server + remote profile switching, client-side Luau plugin hooks).
 - **Phase 4 — Personal Self-Hosting Polish, Web App & Power Plugins**
   - **No-TOML desktop UX**: manage profiles (add/edit/remove/test connection) and settings directly in the GPUI app and via `mimir profile ...` CLI commands (`desktop.toml` remains internal storage).
-  - **No-TOML AI setup**: `mimir ai ...` and the launcher's `AI Classifier Settings` edit the endpoint, key, tags, and tag threshold in the local managed server's `~/.config/mimir/mimir.toml` and restart it. Local profiles without a `config_path` use that file automatically.
-  - **Taxonomy gardener**: `mimir garden status|enable|disable|configure|run` and the launcher's `Taxonomy Gardener` set up the System 2 endpoint and apply its suggestions. `mimir garden run` attaches to the local server, or starts one for the duration of the command.
-  - **CLI control**: `mimir collection list|create|rename|delete|add|remove`, `mimir item list|show|reprocess|delete`, `mimir trash list|restore|purge`, and `mimir plugins` work on the active profile, or on the one given with `--profile`. `mimir item list [query]` takes the search bar syntax plus `--collection` and `--limit`; `mimir item show` prints the item with its blobs and every enrichment, including extracted text and plugin errors; `--json` prints the API response instead. Like `mimir garden run`, they attach to the local server or start one for the duration of the command. `mimir trash purge` only accepts items that are already in the trash.
+  - **No-TOML AI setup**: `mimir ai status|enable|disable|configure` and the launcher's classifier settings edit the endpoint, key, tags, and tag threshold through `PATCH /v1/plugins/classifier-system1`. The change applies live on the server of the active profile, local or remote, or of the one given with `--profile`; the server persists it to its own `mimir.toml`. An API key is sent once and never shown again: `GET /v1/plugins` only reports that it is set. `--json` prints the plugin as the server returns it.
+  - **Taxonomy gardener**: `mimir garden status|enable|disable|configure|run` and the launcher's `Taxonomy Gardener` set up the System 2 endpoint through `PATCH /v1/plugins/taxonomy-gardener` and apply its suggestions to the classifier's taxonomy the same way. `mimir garden run` attaches to the local server, or starts one for the duration of the command; `--json` prints the proposal and what was applied.
+  - **CLI control**: these work on the active profile, or on the one given with `--profile`, and attach to the local server or start one for the duration of the command. `--json` prints the API response instead.
+    - `mimir item add [text or URL]` saves text, a link, or files; `mimir item list [query]` takes the search bar syntax plus `--collection` and `--limit`; `mimir item show` prints the item with its blobs and every enrichment, including extracted text and plugin errors; `mimir item edit` changes its title, note, or tags; `mimir item blob` downloads one of its files; `mimir item reprocess` takes an id, `--query`, or `--all`; `mimir item delete` moves it to the trash, and `mimir item delete --hard` deletes it permanently through `DELETE /v1/items/:id?hard=true` without passing through the trash.
+    - `mimir collection list|create|rename|delete|add|remove` and `mimir facets`, which counts the items, kinds, and tags in the vault.
+    - `mimir trash list|restore|purge|empty`. `purge` only accepts items that are already in the trash; `empty` deletes everything in it.
+    - `mimir plugins list|enable|disable|set|run`, where `set <plugin-id> key=value... [--unset key]...` changes plugin config through `PATCH /v1/plugins/:id`, and `run <plugin-id> <action> [--input <json>]` calls `POST /v1/plugins/:id/actions/:action` with the given JSON input (`null` by default) and prints the action's `result`, or the whole response with `--json`.
+    - `mimir mcp` serves the vault to AI agents over MCP (JSON-RPC 2.0, one message per line) on standard input and output.
+      - **Protocol versions**: `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05`. `initialize` answers with the version the client asked for when it is one of these, and with `2025-11-25` otherwise. Its `instructions` explain the search syntax (`kind:`, `tag:`, `category:`, `domain:`, `status:`, `is:untagged`, `has:note`, `has:blob`, `after:`/`before:`, `-` negation) and the two-step trash.
+      - **Tools** (19), each with a `title` and `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`):
+        - Read-only: `search_items`, `get_item`, `get_blob`, `list_facets`, `list_collections`, `list_plugins`.
+        - Mutating: `save_item` (`source_url`, `raw_text`, or local `file_paths` uploaded as multipart), `update_item`, `restore_item`, `create_collection` (manual, or smart with `query`), `update_collection`, `add_to_collection`, `remove_from_collection` (collections by name or ID), and `update_plugin` (`enabled` and `config`, where `null` resets a setting).
+        - Open-world, because plugins may fetch links and call models: `reprocess_items` (one `item_id`, or a `query` and/or `collection`) and `run_plugin_action`.
+        - Destructive: `delete_item` (to the trash, or permanently with `hard`), `empty_trash`, and `delete_collection`.
+      - **Results**: a successful call returns the JSON as pretty-printed `text` content and as `structuredContent`, which is always an object: lists come wrapped as `{ "collections": [...] }` and `{ "plugins": [...] }`. Failures return `isError: true` with the message as text.
+      - **Blobs**: `get_blob` picks `blob_id`, else the original, else the preview. PNG, JPEG, WebP, and GIF images up to 8 MiB come back as metadata text plus native `image` content (base64 `data` and `mimeType`); text blobs up to 256 KiB come back as UTF-8 text; anything else returns its metadata and a hint. `save_to` writes the exact bytes to a file, or into a folder under the blob's file name, instead.
+  - **Plugin checks**: `mimir-server --check-plugin <dir>` loads and compiles one plugin directory and prints its summary without reading `mimir.toml` or starting the server.
   - **Single-user personal hosting first**: self-hostable personal VPS with `auth-token` (plus SQLite + LocalFS, and optional `PostgresStorage` / `S3BlobStore`), keeping `owner_id` isolation and composable `auth.resolve` / `Actor` boundaries clean so multi-user `auth-accounts` can be added in a later version without core rewrites.
   - **Web App (phone & browser access)**: mobile-friendly web UI served over the same `/v1` HTTP + SSE API (frontend stack to be chosen before implementation).
   - **Power plugins**: `archiver-web` and `share-links` (`auth-accounts` deferred to a later multi-user iteration).
-
-### Planned Desktop UI Overhaul Checklist
-
-These desktop features are deferred on purpose until the UI overhaul in Phase 4:
-
-- [ ] **Collections manager**: create, rename, and delete manual and smart collections in the app, and add items to or remove them from manual collections.
-- [ ] **Clickable preview pane**: click a URL to open it, a `#tag` or kind to filter the search, and an image to zoom or open it in a viewer.
-- [ ] **File recall actions**: open files that are not images with the default app, or save them to disk.
-- [ ] **Quick text capture**: a shortcut for a blank "New Note", and saving text pasted straight into the search bar.
-- [ ] **Unified Settings hub**: the System 1 classifier, System 2 gardener, profiles, and loaded plugins in one place, with a visible button in the main bar.
-- [ ] **Consistent form buttons**: the same Save and Cancel buttons in every modal form (`CaptureForm`, `EditForm`, and the others).
-- [ ] **Trash view**: restore or purge deleted items with one click, backed by `GET /v1/items?deleted=true`, `POST /v1/items/:id/restore`, and `DELETE /v1/items/:id?hard=true`.
-- [ ] **App menu entry**: a `.desktop` file so that app menus and launchers such as Vicinae can find Mimir.

@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use mimir_client_sdk::protocol::{Actor, ActorRole, FacetCount, PluginActionResponse, VaultFacets};
+use mimir_client_sdk::protocol::{
+    Actor, ActorRole, FacetCount, PluginActionResponse, UpdatePluginRequest, VaultFacets,
+};
 use mimir_client_sdk::{ClientAuth, ClientConfig, ClientError, MimirClient};
 use serde_json::{Value, json};
 
@@ -198,5 +200,56 @@ async fn facets_round_trip_vault_counts() {
                 count: 1,
             }],
         }
+    );
+}
+
+#[tokio::test]
+async fn update_plugin_toggles_and_configures_plugins_live() {
+    let server = LiveServer::start().await;
+    let client = server.client();
+    let config = serde_json::Map::from_iter([
+        ("model".to_string(), json!("gemini-test")),
+        ("api_key".to_string(), json!("raw-gardener-key")),
+    ]);
+
+    let enabled = client
+        .update_plugin(
+            "taxonomy-gardener",
+            &UpdatePluginRequest {
+                enabled: Some(true),
+                config: Some(config),
+            },
+        )
+        .await
+        .unwrap();
+    let health = client.health().await.unwrap();
+    let rejected = client
+        .update_plugin(
+            "auth-none",
+            &UpdatePluginRequest {
+                enabled: Some(false),
+                config: None,
+            },
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        (
+            enabled.enabled,
+            enabled.config.get("model"),
+            enabled.config.contains_key("api_key"),
+            enabled.configured_secrets,
+            health.plugins.contains(&"taxonomy-gardener".to_string()),
+            rejected.status_code(),
+        ),
+        (
+            true,
+            Some(&json!("gemini-test")),
+            false,
+            vec!["api_key".to_string()],
+            true,
+            Some(400),
+        )
     );
 }
