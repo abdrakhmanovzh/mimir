@@ -10,7 +10,7 @@ use mimir_platform::{
 };
 use url::Url;
 
-use crate::error::{DesktopError, DesktopResult};
+use crate::error::{MimirError, MimirResult};
 use crate::presentation::{single_line, truncate_chars};
 
 pub mod commands;
@@ -32,10 +32,7 @@ pub enum ServerTarget {
 }
 
 impl ServerTarget {
-    pub fn new(
-        profile: &ProfileConfig,
-        env: impl Fn(&str) -> Option<String>,
-    ) -> DesktopResult<Self> {
+    pub fn new(profile: &ProfileConfig, env: impl Fn(&str) -> Option<String>) -> MimirResult<Self> {
         Ok(match profile {
             ProfileConfig::LocalManaged(local) => Self::Managed(local.clone()),
             ProfileConfig::Remote(remote) => {
@@ -70,7 +67,7 @@ pub struct ProfileStore {
 }
 
 impl ProfileStore {
-    pub fn load(path: Option<PathBuf>, requested: Option<String>) -> DesktopResult<Self> {
+    pub fn load(path: Option<PathBuf>, requested: Option<String>) -> MimirResult<Self> {
         let config = DesktopConfig::load(path.as_deref())?;
         let is_overridden = requested.is_some();
         Ok(Self {
@@ -81,7 +78,7 @@ impl ProfileStore {
         })
     }
 
-    pub fn load_or_default(path: Option<PathBuf>) -> DesktopResult<Self> {
+    pub fn load_or_default(path: Option<PathBuf>) -> MimirResult<Self> {
         match path {
             Some(path) if !path.exists() => {
                 let config = DesktopConfig::default();
@@ -116,15 +113,15 @@ impl ProfileStore {
         self.config.profiles.get(name)
     }
 
-    pub fn require(&self, name: &str) -> DesktopResult<&ProfileConfig> {
+    pub fn require(&self, name: &str) -> MimirResult<&ProfileConfig> {
         require(&self.config, name)
     }
 
-    pub fn resolve(&self, name: &str) -> DesktopResult<ServerTarget> {
+    pub fn resolve(&self, name: &str) -> MimirResult<ServerTarget> {
         resolve_profile(&self.config, name, env_var)
     }
 
-    pub fn activate(&mut self, name: String) -> DesktopResult<()> {
+    pub fn activate(&mut self, name: String) -> MimirResult<()> {
         self.active.clone_from(&name);
         if self.is_overridden {
             return Ok(());
@@ -139,20 +136,15 @@ impl ProfileStore {
         name: String,
         profile: ProfileConfig,
         activate: bool,
-    ) -> DesktopResult<()> {
+    ) -> MimirResult<()> {
         let next = self.latest()?;
         self.store(next, name, profile, activate, false)
     }
 
-    pub fn add(
-        &mut self,
-        name: String,
-        profile: ProfileConfig,
-        activate: bool,
-    ) -> DesktopResult<()> {
+    pub fn add(&mut self, name: String, profile: ProfileConfig, activate: bool) -> MimirResult<()> {
         let next = self.latest()?;
         if next.profiles.contains_key(&name) {
-            return Err(DesktopError::DuplicateProfile(name));
+            return Err(MimirError::DuplicateProfile(name));
         }
         self.store(next, name, profile, activate, false)
     }
@@ -163,14 +155,14 @@ impl ProfileStore {
         name: String,
         profile: ProfileConfig,
         activate: bool,
-    ) -> DesktopResult<()> {
+    ) -> MimirResult<()> {
         let mut next = self.latest()?;
         require(&next, original)?;
         if original == name {
             return self.store(next, name, profile, activate, false);
         }
         if next.profiles.contains_key(&name) {
-            return Err(DesktopError::DuplicateProfile(name));
+            return Err(MimirError::DuplicateProfile(name));
         }
         next.profiles.remove(original);
         if next.active_profile == original {
@@ -180,12 +172,12 @@ impl ProfileStore {
         self.store(next, name, profile, activate, is_running)
     }
 
-    pub fn remove(&mut self, name: &str) -> DesktopResult<String> {
+    pub fn remove(&mut self, name: &str) -> MimirResult<String> {
         let mut next = self.latest()?;
         require(&next, name)?;
         next.profiles.remove(name);
         let Some(first) = next.profiles.keys().next() else {
-            return Err(DesktopError::LastProfile(name.to_string()));
+            return Err(MimirError::LastProfile(name.to_string()));
         };
         if next.active_profile == name {
             next.active_profile.clone_from(first);
@@ -194,7 +186,7 @@ impl ProfileStore {
         Ok(self.active.clone())
     }
 
-    pub fn reload(&mut self) -> DesktopResult<bool> {
+    pub fn reload(&mut self) -> MimirResult<bool> {
         let previous = self.running_profile();
         let latest = self.latest()?;
         self.adopt(latest);
@@ -214,7 +206,7 @@ impl ProfileStore {
         }
     }
 
-    fn latest(&self) -> DesktopResult<DesktopConfig> {
+    fn latest(&self) -> MimirResult<DesktopConfig> {
         if self.path.exists() {
             Ok(DesktopConfig::load(Some(&self.path))?)
         } else {
@@ -229,9 +221,9 @@ impl ProfileStore {
         profile: ProfileConfig,
         activate: bool,
         is_running: bool,
-    ) -> DesktopResult<()> {
+    ) -> MimirResult<()> {
         if name.is_empty() || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            return Err(DesktopError::InvalidProfileName(name));
+            return Err(MimirError::InvalidProfileName(name));
         }
         ServerTarget::new(&profile, |_| Some("placeholder".to_string()))?;
         next.profiles.insert(name.clone(), profile);
@@ -241,7 +233,7 @@ impl ProfileStore {
         self.commit(&next, (activate || is_running).then_some(name))
     }
 
-    fn commit(&mut self, next: &DesktopConfig, running: Option<String>) -> DesktopResult<()> {
+    fn commit(&mut self, next: &DesktopConfig, running: Option<String>) -> MimirResult<()> {
         next.save(&self.path)?;
         let saved = DesktopConfig::load(Some(&self.path))?;
         if let Some(running) = running {
@@ -310,11 +302,11 @@ pub fn hide_password(base_url: &str) -> String {
     }
 }
 
-fn require<'a>(config: &'a DesktopConfig, name: &str) -> DesktopResult<&'a ProfileConfig> {
+fn require<'a>(config: &'a DesktopConfig, name: &str) -> MimirResult<&'a ProfileConfig> {
     config
         .profiles
         .get(name)
-        .ok_or_else(|| DesktopError::UnknownProfile {
+        .ok_or_else(|| MimirError::UnknownProfile {
             name: name.to_string(),
             available: Vec::from_iter(config.profiles.keys().map(String::as_str)).join(", "),
         })
@@ -324,14 +316,14 @@ pub fn resolve_profile(
     config: &DesktopConfig,
     name: &str,
     env: impl Fn(&str) -> Option<String>,
-) -> DesktopResult<ServerTarget> {
+) -> MimirResult<ServerTarget> {
     ServerTarget::new(require(config, name)?, env)
 }
 
 pub async fn test_connection(
     profile: &ProfileConfig,
     env: impl Fn(&str) -> Option<String>,
-) -> DesktopResult<ConnectionCheck> {
+) -> MimirResult<ConnectionCheck> {
     let config = match profile {
         ProfileConfig::LocalManaged(local) => ClientConfig::new(local.base_url()),
         ProfileConfig::Remote(remote) => client_config(remote, env)?,
@@ -352,7 +344,7 @@ pub async fn test_connection(
     })
 }
 
-fn connection_failure(profile: &ProfileConfig, err: &ClientError) -> DesktopError {
+fn connection_failure(profile: &ProfileConfig, err: &ClientError) -> MimirError {
     let url = display_url(profile);
     let reason = |text: &str| {
         let mut reason = single_line(text);
@@ -360,7 +352,7 @@ fn connection_failure(profile: &ProfileConfig, err: &ClientError) -> DesktopErro
         reason
     };
     match (err, err.status_code()) {
-        (_, Some(HTTP_UNAUTHORIZED | HTTP_FORBIDDEN)) => DesktopError::Unauthorized {
+        (_, Some(HTTP_UNAUTHORIZED | HTTP_FORBIDDEN)) => MimirError::Unauthorized {
             url,
             reason: reason(&err.to_string()),
         },
@@ -371,12 +363,12 @@ fn connection_failure(profile: &ProfileConfig, err: &ClientError) -> DesktopErro
                 }
                 ProfileConfig::Remote(_) => "",
             };
-            DesktopError::Unreachable {
+            MimirError::Unreachable {
                 url,
                 reason: format!("{}{hint}", reason(&root_cause(err))),
             }
         }
-        _ => DesktopError::UnexpectedAnswer {
+        _ => MimirError::UnexpectedAnswer {
             url,
             reason: reason(&err.to_string()),
         },
@@ -394,7 +386,7 @@ fn root_cause(err: &ClientError) -> String {
 fn client_config(
     remote: &RemoteProfileConfig,
     env: impl Fn(&str) -> Option<String>,
-) -> DesktopResult<ClientConfig> {
+) -> MimirResult<ClientConfig> {
     let auth = client_auth(&remote.auth, env)?;
     Ok(ClientConfig::new(&remote.base_url).with_auth(auth))
 }
@@ -402,11 +394,11 @@ fn client_config(
 pub fn client_auth(
     auth: &RemoteAuth,
     env: impl Fn(&str) -> Option<String>,
-) -> DesktopResult<ClientAuth> {
+) -> MimirResult<ClientAuth> {
     let required = |name: &str| {
         env(name)
             .filter(|value| !value.trim().is_empty())
-            .ok_or_else(|| DesktopError::MissingAuthEnv(name.to_string()))
+            .ok_or_else(|| MimirError::MissingAuthEnv(name.to_string()))
     };
     Ok(match auth {
         RemoteAuth::None => ClientAuth::None,
@@ -453,7 +445,7 @@ mod tests {
         for (auth, expected) in cases {
             match (client_auth(&auth, env), expected) {
                 (Ok(resolved), Ok(expected)) => assert_eq!(resolved, expected, "{auth:?}"),
-                (Err(DesktopError::MissingAuthEnv(name)), Err(expected)) => {
+                (Err(MimirError::MissingAuthEnv(name)), Err(expected)) => {
                     assert_eq!(name, expected, "{auth:?}");
                 }
                 (resolved, expected) => panic!("{auth:?}: {resolved:?} is not {expected:?}"),
@@ -482,7 +474,7 @@ mod tests {
         ));
         assert!(matches!(
             resolve_profile(&config, "vps", env),
-            Err(DesktopError::MissingAuthEnv(_))
+            Err(MimirError::MissingAuthEnv(_))
         ));
         let unknown = resolve_profile(&config, "nope", env).unwrap_err();
         assert!(unknown.to_string().contains("local, vps"), "{unknown}");

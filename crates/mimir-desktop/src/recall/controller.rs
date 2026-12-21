@@ -23,14 +23,14 @@ use super::{
     ConnectionStatus, GardenRequest, Loadable, Message, PluginRequest, RecallCommand, RecallState,
     Reply, Toast, Tone,
 };
-use crate::capture::Capture;
-use crate::error::{DesktopError, DesktopResult};
 use crate::files::preview_blob_id;
-use crate::filters::effective_query;
-use crate::garden;
-use crate::plugin_settings::missing_plugin;
 use crate::plugins::ClientPlugins;
-use crate::vault::{deleted_items, purge_item};
+use mimir_cli::capture::Capture;
+use mimir_cli::error::{MimirError, MimirResult};
+use mimir_cli::filters::effective_query;
+use mimir_cli::garden;
+use mimir_cli::plugin_settings::missing_plugin;
+use mimir_cli::vault::{deleted_items, purge_item};
 
 const PAGE_SIZE: u32 = 50;
 const PREFETCH_DISTANCE: usize = 10;
@@ -192,7 +192,7 @@ enum Outcome {
         reply: Reply<usize>,
     },
     Answered,
-    Notify(DesktopResult<&'static str>),
+    Notify(MimirResult<&'static str>),
 }
 
 struct Controller {
@@ -1271,7 +1271,7 @@ impl Controller {
     }
 }
 
-fn plugin_error(err: ClientError, plugin_id: &str) -> DesktopError {
+fn plugin_error(err: ClientError, plugin_id: &str) -> MimirError {
     if err.is_not_found() {
         missing_plugin(plugin_id)
     } else {
@@ -1289,7 +1289,7 @@ fn is_running(task: Option<&AbortHandle>) -> bool {
     task.is_some_and(|task| !task.is_finished())
 }
 
-fn respond<T>(reply: Reply<T>, outcome: DesktopResult<T>) {
+fn respond<T>(reply: Reply<T>, outcome: MimirResult<T>) {
     if let Err(Err(err)) = reply.send(outcome) {
         tracing::error!(error = %err, "a request failed after its requester left");
     }

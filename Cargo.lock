@@ -3495,6 +3495,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "mimir-cli"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "image",
+ "mimir-client-sdk",
+ "mimir-core",
+ "mimir-platform",
+ "mimir-protocol",
+ "mimir-testkit",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+]
+
+[[package]]
 name = "mimir-client-sdk"
 version = "0.1.0"
 dependencies = [
@@ -3534,27 +3556,24 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
- "base64 0.22.1",
  "chrono",
  "gpui",
  "gpui_platform",
  "image",
+ "mimir-cli",
  "mimir-client-sdk",
  "mimir-core",
  "mimir-platform",
  "mimir-plugin-rt",
  "mimir-protocol",
- "mimir-server",
- "mimir-storage",
+ "mimir-testkit",
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "unicode-segmentation",
- "url",
 ]
 
 [[package]]
@@ -3654,6 +3673,25 @@ dependencies = [
  "tempfile",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "mimir-testkit"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "image",
+ "mimir-cli",
+ "mimir-client-sdk",
+ "mimir-core",
+ "mimir-platform",
+ "mimir-plugin-rt",
+ "mimir-protocol",
+ "mimir-server",
+ "mimir-storage",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

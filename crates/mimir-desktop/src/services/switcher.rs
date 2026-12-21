@@ -8,12 +8,12 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use super::session::{ServerOwnership, run_session};
 use super::stopped;
-use crate::error::{DesktopError, DesktopResult};
-use crate::profile::{
+use crate::recall::RecallDriver;
+use mimir_cli::error::{MimirError, MimirResult};
+use mimir_cli::profile::{
     ConnectionCheck, ProfileStore, ProfileSummary, Profiles, ServerTarget, env_var, summarize,
     test_connection,
 };
-use crate::recall::RecallDriver;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SwitchOutcome {
@@ -50,7 +50,7 @@ struct Applied {
     warning: Option<String>,
 }
 
-type Reply = oneshot::Sender<DesktopResult<Applied>>;
+type Reply = oneshot::Sender<MimirResult<Applied>>;
 
 #[derive(Debug)]
 struct ProfileRequest {
@@ -98,7 +98,7 @@ impl ProfileSwitcher {
         self.profiles.clone()
     }
 
-    pub async fn switch(&self, name: String) -> DesktopResult<SwitchOutcome> {
+    pub async fn switch(&self, name: String) -> MimirResult<SwitchOutcome> {
         let applied = self.request(ProfileChange::Switch(name)).await?;
         Ok(applied
             .warning
@@ -111,7 +111,7 @@ impl ProfileSwitcher {
         name: String,
         profile: ProfileConfig,
         activate: bool,
-    ) -> DesktopResult<SaveOutcome> {
+    ) -> MimirResult<SaveOutcome> {
         let change = ProfileChange::Save {
             original: original_name,
             name: name.clone(),
@@ -126,32 +126,32 @@ impl ProfileSwitcher {
         })
     }
 
-    pub async fn remove(&self, name: String) -> DesktopResult<String> {
+    pub async fn remove(&self, name: String) -> MimirResult<String> {
         let applied = self.request(ProfileChange::Remove(name)).await?;
         Ok(applied.active)
     }
 
-    pub async fn reload(&self) -> DesktopResult<bool> {
+    pub async fn reload(&self) -> MimirResult<bool> {
         let applied = self.request(ProfileChange::Reload).await?;
         Ok(applied.has_restarted)
     }
 
-    pub async fn restart_managed_server(&self) -> DesktopResult<bool> {
+    pub async fn restart_managed_server(&self) -> MimirResult<bool> {
         let applied = self.request(ProfileChange::RestartServer).await?;
         Ok(applied.has_restarted)
     }
 
-    pub async fn test_connection(&self, profile: ProfileConfig) -> DesktopResult<ConnectionCheck> {
+    pub async fn test_connection(&self, profile: ProfileConfig) -> MimirResult<ConnectionCheck> {
         let check = self
             .runtime
             .spawn(async move { test_connection(&profile, env_var).await });
         check
             .await
-            .map_err(|err| DesktopError::Rejected(format!("connection test failed: {err}")))?
+            .map_err(|err| MimirError::Rejected(format!("connection test failed: {err}")))?
     }
 
-    async fn request(&self, change: ProfileChange) -> DesktopResult<Applied> {
-        let stopped = || DesktopError::Rejected("the launcher is shutting down".to_string());
+    async fn request(&self, change: ProfileChange) -> MimirResult<Applied> {
+        let stopped = || MimirError::Rejected("the launcher is shutting down".to_string());
         let (reply, outcome) = oneshot::channel();
         self.requests
             .send(ProfileRequest { change, reply })
@@ -171,7 +171,7 @@ pub(super) struct ProfileDriver {
 impl ProfileDriver {
     pub(super) async fn run(
         mut self,
-        mut target: DesktopResult<ServerTarget>,
+        mut target: MimirResult<ServerTarget>,
         mut recall: RecallDriver,
         stop: watch::Receiver<bool>,
     ) {
@@ -195,7 +195,7 @@ impl ProfileDriver {
             recall.reset(self.store.active());
             target = self.store.resolve(self.store.active());
             let outcome = if applied.is_server_outdated && ownership == ServerOwnership::Foreign {
-                Err(DesktopError::UnmanagedServer)
+                Err(MimirError::UnmanagedServer)
             } else {
                 Ok(applied)
             };
@@ -230,7 +230,7 @@ impl ProfileDriver {
         pending().await
     }
 
-    fn apply(&mut self, change: ProfileChange) -> DesktopResult<Option<String>> {
+    fn apply(&mut self, change: ProfileChange) -> MimirResult<Option<String>> {
         match change {
             ProfileChange::Switch(name) => {
                 if name == self.store.active() {
@@ -280,7 +280,7 @@ impl ProfileDriver {
     }
 }
 
-fn respond(reply: Reply, outcome: DesktopResult<Applied>) {
+fn respond(reply: Reply, outcome: MimirResult<Applied>) {
     if reply.send(outcome).is_err() {
         tracing::debug!("requester left before the profile change was answered");
     }

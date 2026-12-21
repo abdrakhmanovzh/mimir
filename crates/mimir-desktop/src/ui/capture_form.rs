@@ -12,8 +12,9 @@ use super::results::pill;
 use super::scrollbar;
 use super::text_input::TextInput;
 use super::theme;
-use crate::capture::{Capture, CaptureDraft, CaptureSeed, single_url};
-use crate::presentation;
+use crate::capture::{CaptureDraft, CaptureSeed};
+use mimir_cli::capture::{Capture, single_url};
+use mimir_cli::presentation;
 
 const CONTENT_ROWS: u8 = 8;
 const THUMBNAIL_HEIGHT: f32 = 220.;

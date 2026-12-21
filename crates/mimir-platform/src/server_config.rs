@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use toml::{Table, Value};
 
 use crate::error::{PlatformError, PlatformResult};
-use crate::opener::parse_http_url;
+use crate::http_url::parse_http_url;
 use crate::paths::default_config_dir;
 use crate::profile::write_atomically;
 

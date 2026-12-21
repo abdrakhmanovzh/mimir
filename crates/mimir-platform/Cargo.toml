@@ -7,10 +7,20 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["desktop"]
+desktop = [
+    "dep:ashpd",
+    "dep:async-trait",
+    "dep:ksni",
+    "dep:open",
+    "dep:wl-clipboard-rs",
+]
+
 [dependencies]
-async-trait = { workspace = true }
+async-trait = { workspace = true, optional = true }
 bytes = { workspace = true }
-open = { workspace = true }
+open = { workspace = true, optional = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -25,9 +35,9 @@ url = { workspace = true }
 rustix = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ashpd = { workspace = true }
-ksni = { workspace = true }
-wl-clipboard-rs = { workspace = true }
+ashpd = { workspace = true, optional = true }
+ksni = { workspace = true, optional = true }
+wl-clipboard-rs = { workspace = true, optional = true }
 
 [dev-dependencies]
 axum = { workspace = true }

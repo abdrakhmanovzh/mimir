@@ -9,7 +9,7 @@ use mimir_protocol::{PluginInfo, UpdatePluginRequest};
 use serde_json::{Map, Value, json};
 use url::Url;
 
-use crate::error::{DesktopError, DesktopResult};
+use crate::error::{MimirError, MimirResult};
 
 pub const CLASSIFIER_PLUGIN: &str = "classifier-system1";
 pub const GARDENER_PLUGIN: &str = "taxonomy-gardener";
@@ -258,13 +258,13 @@ pub fn find_plugin<'a>(plugins: &'a [PluginInfo], plugin_id: &str) -> Option<&'a
 }
 
 #[must_use]
-pub fn missing_plugin(plugin_id: &str) -> DesktopError {
-    DesktopError::Rejected(format!(
+pub fn missing_plugin(plugin_id: &str) -> MimirError {
+    MimirError::Rejected(format!(
         "plugin {plugin_id} is not installed on this server; run `mimir plugins` to see them"
     ))
 }
 
-pub async fn server_plugin(client: &MimirClient, plugin_id: &str) -> DesktopResult<PluginInfo> {
+pub async fn server_plugin(client: &MimirClient, plugin_id: &str) -> MimirResult<PluginInfo> {
     let plugins = client.list_plugins().await?;
     find_plugin(&plugins, plugin_id)
         .cloned()
@@ -275,7 +275,7 @@ pub async fn update_plugin(
     client: &MimirClient,
     plugin_id: &str,
     request: &UpdatePluginRequest,
-) -> DesktopResult<PluginInfo> {
+) -> MimirResult<PluginInfo> {
     client
         .update_plugin(plugin_id, request)
         .await

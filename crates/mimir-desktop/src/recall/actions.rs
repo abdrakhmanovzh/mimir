@@ -9,8 +9,8 @@ use mimir_protocol::{BlobRole, ItemDetail};
 use tokio::task::spawn_blocking;
 
 use super::blob_cache::{BlobCache, CachedBlob};
-use crate::error::{DesktopError, DesktopResult};
-use crate::presentation;
+use mimir_cli::error::{MimirError, MimirResult};
+use mimir_cli::presentation;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Primary<'a> {
@@ -49,12 +49,10 @@ pub async fn copy_primary(
     blobs: &BlobCache,
     clipboard: &dyn Clipboard,
     detail: &ItemDetail,
-) -> DesktopResult<&'static str> {
+) -> MimirResult<&'static str> {
     let (text, message) = match Primary::of(detail) {
         None => {
-            return Err(DesktopError::Rejected(
-                "this item has nothing to copy".into(),
-            ));
+            return Err(MimirError::Rejected("this item has nothing to copy".into()));
         }
         Some(Primary::Image(blob_id)) => {
             let blob = match blobs.get(blob_id) {
@@ -78,7 +76,7 @@ pub async fn save_blob(
     item_id: &str,
     blob_id: &str,
     path: PathBuf,
-) -> DesktopResult<()> {
+) -> MimirResult<()> {
     let blob = blobs.fetch(client, item_id, blob_id).await?;
     let written = async {
         if let Some(folder) = path.parent() {
@@ -87,14 +85,17 @@ pub async fn save_blob(
         tokio::fs::write(&path, &blob.bytes).await
     };
     let written = written.await;
-    written.map_err(|source| DesktopError::WriteFile { path, source })
+    written.map_err(|source| MimirError::WriteFile { path, source })
 }
 
-async fn into_png(blob: Arc<CachedBlob>) -> DesktopResult<Bytes> {
+async fn into_png(blob: Arc<CachedBlob>) -> MimirResult<Bytes> {
     if guess_format(&blob.bytes).is_ok_and(|format| format == ImageFormat::Png) {
         return Ok(blob.bytes.clone());
     }
-    let unsupported = DesktopError::UnsupportedImage(blob.content_type.clone());
+    let unsupported = MimirError::Rejected(format!(
+        "{} cannot be copied as a PNG image",
+        blob.content_type
+    ));
     let converted = spawn_blocking(move || {
         let mut png = Cursor::new(Vec::new());
         load_from_memory(&blob.bytes)?.write_to(&mut png, ImageFormat::Png)?;

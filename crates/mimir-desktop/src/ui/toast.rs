@@ -1,8 +1,8 @@
 use gpui::{Div, SharedString, div, prelude::*, px, rgb};
 
 use super::theme;
-use crate::presentation::{self, single_line, truncate_chars};
 use crate::recall::{ConnectionStatus, RecallState, Toast, Tone};
+use mimir_cli::presentation::{self, single_line, truncate_chars};
 
 const MAX_TITLE_CHARS: usize = 50;
 

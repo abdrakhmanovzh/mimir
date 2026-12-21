@@ -4,13 +4,13 @@ use mimir_protocol::{PluginInfo, UpdatePluginRequest};
 use super::super::gardener::{GardenReview, GardenerChoice, GardenerForm, Review, ReviewPhase};
 use super::super::text_input::InputEvent;
 use super::{Launcher, Page, Pending};
-use crate::error::DesktopResult;
-use crate::garden::{ApplyReport, GardenTarget, apply_proposal};
-use crate::plugin_settings::{
+use crate::recall::{ConnectionStatus, RecallCommand, RecallHandle, Toast, Tone};
+use mimir_cli::error::MimirResult;
+use mimir_cli::garden::{ApplyReport, GardenTarget, apply_proposal};
+use mimir_cli::plugin_settings::{
     CLASSIFIER_PLUGIN, GARDENER_PLUGIN, SavedClassifier, SavedGardener, classifier_settings,
     find_plugin, gardener_request, gardener_settings, missing_plugin,
 };
-use crate::recall::{ConnectionStatus, RecallCommand, RecallHandle, Toast, Tone};
 
 impl Launcher {
     pub(super) fn open_garden(&mut self, cx: &mut Context<Self>) {
@@ -116,7 +116,7 @@ impl Launcher {
         &mut self,
         serial: u64,
         runs: bool,
-        updated: DesktopResult<PluginInfo>,
+        updated: MimirResult<PluginInfo>,
         cx: &mut Context<Self>,
     ) {
         let is_current = self.page_serial == serial;
@@ -232,7 +232,7 @@ impl Launcher {
     fn finish_garden(
         &mut self,
         serial: u64,
-        applied: DesktopResult<ApplyReport>,
+        applied: MimirResult<ApplyReport>,
         cx: &mut Context<Self>,
     ) {
         let is_current = self.page_serial == serial;
@@ -266,27 +266,24 @@ impl Launcher {
 struct LauncherGarden(RecallHandle);
 
 impl GardenTarget for LauncherGarden {
-    async fn taxonomy(&mut self) -> DesktopResult<SavedClassifier> {
+    async fn taxonomy(&mut self) -> MimirResult<SavedClassifier> {
         let plugins = self.0.fetch_plugins().await?;
         find_plugin(&plugins, CLASSIFIER_PLUGIN)
             .map(classifier_settings)
             .ok_or_else(|| missing_plugin(CLASSIFIER_PLUGIN))
     }
 
-    async fn update_classifier(
-        &mut self,
-        request: UpdatePluginRequest,
-    ) -> DesktopResult<PluginInfo> {
+    async fn update_classifier(&mut self, request: UpdatePluginRequest) -> MimirResult<PluginInfo> {
         self.0
             .update_plugin(CLASSIFIER_PLUGIN.to_string(), request)
             .await
     }
 
-    async fn create_collections(&mut self, names: Vec<String>) -> DesktopResult<usize> {
+    async fn create_collections(&mut self, names: Vec<String>) -> MimirResult<usize> {
         self.0.garden_apply_collections(names).await
     }
 
-    async fn reprocess(&mut self, item_ids: Vec<String>) -> DesktopResult<usize> {
+    async fn reprocess(&mut self, item_ids: Vec<String>) -> MimirResult<usize> {
         self.0.reprocess_items(item_ids).await
     }
 }

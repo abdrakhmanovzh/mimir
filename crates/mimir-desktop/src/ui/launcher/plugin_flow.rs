@@ -6,11 +6,11 @@ use mimir_protocol::{PluginInfo, UpdatePluginRequest};
 use super::super::plugin_form::{PluginChoice, PluginForm};
 use super::super::text_input::InputEvent;
 use super::{Launcher, Page, Pending};
-use crate::error::DesktopResult;
-use crate::garden::{CLASSIFIER_PLUGIN, GARDENER_PLUGIN};
-use crate::plugin_settings::{classifier_settings, find_plugin, gardener_settings};
 use crate::recall::{Toast, Tone};
 use crate::route::{Route, SettingsSection};
+use mimir_cli::error::MimirResult;
+use mimir_cli::garden::{CLASSIFIER_PLUGIN, GARDENER_PLUGIN};
+use mimir_cli::plugin_settings::{classifier_settings, find_plugin, gardener_settings};
 
 impl Launcher {
     pub(super) fn with_server_plugins(&mut self, pending: Pending, cx: &mut Context<Self>) {
@@ -173,7 +173,7 @@ impl Launcher {
     fn finish_plugin_save(
         &mut self,
         serial: u64,
-        updated: DesktopResult<PluginInfo>,
+        updated: MimirResult<PluginInfo>,
         cx: &mut Context<Self>,
     ) {
         let is_current = self.page_serial == serial;

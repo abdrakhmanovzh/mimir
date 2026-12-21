@@ -9,11 +9,11 @@ use super::super::launcher::Launcher;
 use super::super::results::{banner, pill};
 use super::super::text_input::TextInput;
 use super::super::theme;
-use crate::ai::draft::KeyKind;
-use crate::garden::draft::GardenerDraft;
-use crate::garden::{GARDENER_PRESETS, GardenerPreset, matching_gardener_preset};
-use crate::plugin_settings::{SavedGardener, SettingsChange, validate_gardener};
-use crate::presentation::single_line;
+use mimir_cli::ai::draft::KeyKind;
+use mimir_cli::garden::draft::GardenerDraft;
+use mimir_cli::garden::{GARDENER_PRESETS, GardenerPreset, matching_gardener_preset};
+use mimir_cli::plugin_settings::{SavedGardener, SettingsChange, validate_gardener};
+use mimir_cli::presentation::single_line;
 
 const MODEL_WIDTH: f32 = 190.;
 const MAX_ITEMS_WIDTH: f32 = 90.;

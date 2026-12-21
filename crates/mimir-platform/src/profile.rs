@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use tempfile::NamedTempFile;
 
 use crate::error::{PlatformError, PlatformResult};
-use crate::opener::parse_http_url;
+use crate::http_url::parse_http_url;
 use crate::paths::{default_desktop_config_path, expand_home, home_dir};
 use crate::server_config::default_server_config_path;
 

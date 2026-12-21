@@ -2,10 +2,10 @@ use gpui::{Context, Focusable, Window};
 use mimir_protocol::SearchFilter;
 
 use super::{Launcher, Page};
-use crate::filters::{active_kind, with_filter, without_kind};
 use crate::palette::command_input;
 use crate::recall::RecallCommand;
 use crate::route::Route;
+use mimir_cli::filters::{active_kind, with_filter, without_kind};
 
 impl Launcher {
     pub fn send(&self, command: RecallCommand) {

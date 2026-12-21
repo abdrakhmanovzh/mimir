@@ -11,6 +11,7 @@ const MINUTE_MS: i64 = 60_000;
 const HOUR_MS: i64 = 60 * MINUTE_MS;
 const DAY_MS: i64 = 24 * HOUR_MS;
 
+#[must_use]
 pub fn title(item: &ItemSummary) -> String {
     let resolved = present(item.resolved_title.as_deref());
     present(item.user_title.as_deref())
@@ -26,6 +27,7 @@ pub fn title(item: &ItemSummary) -> String {
         .to_string()
 }
 
+#[must_use]
 pub fn is_capture_filename(title: &str) -> bool {
     [SCREENSHOT_FILENAME, CLIPBOARD_IMAGE_FILENAME]
         .iter()
@@ -36,12 +38,14 @@ fn first_line(text: Option<&str>) -> Option<&str> {
     present(text)?.lines().next()
 }
 
+#[must_use]
 pub fn domain(item: &ItemSummary) -> Option<String> {
     let url = Url::parse(item.source_url.as_deref()?).ok()?;
     let host = url.host_str()?;
     Some(host.strip_prefix("www.").unwrap_or(host).to_string())
 }
 
+#[must_use]
 pub const fn status_label(status: ItemStatus) -> Option<&'static str> {
     match status {
         ItemStatus::Pending => Some("queued"),
@@ -57,6 +61,7 @@ pub struct Tag<'a> {
     pub is_auto: bool,
 }
 
+#[must_use]
 pub fn tags(item: &ItemSummary) -> Vec<Tag<'_>> {
     let chosen = item.user_tags.iter().map(|name| Tag {
         name,
@@ -73,6 +78,7 @@ pub fn tags(item: &ItemSummary) -> Vec<Tag<'_>> {
     chosen.chain(auto).collect()
 }
 
+#[must_use]
 pub fn age(created_at: i64, now: i64) -> String {
     age_in(&Local, created_at, now)
 }
@@ -90,6 +96,7 @@ where
     }
 }
 
+#[must_use]
 pub fn timestamp(created_at: i64, now: i64) -> String {
     timestamp_in(&Local, created_at, now)
 }
@@ -115,12 +122,14 @@ where
     date.format(&format!("{day}{time}")).to_string()
 }
 
+#[must_use]
 pub fn summary(item: &ItemSummary) -> Option<&str> {
     let summary = present(item.resolved_summary.as_deref())?;
     let heading = single_line(&title(item));
     (!single_line(summary).eq_ignore_ascii_case(&heading)).then_some(summary)
 }
 
+#[must_use]
 pub fn body(detail: &ItemDetail) -> Option<String> {
     let raw = present(detail.summary.raw_text.as_deref());
     let is_link = present(detail.summary.source_url.as_deref()).is_some();
@@ -141,12 +150,14 @@ pub fn clamp_text(text: &mut String) {
     truncate_chars(text, MAX_BODY_CHARS);
 }
 
+#[must_use]
 pub fn headline(text: &str) -> String {
     let mut line = single_line(text);
     truncate_chars(&mut line, MAX_HEADLINE_CHARS);
     line
 }
 
+#[must_use]
 pub fn single_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -157,6 +168,7 @@ pub fn truncate_chars(text: &mut String, limit: usize) {
     }
 }
 
+#[must_use]
 pub fn extracted_text(detail: &ItemDetail) -> Option<&str> {
     detail
         .enrichments
@@ -165,6 +177,7 @@ pub fn extracted_text(detail: &ItemDetail) -> Option<&str> {
         .find_map(|record| present(record.extracted_text.as_deref()))
 }
 
+#[must_use]
 pub fn byte_size(bytes: usize) -> String {
     const KIB: usize = 1024;
     const MIB: usize = KIB * KIB;
@@ -175,6 +188,7 @@ pub fn byte_size(bytes: usize) -> String {
     }
 }
 
+#[must_use]
 pub fn enrichment_errors(detail: &ItemDetail) -> Vec<String> {
     let mut errors: Vec<String> = detail
         .enrichments

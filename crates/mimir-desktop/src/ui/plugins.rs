@@ -11,9 +11,9 @@ use super::launcher::Launcher;
 use super::results::{banner, pill};
 use super::scrollbar;
 use super::theme;
-use crate::garden::{CLASSIFIER_PLUGIN, GARDENER_PLUGIN};
 use crate::plugins::ClientPluginStatus;
 use crate::recall::Loadable;
+use mimir_cli::garden::{CLASSIFIER_PLUGIN, GARDENER_PLUGIN};
 
 const AUTH_HOOK: &str = "auth.resolve";
 

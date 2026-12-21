@@ -1,28 +1,26 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use mimir_cli::cli::{Invocation, parse_args};
+use mimir_cli::error::{MimirError, MimirResult};
+use mimir_cli::vault::run_vault_command;
 use mimir_client_sdk::{ListItemsParams, MimirClient};
 use mimir_core::EnrichmentInput;
-use mimir_desktop::cli::{Invocation, parse_args};
-use mimir_desktop::error::{DesktopError, DesktopResult};
-use mimir_desktop::vault::run_vault_command;
 use mimir_protocol::{
     BlobRole, BulkReprocessResponse, CollectionKind, CollectionSummary, CreateCollectionRequest,
     EmptyTrashResponse, ItemDetail, ItemStatus, ItemSummary, JobStage, PluginActionResponse,
     PluginInfo, VaultFacets, Visibility,
 };
+use mimir_testkit::{LiveServer, ServerSetup, encoded_image, write_config};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use crate::common::{LiveServer, ServerSetup, encoded_image};
-use crate::garden::write_config;
-
-async fn mimir(config: &Path, args: &[&str]) -> DesktopResult<String> {
+async fn mimir(config: &Path, args: &[&str]) -> MimirResult<String> {
     mimir_with_input(config, args, "").await
 }
 
-async fn mimir_with_input(config: &Path, args: &[&str], input: &str) -> DesktopResult<String> {
+async fn mimir_with_input(config: &Path, args: &[&str], input: &str) -> MimirResult<String> {
     let config = ["--config", config.to_str().unwrap()];
     let args = args.iter().chain(&config).map(|arg| (*arg).to_string());
     match parse_args(args) {
@@ -31,9 +29,9 @@ async fn mimir_with_input(config: &Path, args: &[&str], input: &str) -> DesktopR
     }
 }
 
-fn rejection(outcome: DesktopResult<String>) -> String {
+fn rejection(outcome: MimirResult<String>) -> String {
     match outcome {
-        Err(DesktopError::Rejected(message)) => message,
+        Err(MimirError::Rejected(message)) => message,
         other => panic!("expected a rejection, got {other:?}"),
     }
 }
@@ -68,7 +66,7 @@ async fn collections_and_trash_are_managed_on_the_chosen_profile() {
 
     assert!(mimir(&config, &["collection", "list"]).await.is_err());
     let unknown = mimir(&config, &["plugins", "--profile", "nope"]).await;
-    assert!(matches!(unknown, Err(DesktopError::UnknownProfile { .. })));
+    assert!(matches!(unknown, Err(MimirError::UnknownProfile { .. })));
     assert_eq!(
         run(&["collection", "list"]).await.unwrap(),
         "No collections yet"
@@ -195,7 +193,7 @@ impl ItemVault {
         }
     }
 
-    async fn run(&self, args: &[&str]) -> DesktopResult<String> {
+    async fn run(&self, args: &[&str]) -> MimirResult<String> {
         mimir(&self.config, args).await
     }
 
@@ -550,7 +548,7 @@ async fn items_are_added_from_words_flags_standard_input_and_files() {
         .run(&["item", "add", "--file", missing.to_str().unwrap()])
         .await;
     assert!(
-        matches!(unreadable, Err(DesktopError::Capture(_))),
+        matches!(unreadable, Err(MimirError::Capture(_))),
         "{unreadable:?}"
     );
 }

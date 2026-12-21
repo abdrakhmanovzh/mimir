@@ -1,0 +1,36 @@
+[package]
+name = "mimir-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "mimir"
+path = "src/main.rs"
+
+[dependencies]
+base64 = { workspace = true }
+chrono = { workspace = true }
+mimir-client-sdk = { workspace = true }
+mimir-platform = { workspace = true, default-features = false }
+mimir-protocol = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+image = { workspace = true }
+mimir-core = { workspace = true }
+mimir-testkit = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["net"] }

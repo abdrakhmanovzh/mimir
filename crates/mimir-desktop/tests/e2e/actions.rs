@@ -2,19 +2,19 @@ use std::fs;
 use std::sync::Arc;
 
 use image::{GenericImageView, ImageFormat};
+use mimir_cli::edit::{Details, add_tags, preview_tags, remove_tag};
 use mimir_client_sdk::{ClientConfig, MimirClient, UploadFile};
-use mimir_desktop::edit::{Details, add_tags, preview_tags, remove_tag};
 use mimir_desktop::files::{attached, opened_path};
 use mimir_desktop::recall::{Loadable, RecallCommand, RecallState, Tone};
 use mimir_platform::ClipboardContent;
 use mimir_protocol::{
     BlobSummary, ItemStatus, ItemSummary, PatchField, UpdateItemRequest, UpdatePluginRequest,
 };
+use mimir_testkit::{LiveServer, encoded_image};
 use serde_json::{Map, Value, json};
 
 use crate::common::{
-    FakeClipboard, LiveServer, encoded_image, select, start_recall, start_recall_with, wait_for,
-    wait_for_toast,
+    FakeClipboard, select, start_recall, start_recall_with, wait_for, wait_for_toast,
 };
 
 const GARDENER: &str = "taxonomy-gardener";

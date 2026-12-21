@@ -1,45 +1,63 @@
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use mimir_desktop::ai::commands::run_ai_command;
-use mimir_desktop::cli::{
-    Action, AiOptions, GardenOptions, Invocation, LaunchOptions, McpOptions, ProfileOptions, USAGE,
-    VaultOptions, parse_args,
-};
-use mimir_desktop::error::{DesktopError, DesktopResult};
-use mimir_desktop::garden::commands::run_garden_command;
-use mimir_desktop::instance::{Wake, wake};
-use mimir_desktop::mcp::run_mcp_command;
+use mimir_cli::cli::{Action, Invocation, LaunchOptions, parse_args};
+use mimir_cli::error::{MimirError, MimirResult};
+use mimir_cli::instance::{Wake, wake};
+use mimir_cli::profile::ProfileStore;
 use mimir_desktop::palette::palette;
 use mimir_desktop::plugins::ClientPlugins;
-use mimir_desktop::profile::ProfileStore;
-use mimir_desktop::profile::commands::run_profile_command;
 use mimir_desktop::recall::recall;
 use mimir_desktop::services::{
     CaptureDevices, InstantCapture, Services, WindowCommand, WindowRequests,
 };
 use mimir_desktop::ui::{self, LauncherSession};
-use mimir_desktop::vault::run_vault_command;
 use mimir_platform::{
     Clipboard, Notifier, SystemClipboard, SystemNotifier, SystemScreenshot, paths,
 };
 use tokio::runtime::{Builder, Runtime};
 use tracing_subscriber::EnvFilter;
 
-const DEFAULT_LOG_FILTER: &str = "warn,mimir=info,mimir_desktop=info";
-const MCP_WORKER_THREADS: usize = 2;
+const DEFAULT_LOG_FILTER: &str = "warn,mimir_desktop=info,mimir_cli=info";
+const USAGE: &str = "Usage: mimir-desktop [command] [options]
+
+Runs the Mimir launcher. Use mimir for every other command.
+
+Commands:
+  start              Start the launcher in the background without showing it
+  toggle             Show or focus the launcher, or hide it when it is focused
+  show               Show the launcher (default)
+  hide               Hide the launcher and keep it running
+  capture            Save the clipboard in the background
+  capture-screenshot Select a screen region and save it in the background
+  quit               Stop the launcher and the server it manages
+
+Options:
+  --note             Open the form to add a note before saving (capture commands)
+  --config <path>    Use this desktop config file
+  --profile <name>   Use this profile instead of the configured one
+  --socket <path>    Use this IPC socket
+  -h, --help         Print this help";
 
 fn main() -> ExitCode {
-    let invocation = match parse_args(std::env::args().skip(1)) {
-        Ok(invocation) => invocation,
+    let options = match parse_args(std::env::args().skip(1)) {
+        Ok(Invocation::Run(options)) => options,
+        Ok(Invocation::Help) => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(_) => {
+            eprintln!(
+                "error: mimir-desktop only runs the launcher; run this command with mimir\n\n{USAGE}"
+            );
+            return ExitCode::from(2);
+        }
         Err(err) => {
             eprintln!("error: {err}\n\n{USAGE}");
             return ExitCode::from(2);
         }
     };
-    if matches!(invocation, Invocation::Run(_)) {
-        mimir_desktop::gpu::prefer_active_igpu();
-    }
+    mimir_desktop::gpu::prefer_active_igpu();
 
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -49,20 +67,7 @@ fn main() -> ExitCode {
         )
         .init();
 
-    let outcome = match invocation {
-        Invocation::Run(options) => run(options),
-        Invocation::Profile(options) => manage_profiles(options),
-        Invocation::Ai(options) => manage_ai(options),
-        Invocation::Garden(options) => manage_garden(options),
-        Invocation::Vault(options) => manage_vault(options),
-        Invocation::Mcp(options) => serve_mcp(options),
-        Invocation::Help => {
-            println!("{USAGE}");
-            return ExitCode::SUCCESS;
-        }
-    };
-
-    match outcome {
+    match run(options) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err}");
@@ -71,48 +76,11 @@ fn main() -> ExitCode {
     }
 }
 
-fn client_runtime() -> DesktopResult<Runtime> {
+fn client_runtime() -> MimirResult<Runtime> {
     Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(DesktopError::Runtime)
-}
-
-fn manage_profiles(options: ProfileOptions) -> DesktopResult<()> {
-    let report =
-        client_runtime()?.block_on(run_profile_command(options, &mut std::io::stdin().lock()))?;
-    println!("{report}");
-    Ok(())
-}
-
-fn manage_ai(options: AiOptions) -> DesktopResult<()> {
-    let report =
-        client_runtime()?.block_on(run_ai_command(options, &mut std::io::stdin().lock()))?;
-    println!("{report}");
-    Ok(())
-}
-
-fn manage_garden(options: GardenOptions) -> DesktopResult<()> {
-    let report =
-        client_runtime()?.block_on(run_garden_command(options, &mut std::io::stdin().lock()))?;
-    println!("{report}");
-    Ok(())
-}
-
-fn manage_vault(options: VaultOptions) -> DesktopResult<()> {
-    let report =
-        client_runtime()?.block_on(run_vault_command(options, &mut std::io::stdin().lock()))?;
-    println!("{report}");
-    Ok(())
-}
-
-fn serve_mcp(options: McpOptions) -> DesktopResult<()> {
-    Builder::new_multi_thread()
-        .worker_threads(MCP_WORKER_THREADS)
-        .enable_all()
-        .build()
-        .map_err(DesktopError::Runtime)?
-        .block_on(run_mcp_command(options))
+        .map_err(MimirError::Runtime)
 }
 
 const fn instant_capture(action: Action) -> Option<InstantCapture> {
@@ -132,7 +100,7 @@ const fn initial_window(action: Action) -> Option<WindowCommand> {
     }
 }
 
-fn run(options: LaunchOptions) -> DesktopResult<()> {
+fn run(options: LaunchOptions) -> MimirResult<()> {
     let instant = instant_capture(options.action);
     let outcome = launch(options);
     if let (Some(capture), Err(err)) = (instant, &outcome) {
@@ -142,7 +110,7 @@ fn run(options: LaunchOptions) -> DesktopResult<()> {
     outcome
 }
 
-fn launch(options: LaunchOptions) -> DesktopResult<()> {
+fn launch(options: LaunchOptions) -> MimirResult<()> {
     let socket = options
         .socket
         .unwrap_or_else(paths::default_ipc_socket_path);

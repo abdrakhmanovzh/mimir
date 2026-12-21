@@ -6,21 +6,22 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use image::ImageFormat;
+use mimir_cli::cli::Action;
+use mimir_cli::instance::{Wake, wake};
+use mimir_cli::profile::ProfileStore;
 use mimir_client_sdk::Bytes;
-use mimir_desktop::cli::Action;
-use mimir_desktop::instance::{Wake, wake};
-use mimir_desktop::profile::ProfileStore;
 use mimir_desktop::services::{CaptureDevices, InstantCapture};
 use mimir_platform::{
     Clipboard, ClipboardContent, PlatformError, PlatformResult, ScreenshotCapturer,
 };
 use mimir_protocol::ItemDetail;
+use mimir_testkit::{LiveServer, encoded_image};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::time::timeout;
 
-use crate::common::{FakeClipboard, FakeNotifier, LiveServer, encoded_image, idle_devices, launch};
+use crate::common::{FakeClipboard, FakeNotifier, idle_devices, launch};
 
 const LIMIT: Duration = Duration::from_secs(10);
 

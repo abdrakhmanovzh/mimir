@@ -1,6 +1,6 @@
 use mimir_protocol::ItemSummary;
 
-use crate::presentation::{self, present};
+use mimir_cli::presentation::{self, present};
 
 pub const COLUMNS: usize = 3;
 pub const GAP: f32 = 12.;

@@ -14,7 +14,7 @@ use tokio::runtime::Handle;
 use tokio::sync::Mutex;
 use tokio::task::spawn_blocking;
 
-use crate::presentation::clamp_text;
+use mimir_cli::presentation::clamp_text;
 
 const PLUGINS_DIR: &str = "plugins";
 const MAX_PREVIEW_BLOCKS: usize = 100;

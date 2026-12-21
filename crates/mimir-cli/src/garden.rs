@@ -11,7 +11,7 @@ use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
-use crate::error::{DesktopError, DesktopResult};
+use crate::error::{MimirError, MimirResult};
 pub use crate::plugin_settings::{CLASSIFIER_PLUGIN, GARDENER_PLUGIN};
 use crate::plugin_settings::{
     SavedClassifier, classifier_settings, server_plugin, taxonomy_request, update_plugin,
@@ -229,7 +229,7 @@ impl GardenSelection {
     }
 }
 
-pub async fn propose_on_server(client: &MimirClient) -> DesktopResult<GardenProposal> {
+pub async fn propose_on_server(client: &MimirClient) -> MimirResult<GardenProposal> {
     let classifier = server_plugin(client, CLASSIFIER_PLUGIN).await?;
     propose(client, &classifier_settings(&classifier).settings).await
 }
@@ -237,7 +237,7 @@ pub async fn propose_on_server(client: &MimirClient) -> DesktopResult<GardenProp
 pub async fn propose(
     client: &MimirClient,
     taxonomy: &AiClassifierSettings,
-) -> DesktopResult<GardenProposal> {
+) -> MimirResult<GardenProposal> {
     let descriptions: serde_json::Map<String, Value> = taxonomy
         .tag_descriptions
         .iter()
@@ -258,13 +258,13 @@ pub async fn propose(
         .await
         .map_err(|err| {
             if err.is_not_found() {
-                DesktopError::GardenerUnavailable
+                MimirError::GardenerUnavailable
             } else {
                 err.into()
             }
         })?;
     serde_json::from_value(response.result).map_err(|err| {
-        DesktopError::Rejected(format!("the gardener gave an unexpected answer: {err}"))
+        MimirError::Rejected(format!("the gardener gave an unexpected answer: {err}"))
     })
 }
 
@@ -312,36 +312,36 @@ pub async fn reprocess_items(client: &MimirClient, item_ids: &[String]) -> Clien
     Ok(queued)
 }
 
-pub(crate) trait GardenTarget {
-    async fn taxonomy(&mut self) -> DesktopResult<SavedClassifier>;
-    async fn update_classifier(
+pub trait GardenTarget {
+    fn taxonomy(&mut self) -> impl Future<Output = MimirResult<SavedClassifier>>;
+    fn update_classifier(
         &mut self,
         request: UpdatePluginRequest,
-    ) -> DesktopResult<PluginInfo>;
-    async fn create_collections(&mut self, names: Vec<String>) -> DesktopResult<usize>;
-    async fn reprocess(&mut self, item_ids: Vec<String>) -> DesktopResult<usize>;
+    ) -> impl Future<Output = MimirResult<PluginInfo>>;
+    fn create_collections(
+        &mut self,
+        names: Vec<String>,
+    ) -> impl Future<Output = MimirResult<usize>>;
+    fn reprocess(&mut self, item_ids: Vec<String>) -> impl Future<Output = MimirResult<usize>>;
 }
 
 pub(crate) struct ClientGarden<'a>(pub &'a MimirClient);
 
 impl GardenTarget for ClientGarden<'_> {
-    async fn taxonomy(&mut self) -> DesktopResult<SavedClassifier> {
+    async fn taxonomy(&mut self) -> MimirResult<SavedClassifier> {
         let classifier = server_plugin(self.0, CLASSIFIER_PLUGIN).await?;
         Ok(classifier_settings(&classifier))
     }
 
-    async fn update_classifier(
-        &mut self,
-        request: UpdatePluginRequest,
-    ) -> DesktopResult<PluginInfo> {
+    async fn update_classifier(&mut self, request: UpdatePluginRequest) -> MimirResult<PluginInfo> {
         update_plugin(self.0, CLASSIFIER_PLUGIN, &request).await
     }
 
-    async fn create_collections(&mut self, names: Vec<String>) -> DesktopResult<usize> {
+    async fn create_collections(&mut self, names: Vec<String>) -> MimirResult<usize> {
         Ok(create_collections(self.0, &names).await?)
     }
 
-    async fn reprocess(&mut self, item_ids: Vec<String>) -> DesktopResult<usize> {
+    async fn reprocess(&mut self, item_ids: Vec<String>) -> MimirResult<usize> {
         Ok(reprocess_items(self.0, &item_ids).await?)
     }
 }
@@ -379,11 +379,11 @@ pub fn counted(count: usize, noun: &str) -> String {
     format!("{count} {noun}{plural}")
 }
 
-pub(crate) async fn apply_proposal(
+pub async fn apply_proposal(
     accepted: &GardenProposal,
     reprocesses: bool,
     target: &mut impl GardenTarget,
-) -> DesktopResult<ApplyReport> {
+) -> MimirResult<ApplyReport> {
     let mut report = ApplyReport::default();
     if accepted.changes_tags() {
         let mut taxonomy = target.taxonomy().await?.settings;

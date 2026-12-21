@@ -4,9 +4,10 @@ use mimir_core::EnrichmentInput;
 use mimir_desktop::recall::blob_cache::BlobCache;
 use mimir_desktop::recall::{ConnectionStatus, Loadable, RecallCommand, RecallState};
 use mimir_protocol::{JobStage, PatchField, UpdateItemRequest};
+use mimir_testkit::LiveServer;
 use serde_json::Value;
 
-use crate::common::{LiveServer, select, start_recall, wait_for};
+use crate::common::{select, start_recall, wait_for};
 
 fn selected_id(state: &RecallState) -> Option<&str> {
     state.selected_item().map(|item| item.id.as_str())

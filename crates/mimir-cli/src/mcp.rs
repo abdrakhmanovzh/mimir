@@ -14,10 +14,10 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::capture::{CaptureDraft, non_blank, parse_tags};
+use crate::capture::{non_blank, parse_tags, read_files};
 use crate::cli::{ItemEdit, McpOptions};
 use crate::connection::ServerConnection;
-use crate::error::{DesktopError, DesktopResult};
+use crate::error::{MimirError, MimirResult};
 use crate::profile::ProfileStore;
 use crate::vault::{blob_filename, edit_item, find_collection, find_manual_collection, pick_blob};
 
@@ -48,7 +48,7 @@ Deleting is two-step: delete_item moves an item to the trash, where search_items
 empty_trash, or delete_item with hard=true, removes items permanently. \
 Use get_item to see the blobs of an item and get_blob to read one: images come back inline, small text inline, and anything else needs save_to.";
 
-pub async fn run_mcp_command(options: McpOptions) -> DesktopResult<()> {
+pub async fn run_mcp_command(options: McpOptions) -> MimirResult<()> {
     let McpOptions { config, profile } = options;
     let store = ProfileStore::load(config, profile)?;
     let connection = ServerConnection::open(store.resolve(store.active())?).await?;
@@ -66,9 +66,9 @@ pub async fn serve_stdio<R: BufRead, W: Write>(
     client: &MimirClient,
     input: R,
     mut output: W,
-) -> DesktopResult<()> {
+) -> MimirResult<()> {
     for line in input.lines() {
-        let line = line.map_err(DesktopError::Mcp)?;
+        let line = line.map_err(MimirError::Mcp)?;
         if line.trim().is_empty() {
             continue;
         }
@@ -80,7 +80,7 @@ pub async fn serve_stdio<R: BufRead, W: Write>(
         output
             .write_all(encoded.as_bytes())
             .and_then(|()| output.flush())
-            .map_err(DesktopError::Mcp)?;
+            .map_err(MimirError::Mcp)?;
     }
     Ok(())
 }
@@ -617,10 +617,7 @@ async fn save_item(client: &MimirClient, arguments: SaveArguments) -> Result<Rep
         ..CreateItemRequest::default()
     };
     if !file_paths.is_empty() {
-        let draft = CaptureDraft::from_paths(&file_paths).map_err(|err| err.to_string())?;
-        let CaptureDraft::Files { files, .. } = draft else {
-            return Err("no files were given".to_string());
-        };
+        let files = read_files(&file_paths).map_err(|err| err.to_string())?;
         return encode(client.create_item_with_files(&request, files).await);
     }
     if request.source_url.is_none() && request.raw_text.is_none() {

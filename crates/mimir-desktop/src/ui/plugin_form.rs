@@ -10,8 +10,8 @@ use super::launcher::Launcher;
 use super::results::{banner, pill};
 use super::text_input::TextInput;
 use super::theme;
-use crate::presentation::single_line;
-use crate::vault::config_value;
+use mimir_cli::presentation::single_line;
+use mimir_cli::vault::config_value;
 
 pub const SAVED_SECRET: &str = "Saved (leave blank to keep)";
 const SWITCH: [(bool, &str); 2] = [(true, "On"), (false, "Off")];

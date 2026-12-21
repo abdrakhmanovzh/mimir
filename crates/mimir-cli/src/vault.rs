@@ -12,14 +12,14 @@ use mimir_protocol::{
 use serde::Serialize;
 use serde_json::{Map, Number, Value, json};
 
-use crate::capture::{CaptureDraft, non_blank, single_url};
+use crate::capture::{non_blank, read_files, single_url};
 use crate::cli::{
     CollectionCommand, ItemCommand, ItemDraft, ItemEdit, ItemText, PluginsCommand, TrashCommand,
     VaultCommand, VaultOptions,
 };
 use crate::connection::ServerConnection;
 use crate::edit::retag;
-use crate::error::{DesktopError, DesktopResult};
+use crate::error::{MimirError, MimirResult};
 use crate::presentation::{
     byte_size, clamp_text, domain, present, single_line, tags, title, truncate_chars,
 };
@@ -33,7 +33,7 @@ const TRASH_PAGE_SIZE: u32 = 200;
 pub async fn run_vault_command(
     options: VaultOptions,
     input: &mut impl BufRead,
-) -> DesktopResult<String> {
+) -> MimirResult<String> {
     let VaultOptions {
         command,
         config,
@@ -52,7 +52,7 @@ async fn run(
     command: VaultCommand,
     json: bool,
     input: &mut impl BufRead,
-) -> DesktopResult<String> {
+) -> MimirResult<String> {
     match command {
         VaultCommand::Collection(command) => run_collection_command(client, command, json).await,
         VaultCommand::Item(command) => run_item_command(client, command, json, input).await,
@@ -66,7 +66,7 @@ fn report<T: Serialize>(
     json: bool,
     value: &T,
     human: impl FnOnce(&T) -> String,
-) -> DesktopResult<String> {
+) -> MimirResult<String> {
     if json {
         to_json(value)
     } else {
@@ -78,7 +78,7 @@ async fn run_collection_command(
     client: &MimirClient,
     command: CollectionCommand,
     json: bool,
-) -> DesktopResult<String> {
+) -> MimirResult<String> {
     match command {
         CollectionCommand::List => report(json, &client.list_collections().await?, |collections| {
             collection_table(collections)
@@ -150,7 +150,7 @@ async fn run_collection_command(
 pub(crate) async fn find_collection(
     client: &MimirClient,
     name_or_id: &str,
-) -> DesktopResult<CollectionSummary> {
+) -> MimirResult<CollectionSummary> {
     let mut collections = client.list_collections().await?;
     if let Some(index) = collections.iter().position(|found| found.id == name_or_id) {
         return Ok(collections.swap_remove(index));
@@ -158,13 +158,13 @@ pub(crate) async fn find_collection(
     let name = name_or_id.trim().to_lowercase();
     collections.retain(|found| found.name.to_lowercase() == name);
     match collections.len() {
-        0 => Err(DesktopError::Rejected(format!(
+        0 => Err(MimirError::Rejected(format!(
             "no collection has the name or ID {name_or_id:?}; run `mimir collection list` to see them"
         ))),
         1 => Ok(collections.swap_remove(0)),
         count => {
             let ids: Vec<_> = collections.iter().map(|found| found.id.as_str()).collect();
-            Err(DesktopError::Rejected(format!(
+            Err(MimirError::Rejected(format!(
                 "{count} collections are named {name_or_id:?}; use one of these IDs instead: {}",
                 ids.join(", ")
             )))
@@ -175,11 +175,11 @@ pub(crate) async fn find_collection(
 pub(crate) async fn find_manual_collection(
     client: &MimirClient,
     name_or_id: &str,
-) -> DesktopResult<CollectionSummary> {
+) -> MimirResult<CollectionSummary> {
     let collection = find_collection(client, name_or_id).await?;
     match collection.kind {
         CollectionKind::Manual => Ok(collection),
-        CollectionKind::Smart => Err(DesktopError::Rejected(format!(
+        CollectionKind::Smart => Err(MimirError::Rejected(format!(
             "{:?} is a smart collection, so its query {:?} decides which items it contains",
             collection.name,
             collection.query.unwrap_or_default()
@@ -192,7 +192,7 @@ async fn run_item_command(
     command: ItemCommand,
     json: bool,
     input: &mut impl BufRead,
-) -> DesktopResult<String> {
+) -> MimirResult<String> {
     match command {
         ItemCommand::List {
             query,
@@ -285,7 +285,7 @@ async fn delete_item(
     id: &str,
     hard: bool,
     json: bool,
-) -> DesktopResult<String> {
+) -> MimirResult<String> {
     let deleted = if hard {
         client.hard_delete_item(id).await
     } else {
@@ -306,7 +306,7 @@ async fn add_item(
     client: &MimirClient,
     draft: ItemDraft,
     input: &mut impl BufRead,
-) -> DesktopResult<ItemDetail> {
+) -> MimirResult<ItemDetail> {
     let ItemDraft {
         mut url,
         text,
@@ -318,9 +318,7 @@ async fn add_item(
         Some(ItemText::Given(text)) => Some(text),
         Some(ItemText::Stdin) => {
             let mut text = String::new();
-            input
-                .read_to_string(&mut text)
-                .map_err(DesktopError::Input)?;
+            input.read_to_string(&mut text).map_err(MimirError::Input)?;
             match single_url(&text) {
                 Some(found) if url.is_none() => {
                     url = Some(found.to_string());
@@ -340,15 +338,13 @@ async fn add_item(
     };
     if files.is_empty() {
         if request.source_url.is_none() && request.raw_text.is_none() {
-            return Err(DesktopError::Rejected(
+            return Err(MimirError::Rejected(
                 "there is nothing to save; the text is empty".to_string(),
             ));
         }
         return Ok(client.create_item(&request).await?);
     }
-    let CaptureDraft::Files { files, .. } = CaptureDraft::from_paths(&files)? else {
-        return Err(DesktopError::Capture("no files were given".to_string()));
-    };
+    let files = read_files(&files)?;
     Ok(client.create_item_with_files(&request, files).await?)
 }
 
@@ -385,13 +381,13 @@ async fn download_blob(
     item_id: &str,
     blob_id: Option<&str>,
     out: Option<PathBuf>,
-) -> DesktopResult<String> {
+) -> MimirResult<String> {
     let detail = client
         .get_item(item_id)
         .await
         .map_err(|err| item_error(err, item_id))?;
     let blob = pick_blob(&detail.blobs, blob_id).ok_or_else(|| {
-        DesktopError::Rejected(match blob_id {
+        MimirError::Rejected(match blob_id {
             Some(blob_id) => format!(
                 "item {item_id} has no blob {blob_id}; run `mimir item show {item_id}` to see its blobs"
             ),
@@ -399,7 +395,7 @@ async fn download_blob(
         })
     })?;
     let BlobResponse::Found(download) = client.get_blob(&blob.id, None).await? else {
-        return Err(DesktopError::Rejected(format!(
+        return Err(MimirError::Rejected(format!(
             "the server did not send blob {}",
             blob.id
         )));
@@ -410,7 +406,7 @@ async fn download_blob(
         Some(out) => out,
         None => PathBuf::from(name),
     };
-    fs::write(&path, &download.bytes).map_err(|source| DesktopError::WriteFile {
+    fs::write(&path, &download.bytes).map_err(|source| MimirError::WriteFile {
         path: path.clone(),
         source,
     })?;
@@ -459,7 +455,7 @@ pub(crate) fn blob_filename(blob: &BlobSummary) -> String {
     }
 }
 
-async fn ensure_enabled(client: &MimirClient, plugin_id: &str) -> DesktopResult<()> {
+async fn ensure_enabled(client: &MimirClient, plugin_id: &str) -> MimirResult<()> {
     let plugins = client.list_plugins().await?;
     if plugins
         .iter()
@@ -467,14 +463,14 @@ async fn ensure_enabled(client: &MimirClient, plugin_id: &str) -> DesktopResult<
     {
         return Ok(());
     }
-    Err(DesktopError::Rejected(format!(
+    Err(MimirError::Rejected(format!(
         "plugin {plugin_id} is not enabled on this server; run `mimir plugins` to see them"
     )))
 }
 
-fn item_error(err: ClientError, id: &str) -> DesktopError {
+fn item_error(err: ClientError, id: &str) -> MimirError {
     if err.is_not_found() {
-        DesktopError::Rejected(format!(
+        MimirError::Rejected(format!(
             "item {id} was not found; run `mimir item list` to see items"
         ))
     } else {
@@ -482,7 +478,7 @@ fn item_error(err: ClientError, id: &str) -> DesktopError {
     }
 }
 
-pub(crate) fn to_json(value: &impl Serialize) -> DesktopResult<String> {
+pub(crate) fn to_json(value: &impl Serialize) -> MimirResult<String> {
     Ok(serde_json::to_string_pretty(value)?)
 }
 
@@ -490,7 +486,7 @@ async fn run_trash_command(
     client: &MimirClient,
     command: TrashCommand,
     json: bool,
-) -> DesktopResult<String> {
+) -> MimirResult<String> {
     match command {
         TrashCommand::List => report(json, &deleted_items(client).await?, |items| {
             trash_table(items)
@@ -522,7 +518,7 @@ async fn run_plugins_command(
     client: &MimirClient,
     command: PluginsCommand,
     json: bool,
-) -> DesktopResult<String> {
+) -> MimirResult<String> {
     let (id, request) = match command {
         PluginsCommand::List => {
             return report(json, &client.list_plugins().await?, |plugins| {
@@ -545,7 +541,7 @@ async fn run_plugins_command(
                 .iter()
                 .find(|plugin| plugin.id == id)
                 .ok_or_else(|| unknown_plugin(&id))?;
-            let config = plugin_config(plugin, &values, &unset).map_err(DesktopError::Rejected)?;
+            let config = plugin_config(plugin, &values, &unset).map_err(MimirError::Rejected)?;
             let request = UpdatePluginRequest {
                 enabled: None,
                 config: Some(config),
@@ -574,8 +570,8 @@ const fn toggle(enabled: bool) -> UpdatePluginRequest {
     }
 }
 
-fn unknown_plugin(id: &str) -> DesktopError {
-    DesktopError::Rejected(format!(
+fn unknown_plugin(id: &str) -> MimirError {
+    MimirError::Rejected(format!(
         "plugin {id} is not installed on this server; run `mimir plugins` to see them"
     ))
 }
@@ -612,10 +608,7 @@ fn plugin_config(
     Ok(config)
 }
 
-pub(crate) fn config_value(
-    field_type: PluginConfigFieldType,
-    raw: &str,
-) -> Result<Value, &'static str> {
+pub fn config_value(field_type: PluginConfigFieldType, raw: &str) -> Result<Value, &'static str> {
     match field_type {
         PluginConfigFieldType::String => Ok(Value::String(raw.to_string())),
         PluginConfigFieldType::Boolean => match raw.trim() {
@@ -646,16 +639,13 @@ pub(crate) fn config_value(
     }
 }
 
-fn not_in_trash(id: &str) -> DesktopError {
-    DesktopError::Rejected(format!(
+fn not_in_trash(id: &str) -> MimirError {
+    MimirError::Rejected(format!(
         "item {id} is not in the trash; run `mimir trash list` to see what is"
     ))
 }
 
-pub(crate) async fn purge_item(
-    client: &MimirClient,
-    id: &str,
-) -> ClientResult<Option<ItemSummary>> {
+pub async fn purge_item(client: &MimirClient, id: &str) -> ClientResult<Option<ItemSummary>> {
     let mut deleted = deleted_items(client).await?;
     let Some(index) = deleted.iter().position(|item| item.id == id) else {
         return Ok(None);
@@ -664,7 +654,7 @@ pub(crate) async fn purge_item(
     Ok(Some(deleted.swap_remove(index)))
 }
 
-pub(crate) async fn deleted_items(client: &MimirClient) -> ClientResult<Vec<ItemSummary>> {
+pub async fn deleted_items(client: &MimirClient) -> ClientResult<Vec<ItemSummary>> {
     let mut params = ListItemsParams::new()
         .with_deleted(true)
         .with_limit(TRASH_PAGE_SIZE);

@@ -27,10 +27,10 @@ use super::theme::{self, Fonts};
 use super::{commands, masonry, plugins, results, toast, trash};
 use crate::palette::{CommandEffect, PaletteHandle, PaletteState, command_input};
 use crate::plugins::ClientPluginStatus;
-use crate::profile::ProfileSummary;
 use crate::recall::{ConnectionStatus, RecallCommand, RecallHandle, RecallState, Toast, Tone};
 use crate::route::{Route, SettingsSection};
 use crate::services::{ProfileSwitcher, WindowCommand, WindowRequests};
+use mimir_cli::profile::ProfileSummary;
 
 mod ai_flow;
 mod browse_flow;

@@ -1,7 +1,7 @@
 use mimir_client_sdk::MimirClient;
 use mimir_platform::ManagedServer;
 
-use crate::error::DesktopResult;
+use crate::error::MimirResult;
 use crate::profile::ServerTarget;
 
 pub struct ServerConnection {
@@ -10,7 +10,7 @@ pub struct ServerConnection {
 }
 
 impl ServerConnection {
-    pub async fn open(target: ServerTarget) -> DesktopResult<Self> {
+    pub async fn open(target: ServerTarget) -> MimirResult<Self> {
         Ok(match target {
             ServerTarget::Remote(client) => Self {
                 client,

@@ -2,7 +2,6 @@ use std::fs;
 
 use mimir_platform::{
     DesktopConfig, DesktopPluginsConfig, LocalServerConfig, PlatformError, ProfileConfig,
-    open_file, open_url,
 };
 use serde_json::json;
 
@@ -857,31 +856,36 @@ fn desktop_config_rejects_invalid_profiles() {
     }
 }
 
-#[test]
-fn open_url_rejects_everything_but_http_urls() {
-    for url in [
-        "file:///etc/passwd",
-        "javascript:alert(1)",
-        "-flag",
-        "--help",
-        "/usr/bin/true",
-        "https://",
-        "",
-    ] {
-        assert!(
-            matches!(open_url(url), Err(PlatformError::Unsupported(_))),
-            "{url}"
-        );
-    }
-}
+#[cfg(feature = "desktop")]
+mod opener {
+    use mimir_platform::{PlatformError, open_file, open_url};
 
-#[test]
-fn open_file_rejects_everything_but_existing_files() {
-    let dir = tempfile::tempdir().unwrap();
-    let missing = dir.path().join("missing.pdf");
-    assert!(matches!(open_file(&missing), Err(PlatformError::Io { .. })));
-    assert!(matches!(
-        open_file(dir.path()),
-        Err(PlatformError::Unsupported(_))
-    ));
+    #[test]
+    fn open_url_rejects_everything_but_http_urls() {
+        for url in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "-flag",
+            "--help",
+            "/usr/bin/true",
+            "https://",
+            "",
+        ] {
+            assert!(
+                matches!(open_url(url), Err(PlatformError::Unsupported(_))),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn open_file_rejects_everything_but_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.pdf");
+        assert!(matches!(open_file(&missing), Err(PlatformError::Io { .. })));
+        assert!(matches!(
+            open_file(dir.path()),
+            Err(PlatformError::Unsupported(_))
+        ));
+    }
 }

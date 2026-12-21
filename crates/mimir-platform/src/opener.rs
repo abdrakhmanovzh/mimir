@@ -2,9 +2,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use url::Url;
-
 use crate::error::{PlatformError, PlatformResult};
+use crate::http_url::parse_http_url;
 use crate::paths::default_opened_files_dir;
 
 pub fn open_file(path: &Path) -> PlatformResult<()> {
@@ -92,18 +91,6 @@ pub fn open_url(url: &str) -> PlatformResult<()> {
         tracing::warn!(error = %err, "failed to watch the system URL opener");
     }
     Ok(())
-}
-
-pub(crate) fn parse_http_url(raw: &str) -> Result<Url, String> {
-    let url = Url::parse(raw).map_err(|err| err.to_string())?;
-    if matches!(url.scheme(), "http" | "https") {
-        Ok(url)
-    } else {
-        Err(format!(
-            "scheme must be http or https, got {:?}",
-            url.scheme()
-        ))
-    }
 }
 
 #[cfg(target_os = "macos")]

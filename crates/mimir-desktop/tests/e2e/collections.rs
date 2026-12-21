@@ -1,7 +1,8 @@
 use mimir_desktop::recall::{RecallCommand, RecallState};
 use mimir_protocol::{CollectionKind, CreateCollectionRequest, CreateItemRequest, Visibility};
+use mimir_testkit::LiveServer;
 
-use crate::common::{LiveServer, start_recall, wait_for};
+use crate::common::{start_recall, wait_for};
 
 fn shows(ids: &[&str]) -> impl FnMut(&RecallState) -> bool {
     let mut expected: Vec<String> = ids.iter().map(ToString::to_string).collect();

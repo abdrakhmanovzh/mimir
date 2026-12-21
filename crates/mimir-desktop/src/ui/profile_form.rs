@@ -8,8 +8,8 @@ use super::launcher::Launcher;
 use super::results::{banner, pill};
 use super::text_input::TextInput;
 use super::theme;
-use crate::presentation::single_line;
-use crate::profile::draft::{AuthKind, ProfileDraft, ProfileKind};
+use mimir_cli::presentation::single_line;
+use mimir_cli::profile::draft::{AuthKind, ProfileDraft, ProfileKind};
 
 const KINDS: [(ProfileKind, &str); 2] = [
     (ProfileKind::Remote, "Remote"),

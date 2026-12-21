@@ -6,17 +6,16 @@ use std::thread::JoinHandle;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use image::ImageFormat;
+use mimir_cli::error::MimirResult;
+use mimir_cli::mcp::serve_stdio;
 use mimir_client_sdk::MimirClient;
-use mimir_desktop::error::DesktopResult;
-use mimir_desktop::mcp::serve_stdio;
+use mimir_testkit::{LiveServer, ServerSetup, encoded_image};
 use serde_json::{Value, json};
-
-use crate::common::{LiveServer, ServerSetup, encoded_image};
 
 struct Session {
     requests: PipeWriter,
     responses: BufReader<PipeReader>,
-    server: JoinHandle<DesktopResult<()>>,
+    server: JoinHandle<MimirResult<()>>,
     next_id: u64,
 }
 

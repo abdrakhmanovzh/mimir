@@ -1,7 +1,7 @@
-use mimir_desktop::cli::Action;
-use mimir_desktop::error::DesktopError;
-use mimir_desktop::instance::{Wake, wake};
-use mimir_desktop::profile::ProfileStore;
+use mimir_cli::cli::Action;
+use mimir_cli::error::MimirError;
+use mimir_cli::instance::{Wake, wake};
+use mimir_cli::profile::ProfileStore;
 use mimir_desktop::services::WindowCommand;
 
 use crate::common::{Launched, idle_devices, launch};
@@ -61,9 +61,7 @@ fn running_instance_receives_commands_until_its_services_stop() {
             let request = inbox.recv().await.unwrap();
             request.complete(Err("no display".to_string()));
         });
-        assert!(
-            matches!(rejected, Err(DesktopError::Rejected(message)) if message == "no display")
-        );
+        assert!(matches!(rejected, Err(MimirError::Rejected(message)) if message == "no display"));
     });
 
     services.join();

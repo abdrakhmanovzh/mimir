@@ -10,8 +10,8 @@ use mimir_protocol::ItemDetail;
 
 use super::results::{centered, pill};
 use super::theme;
-use crate::presentation;
 use crate::recall::Loadable;
+use mimir_cli::presentation;
 
 const MAX_DECODED_IMAGES: usize = 48;
 const IMAGE_HEIGHT: f32 = 360.;

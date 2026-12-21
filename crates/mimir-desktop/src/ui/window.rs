@@ -15,13 +15,13 @@ use super::icons::MimirAssets;
 use super::launcher::{self, Launcher};
 use super::text_input;
 use crate::capture::CaptureDraft;
-use crate::error::{DesktopError, DesktopResult};
 use crate::palette::PaletteHandle;
 use crate::plugins::ClientPluginStatus;
 use crate::recall::{RecallCommand, RecallHandle, Toast, Tone};
 use crate::services::{
     CaptureSources, ProfileSwitcher, ShutdownHandle, WindowCommand, WindowRequest, WindowRequests,
 };
+use mimir_cli::error::{MimirError, MimirResult};
 
 const APP_ID: &str = "mimir";
 const MAIN_WIDTH: f32 = 1200.;
@@ -45,7 +45,7 @@ pub struct LauncherSession {
     pub shutdown: ShutdownHandle,
 }
 
-pub fn run(session: LauncherSession) -> DesktopResult<()> {
+pub fn run(session: LauncherSession) -> MimirResult<()> {
     let failure = Rc::new(RefCell::new(None));
     let reported = Rc::clone(&failure);
     gpui_platform::application()
@@ -67,7 +67,7 @@ pub fn run(session: LauncherSession) -> DesktopResult<()> {
     failure.take().map_or(Ok(()), Err)
 }
 
-async fn serve_window(session: LauncherSession, cx: &mut AsyncApp) -> DesktopResult<()> {
+async fn serve_window(session: LauncherSession, cx: &mut AsyncApp) -> MimirResult<()> {
     let LauncherSession {
         initial,
         recall,
@@ -82,8 +82,9 @@ async fn serve_window(session: LauncherSession, cx: &mut AsyncApp) -> DesktopRes
     } = session;
     let launcher = cx.update(|cx| {
         if cx.compositor_name() == "headless" {
-            return Err(DesktopError::Window(
-                "no Wayland or X11 display is available".to_string(),
+            return Err(MimirError::Rejected(
+                "failed to open the launcher window: no Wayland or X11 display is available"
+                    .to_string(),
             ));
         }
         Ok(cx.new(|cx| {
@@ -137,19 +138,19 @@ enum Surface {
 }
 
 struct Staging {
-    draft: JoinHandle<DesktopResult<Option<CaptureDraft>>>,
+    draft: JoinHandle<MimirResult<Option<CaptureDraft>>>,
     fallback: Option<CaptureDraft>,
     restores: Option<Surface>,
     request: Option<WindowRequest>,
 }
 
-async fn staged_draft(staging: &mut Option<Staging>) -> DesktopResult<Option<CaptureDraft>> {
+async fn staged_draft(staging: &mut Option<Staging>) -> MimirResult<Option<CaptureDraft>> {
     let Some(staging) = staging else {
         return pending().await;
     };
     (&mut staging.draft)
         .await
-        .unwrap_or_else(|err| Err(DesktopError::Capture(format!("capture failed: {err}"))))
+        .unwrap_or_else(|err| Err(MimirError::Capture(format!("capture failed: {err}"))))
 }
 
 struct LauncherWindow {
@@ -220,7 +221,7 @@ impl LauncherWindow {
 
     async fn finish_staging(
         &mut self,
-        draft: DesktopResult<Option<CaptureDraft>>,
+        draft: MimirResult<Option<CaptureDraft>>,
         cx: &mut AsyncApp,
     ) {
         let Some(staging) = self.staging.take() else {
@@ -243,11 +244,11 @@ impl LauncherWindow {
 
     async fn present_draft(
         &mut self,
-        draft: DesktopResult<Option<CaptureDraft>>,
+        draft: MimirResult<Option<CaptureDraft>>,
         fallback: Option<CaptureDraft>,
         restores: Option<Surface>,
         cx: &mut AsyncApp,
-    ) -> DesktopResult<()> {
+    ) -> MimirResult<()> {
         let draft = match draft {
             Ok(None) if restores.is_none() => return Ok(()),
             Ok(draft) => draft,
@@ -272,7 +273,7 @@ impl LauncherWindow {
         self.show(surface, cx).await
     }
 
-    async fn toggle(&mut self, cx: &mut AsyncApp) -> DesktopResult<()> {
+    async fn toggle(&mut self, cx: &mut AsyncApp) -> MimirResult<()> {
         if self.find(Surface::Main, cx).is_some() {
             self.hide(cx);
             return Ok(());
@@ -280,7 +281,7 @@ impl LauncherWindow {
         self.show(Surface::Main, cx).await
     }
 
-    async fn show(&mut self, surface: Surface, cx: &mut AsyncApp) -> DesktopResult<()> {
+    async fn show(&mut self, surface: Surface, cx: &mut AsyncApp) -> MimirResult<()> {
         if let Some(handle) = self.find(surface, cx)
             && activate(handle, cx)
         {
@@ -293,7 +294,9 @@ impl LauncherWindow {
             Surface::Main => self.open_main(cx).await,
             Surface::Slip => self.open_slip(cx).await,
         };
-        let handle = opened.map_err(|err| DesktopError::Window(err.to_string()))?;
+        let handle = opened.map_err(|err| {
+            MimirError::Rejected(format!("failed to open the launcher window: {err}"))
+        })?;
         self.open = Some((surface, handle));
         cx.update(|cx| cx.activate(true));
         Ok(())

@@ -1,3 +1,4 @@
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -27,6 +28,9 @@ Commands:
   plugins            List, enable, disable, configure, or run the plugins of the server
   facets             Count the items, kinds, and tags in the vault
   mcp                Serve the vault to AI agents over MCP on standard input and output
+
+The launcher commands, start to quit, wake the running mimir-desktop or start it;
+every other command works without a display.
 
 Profile commands:
   profile list                   List profiles; * marks the active one (alias: ls)
@@ -281,6 +285,25 @@ impl Action {
             _ => None,
         }
     }
+
+    const fn command(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Toggle => "toggle",
+            Self::Show => "show",
+            Self::Hide => "hide",
+            Self::Capture | Self::CaptureWithNote => "capture",
+            Self::CaptureScreenshot | Self::CaptureScreenshotWithNote => "capture-screenshot",
+            Self::Quit => "quit",
+        }
+    }
+
+    const fn has_note(self) -> bool {
+        matches!(
+            self,
+            Self::CaptureWithNote | Self::CaptureScreenshotWithNote
+        )
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -289,6 +312,30 @@ pub struct LaunchOptions {
     pub config: Option<PathBuf>,
     pub profile: Option<String>,
     pub socket: Option<PathBuf>,
+}
+
+impl LaunchOptions {
+    #[must_use]
+    pub fn to_args(&self) -> Vec<OsString> {
+        let mut args = vec![OsString::from(self.action.command())];
+        if self.action.has_note() {
+            args.push("--note".into());
+        }
+        let settings = [
+            ("--config", self.config.as_deref().map(OsStr::new)),
+            ("--profile", self.profile.as_deref().map(OsStr::new)),
+            ("--socket", self.socket.as_deref().map(OsStr::new)),
+        ];
+        for (flag, value) in settings {
+            if let Some(value) = value {
+                let mut arg = OsString::from(flag);
+                arg.push("=");
+                arg.push(value);
+                args.push(arg);
+            }
+        }
+        args
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1456,6 +1503,40 @@ mod tests {
             assert_eq!(parse(line), Ok(Invocation::Run(expected)), "{line:?}");
         }
         assert_eq!(parse("toggle --help"), Ok(Invocation::Help));
+    }
+
+    #[test]
+    fn launch_options_survive_forwarding_to_the_desktop_launcher() {
+        let actions = [
+            Action::Start,
+            Action::Toggle,
+            Action::Show,
+            Action::Hide,
+            Action::Capture,
+            Action::CaptureWithNote,
+            Action::CaptureScreenshot,
+            Action::CaptureScreenshotWithNote,
+            Action::Quit,
+        ];
+        for action in actions {
+            let bare = LaunchOptions {
+                action,
+                ..LaunchOptions::default()
+            };
+            let full = LaunchOptions {
+                action,
+                config: Some("/etc/mimir dir/d.toml".into()),
+                profile: Some("--vps=1".into()),
+                socket: Some("/run/s.sock".into()),
+            };
+            for options in [bare, full] {
+                let args = options.to_args().into_iter().map(|arg| {
+                    arg.into_string()
+                        .unwrap_or_else(|arg| panic!("{arg:?} is not UTF-8"))
+                });
+                assert_eq!(parse_args(args), Ok(Invocation::Run(options)));
+            }
+        }
     }
 
     fn parse_profile(line: &str) -> ProfileCommand {

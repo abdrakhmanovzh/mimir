@@ -12,8 +12,8 @@ use super::launcher::Launcher;
 use super::results::{banner, centered, status_pill, tag_pill};
 use super::scrollbar;
 use super::theme;
-use crate::presentation;
 use crate::recall::{Loadable, TrashState};
+use mimir_cli::presentation;
 
 const ROW_HEIGHT: f32 = 40.;
 const MAX_TAGS: usize = 3;

@@ -11,7 +11,7 @@ use crate::ai::SavedKey;
 use crate::ai::commands::changed_key;
 use crate::cli::{GardenChange, GardenCommand, GardenOptions};
 use crate::connection::ServerConnection;
-use crate::error::{DesktopError, DesktopResult};
+use crate::error::{MimirError, MimirResult};
 use crate::plugin_settings::{
     GARDENER_PLUGIN, SavedGardener, SettingsChange, gardener_request, gardener_settings,
     server_plugin, update_plugin, validate_gardener,
@@ -28,7 +28,7 @@ struct GardenRun<'a> {
 pub async fn run_garden_command(
     options: GardenOptions,
     input: &mut impl BufRead,
-) -> DesktopResult<String> {
+) -> MimirResult<String> {
     let GardenOptions {
         command,
         config,
@@ -48,7 +48,7 @@ async fn run(
     command: GardenCommand,
     json: bool,
     input: &mut impl BufRead,
-) -> DesktopResult<String> {
+) -> MimirResult<String> {
     let client = connection.client();
     let plugin = server_plugin(client, GARDENER_PLUGIN).await?;
     let saved = gardener_settings(&plugin);
@@ -57,7 +57,7 @@ async fn run(
         GardenCommand::Status => Ok(status(&saved, profile)),
         GardenCommand::Configure(change) => {
             let change = changed_settings(change, &saved, input)?;
-            validate_gardener(&change.settings).map_err(DesktopError::Rejected)?;
+            validate_gardener(&change.settings).map_err(MimirError::Rejected)?;
             let updated =
                 update_plugin(client, GARDENER_PLUGIN, &gardener_request(&change)).await?;
             if json {
@@ -75,7 +75,7 @@ async fn run(
             reprocesses,
         } => {
             if !saved.settings.enabled {
-                return Err(DesktopError::Rejected(
+                return Err(MimirError::Rejected(
                     "the Taxonomy Gardener is disabled; run `mimir garden enable` first"
                         .to_string(),
                 ));
@@ -89,7 +89,7 @@ fn changed_settings(
     change: GardenChange,
     saved: &SavedGardener,
     input: &mut impl BufRead,
-) -> DesktopResult<SettingsChange<GardenerSettings>> {
+) -> MimirResult<SettingsChange<GardenerSettings>> {
     let current = &saved.settings;
     let base_url = change.base_url.unwrap_or_else(|| current.base_url.clone());
     let key = changed_key(change.api_key, saved.into(), &base_url, input)?;
@@ -127,7 +127,7 @@ async fn garden(
     applies: bool,
     reprocesses: bool,
     json: bool,
-) -> DesktopResult<String> {
+) -> MimirResult<String> {
     let client = connection.client();
     let proposal = propose_on_server(client).await?;
     let outcome = if applies && !proposal.is_empty() {

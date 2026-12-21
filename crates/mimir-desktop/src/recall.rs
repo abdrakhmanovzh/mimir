@@ -12,10 +12,10 @@ use mimir_protocol::{
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::capture::Capture;
-use crate::error::{DesktopError, DesktopResult};
-use crate::garden::GardenProposal;
 use crate::plugins::ClientPlugins;
+use mimir_cli::capture::Capture;
+use mimir_cli::error::{MimirError, MimirResult};
+use mimir_cli::garden::GardenProposal;
 
 mod actions;
 pub mod blob_cache;
@@ -173,7 +173,7 @@ pub enum RecallCommand {
     LoadPlugins,
 }
 
-type Reply<T = ()> = oneshot::Sender<DesktopResult<T>>;
+type Reply<T = ()> = oneshot::Sender<MimirResult<T>>;
 
 #[derive(Debug)]
 enum Message {
@@ -238,7 +238,7 @@ impl RecallHandle {
     pub fn capture(
         &self,
         capture: Capture,
-    ) -> impl Future<Output = DesktopResult<()>> + Send + use<> {
+    ) -> impl Future<Output = MimirResult<()>> + Send + use<> {
         let (reply, outcome) = oneshot::channel();
         self.post(Message::Capture { capture, reply });
         confirmed(outcome)
@@ -248,7 +248,7 @@ impl RecallHandle {
         &self,
         item_id: String,
         request: UpdateItemRequest,
-    ) -> impl Future<Output = DesktopResult<()>> + Send + use<> {
+    ) -> impl Future<Output = MimirResult<()>> + Send + use<> {
         let (reply, outcome) = oneshot::channel();
         self.post(Message::Update {
             item_id,
@@ -263,7 +263,7 @@ impl RecallHandle {
         item_id: String,
         blob_id: String,
         path: PathBuf,
-    ) -> impl Future<Output = DesktopResult<()>> + Send + use<> {
+    ) -> impl Future<Output = MimirResult<()>> + Send + use<> {
         let (reply, outcome) = oneshot::channel();
         self.post(Message::SaveBlob {
             item_id,
@@ -276,7 +276,7 @@ impl RecallHandle {
 
     pub fn garden_propose(
         &self,
-    ) -> impl Future<Output = DesktopResult<GardenProposal>> + Send + use<> {
+    ) -> impl Future<Output = MimirResult<GardenProposal>> + Send + use<> {
         let (reply, outcome) = oneshot::channel();
         self.post(Message::Garden(GardenRequest::Propose { reply }));
         confirmed(outcome)
@@ -284,7 +284,7 @@ impl RecallHandle {
 
     pub fn fetch_plugins(
         &self,
-    ) -> impl Future<Output = DesktopResult<Arc<Vec<PluginInfo>>>> + Send + use<> {
+    ) -> impl Future<Output = MimirResult<Arc<Vec<PluginInfo>>>> + Send + use<> {
         let (reply, outcome) = oneshot::channel();
         self.post(Message::Plugins(PluginRequest::Fetch { reply }));
         confirmed(outcome)
@@ -294,7 +294,7 @@ impl RecallHandle {
         &self,
         plugin_id: String,
         request: UpdatePluginRequest,
-    ) -> impl Future<Output = DesktopResult<PluginInfo>> + Send + use<> {
+    ) -> impl Future<Output = MimirResult<PluginInfo>> + Send + use<> {
         let (reply, outcome) = oneshot::channel();
         self.post(Message::Plugins(PluginRequest::Update {
             plugin_id,
@@ -307,7 +307,7 @@ impl RecallHandle {
     pub fn garden_apply_collections(
         &self,
         names: Vec<String>,
-    ) -> impl Future<Output = DesktopResult<usize>> + Send + use<> {
+    ) -> impl Future<Output = MimirResult<usize>> + Send + use<> {
         let (reply, outcome) = oneshot::channel();
         self.post(Message::Garden(GardenRequest::CreateCollections {
             names,
@@ -319,7 +319,7 @@ impl RecallHandle {
     pub fn reprocess_items(
         &self,
         item_ids: Vec<String>,
-    ) -> impl Future<Output = DesktopResult<usize>> + Send + use<> {
+    ) -> impl Future<Output = MimirResult<usize>> + Send + use<> {
         let (reply, outcome) = oneshot::channel();
         self.post(Message::Garden(GardenRequest::Reprocess {
             item_ids,
@@ -345,8 +345,8 @@ impl RecallHandle {
     }
 }
 
-async fn confirmed<T>(outcome: oneshot::Receiver<DesktopResult<T>>) -> DesktopResult<T> {
-    outcome.await.unwrap_or(Err(DesktopError::Interrupted))
+async fn confirmed<T>(outcome: oneshot::Receiver<MimirResult<T>>) -> MimirResult<T> {
+    outcome.await.unwrap_or(Err(MimirError::Interrupted))
 }
 
 #[must_use]

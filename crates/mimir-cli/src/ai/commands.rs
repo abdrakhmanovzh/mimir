@@ -7,7 +7,7 @@ use super::SavedKey;
 use crate::capture::format_tags;
 use crate::cli::{AiChange, AiCommand, AiOptions, ApiKeySource};
 use crate::connection::ServerConnection;
-use crate::error::{DesktopError, DesktopResult};
+use crate::error::{MimirError, MimirResult};
 use crate::plugin_settings::{
     CLASSIFIER_PLUGIN, KeyChange, SavedClassifier, SettingsChange, classifier_request,
     classifier_settings, server_plugin, update_plugin, validate_classifier,
@@ -16,7 +16,7 @@ use crate::profile::commands::read_secret;
 use crate::profile::{ProfileStore, hide_password};
 use crate::vault::to_json;
 
-pub async fn run_ai_command(options: AiOptions, input: &mut impl BufRead) -> DesktopResult<String> {
+pub async fn run_ai_command(options: AiOptions, input: &mut impl BufRead) -> MimirResult<String> {
     let AiOptions {
         command,
         config,
@@ -36,7 +36,7 @@ async fn run(
     command: AiCommand,
     json: bool,
     input: &mut impl BufRead,
-) -> DesktopResult<String> {
+) -> MimirResult<String> {
     let plugin = server_plugin(client, CLASSIFIER_PLUGIN).await?;
     let saved = classifier_settings(&plugin);
     let change = match command {
@@ -46,7 +46,7 @@ async fn run(
     };
 
     let change = changed_settings(change, &saved, input)?;
-    validate_classifier(&change.settings).map_err(DesktopError::Rejected)?;
+    validate_classifier(&change.settings).map_err(MimirError::Rejected)?;
     let updated = update_plugin(client, CLASSIFIER_PLUGIN, &classifier_request(&change)).await?;
     if json {
         return to_json(&updated);
@@ -63,7 +63,7 @@ fn changed_settings(
     change: AiChange,
     saved: &SavedClassifier,
     input: &mut impl BufRead,
-) -> DesktopResult<SettingsChange<AiClassifierSettings>> {
+) -> MimirResult<SettingsChange<AiClassifierSettings>> {
     let current = &saved.settings;
     let base_url = change.base_url.unwrap_or_else(|| current.base_url.clone());
     let key = changed_key(change.api_key, saved.into(), &base_url, input)?;
@@ -88,7 +88,7 @@ pub(crate) fn changed_key(
     saved: SavedKey<'_>,
     base_url: &str,
     input: &mut impl BufRead,
-) -> DesktopResult<KeyChange> {
+) -> MimirResult<KeyChange> {
     Ok(match source {
         Some(ApiKeySource::Given(key)) => KeyChange::Set(key),
         Some(ApiKeySource::Stdin) => KeyChange::Set(read_secret(input)?),

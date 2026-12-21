@@ -7,7 +7,7 @@ use super::launcher::Launcher;
 use super::results::pill;
 use super::scrollbar;
 use super::theme;
-use crate::profile::ProfileSummary;
+use mimir_cli::profile::ProfileSummary;
 
 pub const PICKER_KEY_CONTEXT: &str = "ProfilePicker";
 

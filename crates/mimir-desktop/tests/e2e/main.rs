@@ -8,10 +8,13 @@ mod common;
 mod garden;
 mod instance;
 mod instant;
-#[cfg(unix)]
-mod mcp;
 mod plugins;
 mod profiles;
 mod recall;
+
 #[cfg(unix)]
-mod vault;
+#[tokio::test]
+#[ignore = "helper process launched by mimir-testkit/fixtures/managed-server.sh"]
+async fn managed_server_process() {
+    mimir_testkit::serve_managed_from_env().await;
+}

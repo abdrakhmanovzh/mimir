@@ -7,10 +7,11 @@ use tokio::sync::Mutex;
 use tokio::task::AbortHandle;
 use tokio::time::timeout;
 
-use crate::capture::{CaptureDraft, single_url};
-use crate::error::{DesktopError, DesktopResult};
-use crate::presentation::{single_line, truncate_chars};
+use crate::capture::CaptureDraft;
 use crate::recall::{ConnectionStatus, RecallHandle};
+use mimir_cli::capture::single_url;
+use mimir_cli::error::{MimirError, MimirResult};
+use mimir_cli::presentation::{single_line, truncate_chars};
 
 const RECONNECT_GRACE: Duration = Duration::from_secs(5);
 const MAX_EXCERPT_CHARS: usize = 120;
@@ -105,7 +106,7 @@ impl InstantCapturer {
             .await;
     }
 
-    async fn save(&self, source: InstantCapture) -> DesktopResult<Option<Notice>> {
+    async fn save(&self, source: InstantCapture) -> MimirResult<Option<Notice>> {
         let draft = match source {
             InstantCapture::Clipboard => {
                 CaptureDraft::from_clipboard(self.devices.clipboard.as_ref()).await?
@@ -127,7 +128,7 @@ impl InstantCapturer {
         Ok(Some(saved))
     }
 
-    async fn select_region(&self) -> DesktopResult<Option<CaptureDraft>> {
+    async fn select_region(&self) -> MimirResult<Option<CaptureDraft>> {
         let selecting = {
             let mut current = self.selection.lock().await;
             if let Some(replaced) = current.take() {
@@ -144,16 +145,16 @@ impl InstantCapturer {
         match selecting.await {
             Ok(draft) => draft,
             Err(err) if err.is_cancelled() => Ok(None),
-            Err(err) => Err(DesktopError::Capture(format!("capture failed: {err}"))),
+            Err(err) => Err(MimirError::Capture(format!("capture failed: {err}"))),
         }
     }
 
-    async fn wait_for_server(&self) -> DesktopResult<()> {
+    async fn wait_for_server(&self) -> MimirResult<()> {
         let mut states = self.recall.subscribe();
         let started = states
             .wait_for(|state| state.connection != ConnectionStatus::Connecting)
             .await;
-        drop(started.map_err(|_| DesktopError::Interrupted)?);
+        drop(started.map_err(|_| MimirError::Interrupted)?);
 
         let settled = states.wait_for(|state| {
             matches!(
@@ -163,10 +164,10 @@ impl InstantCapturer {
         });
         match timeout(RECONNECT_GRACE, settled).await {
             Ok(Ok(state)) => match &state.connection {
-                ConnectionStatus::Error(reason) => Err(DesktopError::Rejected(reason.clone())),
+                ConnectionStatus::Error(reason) => Err(MimirError::Rejected(reason.clone())),
                 _ => Ok(()),
             },
-            Ok(Err(_)) => Err(DesktopError::Interrupted),
+            Ok(Err(_)) => Err(MimirError::Interrupted),
             Err(_) => Ok(()),
         }
     }

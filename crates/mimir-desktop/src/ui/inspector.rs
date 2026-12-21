@@ -14,10 +14,10 @@ use super::results::{banner, pill, status_pill, tag_color};
 use super::scrollbar;
 use super::text_input::TextInput;
 use super::theme;
-use crate::edit::{Details, add_tags, preview_tags, remove_tag};
 use crate::files::{attached, file_name};
-use crate::presentation::{self, Tag, headline, present};
 use crate::recall::{Loadable, RecallCommand, RecallState};
+use mimir_cli::edit::{Details, add_tags, preview_tags, remove_tag};
+use mimir_cli::presentation::{self, Tag, headline, present};
 
 const GUTTER: f32 = 24.;
 const TITLE_ROWS: u8 = 4;

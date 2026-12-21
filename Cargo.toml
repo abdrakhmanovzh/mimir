@@ -8,7 +8,9 @@ members = [
     "crates/mimir-server",
     "crates/mimir-client-sdk",
     "crates/mimir-platform",
+    "crates/mimir-cli",
     "crates/mimir-desktop",
+    "crates/mimir-testkit",
 ]
 
 [workspace.package]
@@ -77,4 +79,6 @@ mimir-storage = { path = "crates/mimir-storage" }
 mimir-plugin-rt = { path = "crates/mimir-plugin-rt" }
 mimir-server = { path = "crates/mimir-server" }
 mimir-client-sdk = { path = "crates/mimir-client-sdk" }
-mimir-platform = { path = "crates/mimir-platform" }
+mimir-platform = { path = "crates/mimir-platform", default-features = false }
+mimir-cli = { path = "crates/mimir-cli" }
+mimir-testkit = { path = "crates/mimir-testkit" }

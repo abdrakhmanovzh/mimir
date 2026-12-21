@@ -2,17 +2,18 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use mimir_cli::profile::ProfileStore;
 use mimir_desktop::palette::{CommandEffect, PaletteHandle, PaletteState, palette};
 use mimir_desktop::plugins::ClientPlugins;
-use mimir_desktop::profile::ProfileStore;
 use mimir_desktop::recall::RecallCommand;
 use mimir_desktop::route::{Route, SettingsSection};
 use mimir_desktop::services::WindowCommand;
 use mimir_platform::ClipboardContent;
+use mimir_testkit::LiveServer;
 use serde_json::json;
 use tempfile::TempDir;
 
-use crate::common::{FakeClipboard, LiveServer, select, start_recall_with_plugins, wait_for};
+use crate::common::{FakeClipboard, select, start_recall_with_plugins, wait_for};
 
 const BUILTINS: [&str; 9] = [
     "Capture Clipboard",

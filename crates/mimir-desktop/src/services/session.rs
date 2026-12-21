@@ -8,9 +8,9 @@ use tokio::sync::watch;
 use tokio::time::{Instant, sleep};
 
 use super::stopped;
-use crate::error::DesktopResult;
-use crate::profile::ServerTarget;
 use crate::recall::{ConnectionStatus, RecallDriver, reconnect_delay};
+use mimir_cli::error::MimirResult;
+use mimir_cli::profile::ServerTarget;
 
 const HEALTHY_UPTIME_RESET: Duration = Duration::from_secs(30);
 
@@ -21,7 +21,7 @@ pub enum ServerOwnership {
 }
 
 pub async fn run_session(
-    target: DesktopResult<ServerTarget>,
+    target: MimirResult<ServerTarget>,
     recall: &mut RecallDriver,
     stop: watch::Receiver<bool>,
 ) -> ServerOwnership {
@@ -142,7 +142,7 @@ async fn start_server(
 
 async fn connect_to_server(
     config: &LocalServerConfig,
-) -> DesktopResult<(MimirClient, ManagedServer)> {
+) -> MimirResult<(MimirClient, ManagedServer)> {
     let server = ManagedServer::ensure_running(config).await?;
     let client = MimirClient::from_url(server.base_url())?;
     Ok((client, server))

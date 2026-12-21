@@ -6,13 +6,13 @@ use mimir_platform::{LocalServerConfig, ProfileConfig, RemoteAuth, RemoteProfile
 
 use super::{ProfileStore, ProfileSummary, env_var, summarize, test_connection};
 use crate::cli::{AuthSource, ProfileChange, ProfileCommand, ProfileOptions};
-use crate::error::{DesktopError, DesktopResult};
+use crate::error::{MimirError, MimirResult};
 use crate::instance::reload_profiles;
 
 pub async fn run_profile_command(
     options: ProfileOptions,
     input: &mut impl BufRead,
-) -> DesktopResult<String> {
+) -> MimirResult<String> {
     let ProfileOptions {
         command,
         config,
@@ -40,7 +40,7 @@ pub async fn run_profile_command(
             activate,
         } => {
             if store.get(&name).is_some() {
-                return Err(DesktopError::Rejected(format!(
+                return Err(MimirError::Rejected(format!(
                     "profile {name:?} already exists; use `mimir profile edit {name}` to change it"
                 )));
             }
@@ -117,8 +117,8 @@ fn changed_profile(
     change: ProfileChange,
     existing: Option<ProfileConfig>,
     input: &mut impl BufRead,
-) -> DesktopResult<ProfileConfig> {
-    let rejected = |message: &str| DesktopError::Rejected(message.to_string());
+) -> MimirResult<ProfileConfig> {
+    let rejected = |message: &str| MimirError::Rejected(message.to_string());
     match change {
         ProfileChange::Keep => {
             existing.ok_or_else(|| rejected("a new profile needs --url <url> or --local"))
@@ -173,14 +173,14 @@ fn absolute(path: PathBuf) -> PathBuf {
     std::path::absolute(&path).unwrap_or(path)
 }
 
-pub(crate) fn read_secret(input: &mut impl BufRead) -> DesktopResult<String> {
+pub(crate) fn read_secret(input: &mut impl BufRead) -> MimirResult<String> {
     let mut line = String::new();
     input
         .read_line(&mut line)
-        .map_err(DesktopError::SecretInput)?;
+        .map_err(MimirError::SecretInput)?;
     let secret = line.trim();
     if secret.is_empty() {
-        return Err(DesktopError::SecretInput(io::Error::new(
+        return Err(MimirError::SecretInput(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "nothing was given",
         )));

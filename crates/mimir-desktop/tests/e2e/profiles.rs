@@ -1,22 +1,23 @@
 use std::path::{Path, PathBuf};
 
-use mimir_desktop::cli::{Invocation, parse_args};
-use mimir_desktop::error::{DesktopError, DesktopResult};
-use mimir_desktop::instance::reload_profiles;
-use mimir_desktop::profile::ProfileStore;
-use mimir_desktop::profile::commands::run_profile_command;
+use mimir_cli::cli::{Invocation, parse_args};
+use mimir_cli::error::{MimirError, MimirResult};
+use mimir_cli::instance::reload_profiles;
+use mimir_cli::profile::ProfileStore;
+use mimir_cli::profile::commands::run_profile_command;
 use mimir_desktop::recall::{ConnectionStatus, Loadable, RecallCommand, RecallHandle};
 use mimir_desktop::services::{SaveOutcome, Services, SwitchOutcome};
 use mimir_platform::{DesktopConfig, ProfileConfig, RemoteAuth, RemoteProfileConfig};
 use mimir_protocol::{CollectionKind, CreateCollectionRequest, Visibility};
+use mimir_testkit::LiveServer;
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 
-use crate::common::{LiveServer, idle_devices, launch, wait_for};
+use crate::common::{idle_devices, launch, wait_for};
 
 const TOKEN: &str = "s3cret-token";
 
-async fn mimir(config: &Path, socket: &Path, command: &str, input: &str) -> DesktopResult<String> {
+async fn mimir(config: &Path, socket: &Path, command: &str, input: &str) -> MimirResult<String> {
     let line = format!(
         "profile {command} --config {} --socket {}",
         config.display(),
@@ -96,7 +97,7 @@ impl Desktop {
         self.dir.path().join("ipc.sock")
     }
 
-    async fn mimir(&self, command: &str, input: &str) -> DesktopResult<String> {
+    async fn mimir(&self, command: &str, input: &str) -> MimirResult<String> {
         mimir(&self.config_path(), &self.socket(), command, input).await
     }
 }
@@ -136,9 +137,9 @@ fn switching_profiles_replaces_the_vault_and_is_remembered() {
         .await;
 
         let rejected = profiles.switch("locked".into()).await;
-        assert!(matches!(rejected, Err(DesktopError::MissingAuthEnv(_))));
+        assert!(matches!(rejected, Err(MimirError::MissingAuthEnv(_))));
         let unknown = profiles.switch("nope".into()).await;
-        assert!(matches!(unknown, Err(DesktopError::UnknownProfile { .. })));
+        assert!(matches!(unknown, Err(MimirError::UnknownProfile { .. })));
         desktop.home.create_text("still live at home").await;
         recall.send(RecallCommand::SetCollection(None));
         let kept = wait_for(&recall, |state| state.items.len() == 2).await;
@@ -216,98 +217,6 @@ fn startup_with_missing_auth_env_reports_error_and_allows_switching() {
     services.join();
 }
 
-#[tokio::test]
-async fn cli_manages_profiles_without_hand_editing_the_config() {
-    let vault = LiveServer::start_with_token(TOKEN).await;
-    let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("desktop.toml");
-    let socket = dir.path().join("ipc.sock");
-    let run = async |command: &str, input: &str| mimir(&config, &socket, command, input).await;
-    let url = vault.url.trim_end_matches('/');
-
-    assert!(run("list", "").await.is_err(), "missing config is reported");
-    let add = format!("add vault --url {url} --token-stdin --use");
-    assert!(matches!(
-        run(&add, "\n").await,
-        Err(DesktopError::SecretInput(_))
-    ));
-    run(&add, &format!(" {TOKEN} \n")).await.unwrap();
-    let duplicate = run(&add, TOKEN).await.unwrap_err().to_string();
-    assert!(duplicate.contains("profile edit vault"), "{duplicate}");
-    let tested = run("test", "").await.unwrap();
-    assert_eq!(
-        tested,
-        format!(
-            "ok: vault ({url}) — mimir-server {}, auth=auth-token, actor=local",
-            env!("CARGO_PKG_VERSION")
-        )
-    );
-
-    run("edit vault --token wrong", "").await.unwrap();
-    for command in ["test vault", "edit vault --auth-none", "test vault"] {
-        let outcome = run(command, "").await;
-        if command.starts_with("test") {
-            assert!(
-                matches!(outcome, Err(DesktopError::Unauthorized { .. })),
-                "{outcome:?}"
-            );
-        }
-    }
-    run(&format!("edit vault --token {TOKEN}"), "")
-        .await
-        .unwrap();
-    run("add down --url http://me:hunter2@127.0.0.1:9", "")
-        .await
-        .unwrap();
-    let down = run("test down", "").await;
-    assert!(
-        matches!(&down, Err(DesktopError::Unreachable { reason, .. }) if reason.contains("refused")),
-        "{down:?}"
-    );
-    let listed = run("ls", "").await.unwrap();
-    let lines: Vec<Vec<_>> = listed
-        .lines()
-        .map(|line| line.split_whitespace().collect())
-        .collect();
-    assert_eq!(
-        lines,
-        [
-            vec!["down", "remote", "http://me:***@127.0.0.1:9/", "no", "auth"],
-            vec!["local", "local", "http://127.0.0.1:7420", "no", "auth"],
-            vec!["*", "vault", "remote", url, "saved", "token"],
-        ]
-    );
-
-    let saved = std::fs::read_to_string(&config).unwrap();
-    for rejected in [
-        "add other --url ftp://example.com",
-        "add other --url https://example.com?q=1",
-        "add other --local --bind 127.0.0.1:0",
-        "edit vault --header-env bad@name:KEY",
-        "edit vault --bind 127.0.0.1:9",
-        "edit local --token x",
-        "edit nope --use",
-        "use nope",
-        "rm nope",
-        "test nope",
-    ] {
-        assert!(run(rejected, "").await.is_err(), "{rejected}");
-    }
-    assert_eq!(std::fs::read_to_string(&config).unwrap(), saved);
-
-    run("edit local --data-dir /srv/vault", "").await.unwrap();
-    run("edit down --local --bind 127.0.0.1:9", "")
-        .await
-        .unwrap();
-    run("rm vault", "").await.unwrap();
-    let listed = run("list", "").await.unwrap();
-    assert!(listed.starts_with("* down"), "{listed}");
-    run("use local", "").await.unwrap();
-    run("rm down", "").await.unwrap();
-    let last = run("rm local", "").await;
-    assert!(matches!(last, Err(DesktopError::LastProfile(_))));
-}
-
 #[test]
 fn cli_changes_reach_the_running_launcher_live() {
     let desktop = Desktop::new();
@@ -361,7 +270,7 @@ fn cli_changes_reach_the_running_launcher_live() {
 
         std::fs::write(desktop.config_path(), "not toml at all").unwrap();
         let broken = reload_profiles(&desktop.socket()).await;
-        assert!(matches!(broken, Err(DesktopError::Rejected(_))));
+        assert!(matches!(broken, Err(MimirError::Rejected(_))));
         assert_eq!(recall.state().session, recovered.session);
         assert_eq!(switcher.profiles().len(), 3);
     });
@@ -420,7 +329,7 @@ fn launcher_saves_renames_tests_and_removes_profiles() {
             ("auth-token", "local")
         );
         let denied = profiles.test_connection(bearer("wrong")).await;
-        assert!(matches!(denied, Err(DesktopError::Unauthorized { .. })));
+        assert!(matches!(denied, Err(MimirError::Unauthorized { .. })));
 
         let save = async |original: Option<&str>, name: &str, profile, activate| {
             let original = original.map(str::to_string);
@@ -437,14 +346,14 @@ fn launcher_saves_renames_tests_and_removes_profiles() {
 
         for (original, name) in [(None, "home"), (Some("vault"), "home")] {
             let taken = save(original, name, bearer(TOKEN), true).await;
-            assert!(matches!(taken, Err(DesktopError::DuplicateProfile(_))));
+            assert!(matches!(taken, Err(MimirError::DuplicateProfile(_))));
         }
         for name in ["", "my vault"] {
             let invalid = save(None, name, bearer(TOKEN), false).await;
-            assert!(matches!(invalid, Err(DesktopError::InvalidProfileName(_))));
+            assert!(matches!(invalid, Err(MimirError::InvalidProfileName(_))));
         }
         let gone = save(Some("nope"), "nope", bearer(TOKEN), false).await;
-        assert!(matches!(gone, Err(DesktopError::UnknownProfile { .. })));
+        assert!(matches!(gone, Err(MimirError::UnknownProfile { .. })));
 
         let renamed = save(Some("vault"), "safe", bearer(TOKEN), true).await;
         assert_eq!(renamed.unwrap(), SaveOutcome::Activated);
@@ -464,7 +373,7 @@ fn launcher_saves_renames_tests_and_removes_profiles() {
         assert_eq!(profiles.remove("safe".into()).await.unwrap(), "home");
         assert_eq!(recall.state().profile, "home");
         let last = profiles.remove("home".into()).await;
-        assert!(matches!(last, Err(DesktopError::LastProfile(_))));
+        assert!(matches!(last, Err(MimirError::LastProfile(_))));
         assert_eq!(profiles.profiles().len(), 1);
     });
     services.join();

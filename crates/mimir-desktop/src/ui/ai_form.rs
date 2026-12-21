@@ -8,10 +8,10 @@ use super::launcher::Launcher;
 use super::results::{banner, pill};
 use super::text_input::TextInput;
 use super::theme;
-use crate::ai::draft::{AiDraft, KeyKind};
-use crate::ai::{AiPreset, PRESETS, SavedKey, matching_preset};
-use crate::plugin_settings::{SavedClassifier, SettingsChange, validate_classifier};
-use crate::presentation::single_line;
+use mimir_cli::ai::draft::{AiDraft, KeyKind};
+use mimir_cli::ai::{AiPreset, PRESETS, SavedKey, matching_preset};
+use mimir_cli::plugin_settings::{SavedClassifier, SettingsChange, validate_classifier};
+use mimir_cli::presentation::single_line;
 
 pub const STATES: [(bool, &str); 2] = [(true, "Enabled"), (false, "Disabled")];
 pub const KEY_KINDS: [(KeyKind, &str); 3] = [

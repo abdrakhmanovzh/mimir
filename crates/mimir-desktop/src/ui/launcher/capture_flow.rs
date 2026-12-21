@@ -3,10 +3,10 @@ use gpui::{AppContext, Context, ExternalPaths};
 use super::super::capture_form::{CaptureForm, Phase};
 use super::{Launcher, Page, SAVED_FEEDBACK};
 use crate::capture::{CaptureDraft, CaptureSeed};
-use crate::error::DesktopResult;
 use crate::recall::{RecallCommand, Toast, Tone};
 use crate::route::Route;
 use crate::services::WindowCommand;
+use mimir_cli::error::MimirResult;
 
 impl Launcher {
     pub fn begin_capture(&mut self, seed: CaptureSeed, hides_window: bool, cx: &mut Context<Self>) {
@@ -75,7 +75,7 @@ impl Launcher {
     fn finish_capture(
         &mut self,
         serial: u64,
-        outcome: &DesktopResult<()>,
+        outcome: &MimirResult<()>,
         cx: &mut Context<Self>,
     ) -> bool {
         let is_current = self.page_serial == serial;

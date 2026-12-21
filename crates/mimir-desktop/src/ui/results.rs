@@ -14,8 +14,8 @@ use super::launcher::Launcher;
 use super::masonry::{self, CardKind};
 use super::scrollbar;
 use super::theme;
-use crate::presentation::{self, Tag};
 use crate::recall::{ConnectionStatus, RecallState};
+use mimir_cli::presentation::{self, Tag};
 
 const CARD_RADIUS: f32 = 8.;
 const GLYPH_SIZE: f32 = 14.;

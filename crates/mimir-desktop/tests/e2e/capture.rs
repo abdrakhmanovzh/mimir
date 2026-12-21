@@ -2,15 +2,15 @@ use std::fs;
 use std::path::PathBuf;
 
 use image::ImageFormat;
+use mimir_cli::capture::MAX_UPLOAD_BYTES;
 use mimir_client_sdk::{BlobResponse, Bytes};
-use mimir_desktop::capture::{CaptureDraft, MAX_UPLOAD_BYTES};
+use mimir_desktop::capture::CaptureDraft;
 use mimir_desktop::recall::RecallHandle;
 use mimir_platform::{ClipboardContent, PlatformError};
 use mimir_protocol::ItemDetail;
+use mimir_testkit::{LiveServer, encoded_image};
 
-use crate::common::{
-    FakeClipboard, FakeScreenshot, LiveServer, encoded_image, start_recall, wait_for,
-};
+use crate::common::{FakeClipboard, FakeScreenshot, start_recall, wait_for};
 
 async fn save(server: &LiveServer, recall: &RecallHandle, draft: CaptureDraft) -> ItemDetail {
     let capture = draft.into_capture(" why it matters ", "#Rust, gpui rust");

@@ -9,12 +9,12 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::capture::CaptureSeed;
-use crate::error::DesktopResult;
 use crate::plugins::ClientPlugins;
-use crate::presentation::headline;
 use crate::recall::RecallCommand;
 use crate::route::{Route, SettingsSection};
 use crate::services::WindowCommand;
+use mimir_cli::error::MimirResult;
+use mimir_cli::presentation::headline;
 
 const COMMAND_PREFIX: char = '>';
 
@@ -149,7 +149,7 @@ impl PaletteState {
     }
 }
 
-type Reply = oneshot::Sender<DesktopResult<CommandEffect>>;
+type Reply = oneshot::Sender<MimirResult<CommandEffect>>;
 
 #[derive(Debug)]
 enum Message {
@@ -194,7 +194,7 @@ impl PaletteHandle {
         self.post(Message::Select(id));
     }
 
-    pub fn run(&self) -> impl Future<Output = Option<DesktopResult<CommandEffect>>> + Send + use<> {
+    pub fn run(&self) -> impl Future<Output = Option<MimirResult<CommandEffect>>> + Send + use<> {
         let (reply, outcome) = oneshot::channel();
         self.post(Message::Run(reply));
         async move { outcome.await.ok() }
@@ -403,7 +403,7 @@ async fn evaluated(evaluation: &mut Option<JoinHandle<Vec<PluginCommand>>>) -> V
     })
 }
 
-async fn perform(action: PaletteAction, clipboard: &dyn Clipboard) -> DesktopResult<CommandEffect> {
+async fn perform(action: PaletteAction, clipboard: &dyn Clipboard) -> MimirResult<CommandEffect> {
     Ok(match action {
         PaletteAction::Window(command) => CommandEffect::Window(command),
         PaletteAction::Recall(command) => CommandEffect::Recall(command),

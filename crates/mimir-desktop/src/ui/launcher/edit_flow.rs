@@ -8,10 +8,10 @@ use mimir_protocol::BlobSummary;
 use super::super::inspector::ItemUpdate;
 use super::super::text_input::TextInput;
 use super::Launcher;
-use crate::capture::parse_tags;
-use crate::error::{DesktopError, DesktopResult};
 use crate::files::{file_name, opened_path};
 use crate::recall::{Toast, Tone};
+use mimir_cli::capture::parse_tags;
+use mimir_cli::error::{MimirError, MimirResult};
 
 impl Launcher {
     pub(super) fn watch_fields(
@@ -114,7 +114,7 @@ impl Launcher {
         .detach();
     }
 
-    fn finish_save(&mut self, item_id: &str, outcome: DesktopResult<()>, cx: &mut Context<Self>) {
+    fn finish_save(&mut self, item_id: &str, outcome: MimirResult<()>, cx: &mut Context<Self>) {
         self.unfinished_saves.send_modify(|count| *count -= 1);
         if let Err(err) = outcome {
             self.inspector.keep_unsaved(item_id);
@@ -141,7 +141,7 @@ impl Launcher {
                     .save_blob(blob.item_id, blob.id, path.clone())
                     .await?;
                 cx.background_spawn(async move { open_file(&path) }).await?;
-                Ok::<_, DesktopError>(())
+                Ok::<_, MimirError>(())
             };
             let opened = opened.await;
             let shown = this.update(cx, |this, cx| {

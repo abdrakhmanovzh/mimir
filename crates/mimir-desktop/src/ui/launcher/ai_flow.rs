@@ -4,11 +4,11 @@ use mimir_protocol::PluginInfo;
 use super::super::ai_form::{AiChoice, AiForm};
 use super::super::text_input::InputEvent;
 use super::{Launcher, Page, Pending};
-use crate::error::DesktopResult;
-use crate::plugin_settings::{
+use crate::recall::{Toast, Tone};
+use mimir_cli::error::MimirResult;
+use mimir_cli::plugin_settings::{
     CLASSIFIER_PLUGIN, SavedClassifier, classifier_request, classifier_settings,
 };
-use crate::recall::{Toast, Tone};
 
 impl Launcher {
     pub(super) fn open_ai_form(&mut self, cx: &mut Context<Self>) {
@@ -75,7 +75,7 @@ impl Launcher {
     fn finish_ai_save(
         &mut self,
         serial: u64,
-        updated: DesktopResult<PluginInfo>,
+        updated: MimirResult<PluginInfo>,
         cx: &mut Context<Self>,
     ) {
         let is_current = self.page_serial == serial;

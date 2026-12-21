@@ -1,22 +1,20 @@
 use std::net::SocketAddr;
 use std::path::Path;
-use std::time::Duration;
 
+use mimir_cli::ai::commands::run_ai_command;
+use mimir_cli::cli::{Invocation, parse_args};
+use mimir_cli::error::MimirError;
+use mimir_cli::instance::reload_profiles;
+use mimir_cli::profile::ProfileStore;
 use mimir_client_sdk::MimirClient;
-use mimir_desktop::ai::commands::run_ai_command;
-use mimir_desktop::cli::{Invocation, parse_args};
-use mimir_desktop::error::DesktopError;
-use mimir_desktop::instance::reload_profiles;
-use mimir_desktop::profile::ProfileStore;
 use mimir_desktop::recall::{ConnectionStatus, RecallHandle};
 use mimir_desktop::services::{ProfileSwitcher, SwitchOutcome};
 use mimir_platform::{load_ai_settings, save_ai_settings};
 use mimir_protocol::PluginInfo;
-use mimir_server::ServerConfig;
+use mimir_testkit::{LiveServer, MANAGED_SERVER};
 use serde_json::json;
-use tokio::signal::unix::{SignalKind, signal};
 
-use crate::common::{LiveServer, ServerSetup, idle_devices, launch, wait_for};
+use crate::common::{idle_devices, launch, wait_for};
 
 const API_KEY: &str = "sk-secret";
 const CLASSIFIER: &str = "classifier-system1";
@@ -69,7 +67,7 @@ fn write_configs(dir: &Path, server_config: &Path, bind: SocketAddr, foreign_url
             bind = "{bind}"
             data_dir = "{dir}"
             config_path = "{config}"
-            server_bin = "{fixtures}/managed-server.sh"
+            server_bin = "{MANAGED_SERVER}"
             [profiles.attached]
             mode = "local_managed"
             bind = "{foreign_addr}"
@@ -80,7 +78,6 @@ fn write_configs(dir: &Path, server_config: &Path, bind: SocketAddr, foreign_url
             "#,
             dir = dir.display(),
             config = server_config.display(),
-            fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures"),
         ),
     )
     .unwrap();
@@ -103,7 +100,7 @@ async fn enable_on_remote_profiles(
         assert!(
             matches!(
                 (&restarted, is_attached),
-                (Err(DesktopError::UnmanagedServer), true) | (Ok(false), false)
+                (Err(MimirError::UnmanagedServer), true) | (Ok(false), false)
             ),
             "{profile}: {restarted:?}"
         );
@@ -207,33 +204,4 @@ fn ai_settings_apply_live_to_local_and_remote_servers_without_showing_the_key() 
         enable_on_remote_profiles(dir.path(), &recall, &switcher, &foreign).await;
     });
     launched.services.join();
-}
-
-#[tokio::test]
-#[ignore = "helper process launched by fixtures/managed-server.sh"]
-async fn managed_server_process() {
-    let (Ok(bind), Ok(config_path), Ok(data_dir)) = (
-        std::env::var("MIMIR_TEST_SERVER_BIND"),
-        std::env::var("MIMIR_TEST_SERVER_CONFIG"),
-        std::env::var("MIMIR_TEST_SERVER_DATA"),
-    ) else {
-        return;
-    };
-    let mut terminate = signal(SignalKind::terminate()).unwrap();
-    let config = ServerConfig::load_from_path(Path::new(&config_path)).unwrap();
-    let _server = LiveServer::serve(ServerSetup {
-        bind,
-        enabled: config.effective_enabled_plugins(),
-        auth_plugin: config.auth.plugin,
-        plugin_configs: config.plugins.config,
-        data_dir: Some(data_dir.into()),
-        runs_jobs: true,
-        token: None,
-        config_path: Some(config_path.into()),
-    })
-    .await;
-    tokio::select! {
-        _ = terminate.recv() => {}
-        () = tokio::time::sleep(Duration::from_secs(60)) => {}
-    }
 }

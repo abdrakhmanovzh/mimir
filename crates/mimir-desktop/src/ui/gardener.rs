@@ -8,10 +8,10 @@ use super::launcher::Launcher;
 use super::results::{banner, pill};
 use super::scrollbar;
 use super::theme;
-use crate::garden::{
+use mimir_cli::garden::{
     GardenProposal, GardenSelection, NOTHING_TO_SUGGEST, ProposedTag, Suggestion, counted,
 };
-use crate::presentation::single_line;
+use mimir_cli::presentation::single_line;
 
 mod settings;
 

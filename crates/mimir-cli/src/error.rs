@@ -6,7 +6,7 @@ use mimir_platform::PlatformError;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
-pub enum DesktopError {
+pub enum MimirError {
     #[error(transparent)]
     Platform(#[from] PlatformError),
     #[error(transparent)]
@@ -47,8 +47,6 @@ pub enum DesktopError {
     Json(#[from] serde_json::Error),
     #[error("{0}")]
     Capture(String),
-    #[error("{0} cannot be copied as a PNG image")]
-    UnsupportedImage(String),
     #[error("failed to write {}: {source}", path.display())]
     WriteFile {
         path: PathBuf,
@@ -59,8 +57,16 @@ pub enum DesktopError {
     Interrupted,
     #[error("failed to start the async runtime: {0}")]
     Runtime(#[source] io::Error),
-    #[error("failed to open the launcher window: {0}")]
-    Window(String),
+    #[error(
+        "mimir-desktop is not installed; install it to use the desktop launcher, or use the CLI (e.g. `mimir item list`, `mimir mcp`)"
+    )]
+    DesktopMissing,
+    #[error("failed to start {}: {source}", path.display())]
+    DesktopLaunch {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
 }
 
-pub type DesktopResult<T> = Result<T, DesktopError>;
+pub type MimirResult<T> = Result<T, MimirError>;

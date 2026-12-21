@@ -8,9 +8,9 @@ use super::icons::{self, icon};
 use super::launcher::Launcher;
 use super::scrollbar;
 use super::theme;
-use crate::filters::{has_any_topic, has_topic};
 use crate::recall::RecallState;
 use crate::route::{Route, SettingsSection};
+use mimir_cli::filters::{has_any_topic, has_topic};
 
 pub const WIDTH: f32 = 200.;
 const ROW_HEIGHT: f32 = 30.;

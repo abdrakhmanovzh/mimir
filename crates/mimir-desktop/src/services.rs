@@ -9,10 +9,10 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::capture::CaptureDraft;
-use crate::error::{DesktopError, DesktopResult};
 use crate::palette::PaletteDriver;
-use crate::profile::ProfileStore;
 use crate::recall::{RecallDriver, RecallHandle};
+use mimir_cli::error::{MimirError, MimirResult};
+use mimir_cli::profile::ProfileStore;
 
 mod instant;
 mod session;
@@ -88,7 +88,7 @@ pub struct CaptureSources {
 
 impl CaptureSources {
     #[must_use]
-    pub fn stage_clipboard(&self) -> JoinHandle<DesktopResult<Option<CaptureDraft>>> {
+    pub fn stage_clipboard(&self) -> JoinHandle<MimirResult<Option<CaptureDraft>>> {
         let clipboard = Arc::clone(&self.devices.clipboard);
         self.runtime.spawn(async move {
             CaptureDraft::from_clipboard(clipboard.as_ref())
@@ -98,7 +98,7 @@ impl CaptureSources {
     }
 
     #[must_use]
-    pub fn stage_screenshot(&self) -> JoinHandle<DesktopResult<Option<CaptureDraft>>> {
+    pub fn stage_screenshot(&self) -> JoinHandle<MimirResult<Option<CaptureDraft>>> {
         let screenshots = Arc::clone(&self.devices.screenshots);
         self.runtime
             .spawn(async move { CaptureDraft::from_screenshot(screenshots.as_ref()).await })
@@ -142,7 +142,7 @@ impl Services {
         palette: PaletteDriver,
         window: WindowRequests,
         devices: CaptureDevices,
-    ) -> DesktopResult<Self> {
+    ) -> MimirResult<Self> {
         Self::start_with_tray(socket, profiles, recall, palette, window, devices, true)
     }
 
@@ -153,7 +153,7 @@ impl Services {
         palette: PaletteDriver,
         window: WindowRequests,
         devices: CaptureDevices,
-    ) -> DesktopResult<Self> {
+    ) -> MimirResult<Self> {
         Self::start_with_tray(socket, profiles, recall, palette, window, devices, false)
     }
 
@@ -165,14 +165,14 @@ impl Services {
         window: WindowRequests,
         devices: CaptureDevices,
         enable_tray: bool,
-    ) -> DesktopResult<Self> {
+    ) -> MimirResult<Self> {
         profiles.require(profiles.active())?;
         let target = profiles.resolve(profiles.active());
         let runtime = Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
-            .map_err(DesktopError::Runtime)?;
+            .map_err(MimirError::Runtime)?;
         let ipc = runtime.block_on(IpcServer::bind(socket))?;
 
         recall.reset(profiles.active());
