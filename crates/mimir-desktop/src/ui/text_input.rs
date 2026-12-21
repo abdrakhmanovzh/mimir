@@ -1,13 +1,14 @@
 use std::ops::Range;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::{
-    App, AvailableSpace, Bounds, ClipboardEntry, Context, CursorStyle, Element, ElementId,
-    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
-    GlobalElementId, ImageFormat, InspectorElementId, KeyBinding, LayoutId, MouseButton,
-    MouseDownEvent, Pixels, Point, Rgba, SharedString, Style, TextAlign, TextRun, TextStyle,
-    UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, point, prelude::*, px,
-    relative, rgb, rgba, size,
+    App, AvailableSpace, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, Div, Element,
+    ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
+    Focusable, GlobalElementId, ImageFormat, InspectorElementId, KeyBinding, LayoutId, MouseButton,
+    MouseDownEvent, MouseMoveEvent, Pixels, Point, Rgba, SharedString, Style, Task, TextAlign,
+    TextRun, TextStyle, UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill,
+    point, prelude::*, px, relative, rgb, rgba, size,
 };
 
 use super::text_buffer::TextBuffer;
@@ -15,11 +16,15 @@ use super::theme;
 
 const KEY_CONTEXT: &str = "TextInput";
 const EMPTY_KEY_CONTEXT: &str = "TextInput empty";
+const SELECTED_KEY_CONTEXT: &str = "TextInput has_selection";
 const MULTILINE_KEY_CONTEXT: &str = "TextInput multiline";
 const MULTILINE_EMPTY_KEY_CONTEXT: &str = "TextInput multiline empty";
+const MULTILINE_SELECTED_KEY_CONTEXT: &str = "TextInput multiline has_selection";
 const HAS_TEXT_CONTEXT: &str = "TextInput && !empty";
+const HAS_SELECTION_CONTEXT: &str = "TextInput && has_selection";
 const CURSOR_WIDTH: Pixels = px(1.5);
 const CURSOR_INSET: Pixels = px(2.);
+const BLINK_INTERVAL: Duration = Duration::from_millis(530);
 const SELECTION_COLOR: u32 = 0xd4a2_544d;
 const MASK: &str = "•";
 
@@ -27,9 +32,12 @@ actions!(
     text_input,
     [
         Backspace,
+        Copy,
+        Cut,
         Delete,
         DeleteToStart,
         DeleteWord,
+        DeleteWordForward,
         End,
         Home,
         InsertNewline,
@@ -37,29 +45,58 @@ actions!(
         MoveDown,
         MoveUp,
         Paste,
+        Redo,
         Right,
         SelectAll,
+        SelectDown,
+        SelectEnd,
+        SelectHome,
+        SelectLeft,
+        SelectRight,
+        SelectUp,
+        SelectWordLeft,
+        SelectWordRight,
+        Undo,
+        WordLeft,
+        WordRight,
     ]
 );
 
-pub fn key_bindings() -> [KeyBinding; 13] {
+pub fn key_bindings() -> [KeyBinding; 29] {
     let context = Some(KEY_CONTEXT);
     let has_text = Some(HAS_TEXT_CONTEXT);
+    let has_selection = Some(HAS_SELECTION_CONTEXT);
     let multiline = Some("multiline");
     [
         KeyBinding::new("backspace", Backspace, context),
+        KeyBinding::new("ctrl-c", Copy, has_selection),
+        KeyBinding::new("ctrl-x", Cut, has_selection),
         KeyBinding::new("delete", Delete, context),
         KeyBinding::new("ctrl-u", DeleteToStart, context),
         KeyBinding::new("ctrl-backspace", DeleteWord, context),
+        KeyBinding::new("ctrl-delete", DeleteWordForward, context),
         KeyBinding::new("end", End, context),
         KeyBinding::new("home", Home, context),
         KeyBinding::new("left", Left, has_text),
+        KeyBinding::new("ctrl-left", WordLeft, has_text),
         KeyBinding::new("ctrl-v", Paste, context),
         KeyBinding::new("right", Right, has_text),
+        KeyBinding::new("ctrl-right", WordRight, has_text),
         KeyBinding::new("ctrl-a", SelectAll, context),
+        KeyBinding::new("shift-left", SelectLeft, has_text),
+        KeyBinding::new("shift-right", SelectRight, has_text),
+        KeyBinding::new("ctrl-shift-left", SelectWordLeft, has_text),
+        KeyBinding::new("ctrl-shift-right", SelectWordRight, has_text),
+        KeyBinding::new("shift-home", SelectHome, has_text),
+        KeyBinding::new("shift-end", SelectEnd, has_text),
+        KeyBinding::new("ctrl-z", Undo, context),
+        KeyBinding::new("ctrl-shift-z", Redo, context),
+        KeyBinding::new("ctrl-y", Redo, context),
         KeyBinding::new("shift-enter", InsertNewline, multiline),
         KeyBinding::new("down", MoveDown, multiline),
         KeyBinding::new("up", MoveUp, multiline),
+        KeyBinding::new("shift-down", SelectDown, multiline),
+        KeyBinding::new("shift-up", SelectUp, multiline),
     ]
 }
 
@@ -69,14 +106,31 @@ pub enum InputEvent {
     ImagePasted,
 }
 
+enum Caret {
+    Idle,
+    Blinking { visible: bool, _task: Task<()> },
+}
+
+impl Caret {
+    const fn is_active(&self) -> bool {
+        matches!(self, Self::Blinking { .. })
+    }
+
+    const fn is_visible(&self) -> bool {
+        matches!(self, Self::Blinking { visible: true, .. })
+    }
+}
+
 pub struct TextInput {
     focus: FocusHandle,
     placeholder: SharedString,
     rows: u8,
     max_rows: u8,
     is_masked: bool,
+    is_selecting: bool,
     buffer: TextBuffer,
     layout: Option<Rc<TextLayout>>,
+    caret: Caret,
 }
 
 struct TextLayout {
@@ -160,8 +214,10 @@ impl TextInput {
             rows: 1,
             max_rows: 1,
             is_masked: false,
+            is_selecting: false,
             buffer: TextBuffer::new(text, false),
             layout: None,
+            caret: Caret::Idle,
         }
     }
 
@@ -188,8 +244,10 @@ impl TextInput {
             rows,
             max_rows: rows,
             is_masked: false,
+            is_selecting: false,
             buffer,
             layout: None,
+            caret: Caret::Idle,
         }
     }
 
@@ -256,7 +314,53 @@ impl TextInput {
             window.notify_text_input_changed(&self.focus);
             cx.emit(InputEvent::Edited(self.buffer.text().to_string()));
         }
+        if self.focus.is_focused(window) {
+            self.reset_blink(cx);
+        }
         cx.notify();
+    }
+
+    fn reset_blink(&mut self, cx: &mut Context<Self>) {
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(BLINK_INTERVAL).await;
+                let alive = this.update(cx, |this, cx| {
+                    if let Caret::Blinking { visible, .. } = &mut this.caret {
+                        *visible = !*visible;
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+        self.caret = Caret::Blinking {
+            visible: true,
+            _task: task,
+        };
+    }
+
+    fn stop_blink(&mut self) {
+        self.caret = Caret::Idle;
+    }
+
+    fn copy(&self, cx: &mut Context<Self>) {
+        if self.is_masked {
+            return;
+        }
+        let selected = self.buffer.selected_text();
+        if !selected.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(selected.to_string()));
+        }
+    }
+
+    fn cut(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.is_masked || self.buffer.selection().is_empty() {
+            return;
+        }
+        self.copy(cx);
+        self.edit(window, cx, |buffer| buffer.insert(None, ""));
     }
 
     fn paste(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -270,10 +374,16 @@ impl TextInput {
         }
     }
 
-    fn move_rows(&mut self, rows: f32, window: &Window, cx: &mut Context<Self>) {
+    fn move_rows(&mut self, rows: f32, extend: bool, window: &Window, cx: &mut Context<Self>) {
         if let Some(layout) = self.layout.as_ref().filter(|_| !self.is_empty()) {
             let offset = layout.row_below(self.buffer.cursor(), rows);
-            self.edit(window, cx, |buffer| buffer.move_to(offset));
+            self.edit(window, cx, |buffer| {
+                if extend {
+                    buffer.select_to(offset);
+                } else {
+                    buffer.move_to(offset);
+                }
+            });
         }
     }
 
@@ -284,8 +394,45 @@ impl TextInput {
         cx: &mut Context<Self>,
     ) {
         let offset = self.offset_at(event.position).unwrap_or_default();
-        self.edit(window, cx, |buffer| buffer.move_to(offset));
+        self.is_selecting = true;
+        self.edit(window, cx, |buffer| match event.click_count {
+            3 => buffer.select_line_at(offset),
+            2 => buffer.select_word_at(offset),
+            _ if event.modifiers.shift => buffer.select_to(offset),
+            _ => buffer.move_to(offset),
+        });
         window.focus(&self.focus, cx);
+    }
+
+    fn drag_selection(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_selecting {
+            return;
+        }
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.is_selecting = false;
+            return;
+        }
+        let offset = self.offset_at(event.position).unwrap_or_default();
+        if offset != self.buffer.cursor() {
+            self.edit(window, cx, |buffer| buffer.select_to(offset));
+        }
+    }
+
+    fn key_context(&self) -> &'static str {
+        let has_selection = !self.buffer.selection().is_empty();
+        match (self.buffer.is_multiline(), self.is_empty(), has_selection) {
+            (true, true, _) => MULTILINE_EMPTY_KEY_CONTEXT,
+            (true, false, true) => MULTILINE_SELECTED_KEY_CONTEXT,
+            (true, false, false) => MULTILINE_KEY_CONTEXT,
+            (false, true, _) => EMPTY_KEY_CONTEXT,
+            (false, false, true) => SELECTED_KEY_CONTEXT,
+            (false, false, false) => KEY_CONTEXT,
+        }
     }
 
     fn offset_at(&self, position: Point<Pixels>) -> Option<usize> {
@@ -463,56 +610,116 @@ impl EntityInputHandler for TextInput {
     }
 }
 
+impl TextInput {
+    fn bind_actions(root: Div, cx: &Context<Self>) -> Div {
+        root.on_action(cx.listener(|this, _: &Backspace, window, cx| {
+            this.edit(window, cx, TextBuffer::backspace);
+        }))
+        .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy(cx)))
+        .on_action(cx.listener(|this, _: &Cut, window, cx| this.cut(window, cx)))
+        .on_action(cx.listener(|this, _: &Delete, window, cx| {
+            this.edit(window, cx, TextBuffer::delete);
+        }))
+        .on_action(cx.listener(|this, _: &DeleteToStart, window, cx| {
+            this.edit(window, cx, TextBuffer::delete_to_start);
+        }))
+        .on_action(cx.listener(|this, _: &DeleteWord, window, cx| {
+            this.edit(window, cx, TextBuffer::delete_word);
+        }))
+        .on_action(cx.listener(|this, _: &DeleteWordForward, window, cx| {
+            this.edit(window, cx, TextBuffer::delete_word_forward);
+        }))
+        .on_action(cx.listener(|this, _: &End, window, cx| {
+            this.edit(window, cx, TextBuffer::end);
+        }))
+        .on_action(cx.listener(|this, _: &Home, window, cx| {
+            this.edit(window, cx, TextBuffer::home);
+        }))
+        .on_action(cx.listener(|this, _: &InsertNewline, window, cx| {
+            this.insert_newline(window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &MoveDown, window, cx| {
+            this.move_rows(1., false, window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &MoveUp, window, cx| {
+            this.move_rows(-1., false, window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &SelectDown, window, cx| {
+            this.move_rows(1., true, window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &SelectUp, window, cx| {
+            this.move_rows(-1., true, window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &Left, window, cx| {
+            this.edit(window, cx, TextBuffer::left);
+        }))
+        .on_action(cx.listener(|this, _: &Right, window, cx| {
+            this.edit(window, cx, TextBuffer::right);
+        }))
+        .on_action(cx.listener(|this, _: &WordLeft, window, cx| {
+            this.edit(window, cx, TextBuffer::word_left);
+        }))
+        .on_action(cx.listener(|this, _: &WordRight, window, cx| {
+            this.edit(window, cx, TextBuffer::word_right);
+        }))
+        .on_action(cx.listener(|this, _: &SelectLeft, window, cx| {
+            this.edit(window, cx, TextBuffer::select_left);
+        }))
+        .on_action(cx.listener(|this, _: &SelectRight, window, cx| {
+            this.edit(window, cx, TextBuffer::select_right);
+        }))
+        .on_action(cx.listener(|this, _: &SelectWordLeft, window, cx| {
+            this.edit(window, cx, TextBuffer::select_word_left);
+        }))
+        .on_action(cx.listener(|this, _: &SelectWordRight, window, cx| {
+            this.edit(window, cx, TextBuffer::select_word_right);
+        }))
+        .on_action(cx.listener(|this, _: &SelectHome, window, cx| {
+            this.edit(window, cx, TextBuffer::select_home);
+        }))
+        .on_action(cx.listener(|this, _: &SelectEnd, window, cx| {
+            this.edit(window, cx, TextBuffer::select_end);
+        }))
+        .on_action(cx.listener(|this, _: &Paste, window, cx| this.paste(window, cx)))
+        .on_action(cx.listener(|this, _: &SelectAll, window, cx| {
+            this.select_all(window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &Undo, window, cx| {
+            this.edit(window, cx, |buffer| {
+                let _ = buffer.undo();
+            });
+        }))
+        .on_action(cx.listener(|this, _: &Redo, window, cx| {
+            this.edit(window, cx, |buffer| {
+                let _ = buffer.redo();
+            });
+        }))
+    }
+}
+
 impl Render for TextInput {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let context = match (self.buffer.is_multiline(), self.is_empty()) {
-            (true, true) => MULTILINE_EMPTY_KEY_CONTEXT,
-            (true, false) => MULTILINE_KEY_CONTEXT,
-            (false, true) => EMPTY_KEY_CONTEXT,
-            (false, false) => KEY_CONTEXT,
-        };
-        div()
-            .key_context(context)
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_focused = self.focus.is_focused(window);
+        if is_focused && !self.caret.is_active() {
+            self.reset_blink(cx);
+        } else if !is_focused && self.caret.is_active() {
+            self.is_selecting = false;
+            self.stop_blink();
+        }
+        Self::bind_actions(div(), cx)
+            .key_context(self.key_context())
             .track_focus(&self.focus)
             .cursor(CursorStyle::IBeam)
-            .on_action(cx.listener(|this, _: &Backspace, window, cx| {
-                this.edit(window, cx, TextBuffer::backspace);
-            }))
-            .on_action(cx.listener(|this, _: &Delete, window, cx| {
-                this.edit(window, cx, TextBuffer::delete);
-            }))
-            .on_action(cx.listener(|this, _: &DeleteToStart, window, cx| {
-                this.edit(window, cx, TextBuffer::delete_to_start);
-            }))
-            .on_action(cx.listener(|this, _: &DeleteWord, window, cx| {
-                this.edit(window, cx, TextBuffer::delete_word);
-            }))
-            .on_action(cx.listener(|this, _: &End, window, cx| {
-                this.edit(window, cx, TextBuffer::end);
-            }))
-            .on_action(cx.listener(|this, _: &Home, window, cx| {
-                this.edit(window, cx, TextBuffer::home);
-            }))
-            .on_action(cx.listener(|this, _: &InsertNewline, window, cx| {
-                this.insert_newline(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &MoveDown, window, cx| {
-                this.move_rows(1., window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &MoveUp, window, cx| {
-                this.move_rows(-1., window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &Left, window, cx| {
-                this.edit(window, cx, TextBuffer::left);
-            }))
-            .on_action(cx.listener(|this, _: &Paste, window, cx| this.paste(window, cx)))
-            .on_action(cx.listener(|this, _: &Right, window, cx| {
-                this.edit(window, cx, TextBuffer::right);
-            }))
-            .on_action(cx.listener(|this, _: &SelectAll, window, cx| {
-                this.select_all(window, cx);
-            }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::place_cursor))
+            .on_mouse_move(cx.listener(Self::drag_selection))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.is_selecting = false),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.is_selecting = false),
+            )
             .w_full()
             .py(px(4.))
             .child(InputText { input: cx.entity() })
@@ -630,10 +837,12 @@ impl Element for InputText {
 
         let selection = input.shown_range(buffer.selection());
         let (highlights, highlight_color) = if selection.is_empty() {
-            let caret_height = (line_height - CURSOR_INSET * 2.).max(px(10.));
-            let caret_origin = layout.origin + cursor + point(px(0.), CURSOR_INSET);
-            let caret = Bounds::new(caret_origin, size(CURSOR_WIDTH, caret_height));
-            (vec![caret], rgb(theme::ACCENT))
+            let caret = input.caret.is_visible().then(|| {
+                let caret_height = (line_height - CURSOR_INSET * 2.).max(px(10.));
+                let caret_origin = layout.origin + cursor + point(px(0.), CURSOR_INSET);
+                Bounds::new(caret_origin, size(CURSOR_WIDTH, caret_height))
+            });
+            (caret.into_iter().collect(), rgb(theme::TEXT))
         } else {
             (
                 layout.selected_rows(&selection, bounds.size.width),
