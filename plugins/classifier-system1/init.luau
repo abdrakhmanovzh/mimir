@@ -8,6 +8,16 @@ local MAX_ERROR_CHARS = 300
 local REDACTED = "[redacted]"
 
 local VISUAL_KINDS = { image = true, screenshot = true }
+local NON_WEB_KINDS = { screenshot = true, image = true, file = true, note = true }
+local DIRECT_MEDIA_KINDS = {
+	image = true,
+	screenshot = true,
+	file = true,
+	pdf = true,
+	video = true,
+	audio = true,
+	code = true,
+}
 
 local IMAGE_FORMATS = {
 	["image/png"] = "png",
@@ -19,13 +29,13 @@ local IMAGE_FORMATS = {
 local IMAGE_REJECTIONS = { [400] = true, [415] = true, [422] = true }
 
 local KIND_DESCRIPTIONS = {
-	article = "A written piece to read, such as a blog post, news story, essay or paper",
+	article = "A long-form written piece to read, such as a blog post, essay, news story, or paper (not a product landing page or homepage)",
 	snippet = "A short fragment of source code, a command, configuration or terminal output",
 	note = "A thought, reminder or plain text written by the person who saved it",
 	image = "A photo, illustration, diagram or other picture that is not a screen capture",
 	screenshot = "A capture of a computer or phone screen showing an app, website or terminal",
 	file = "A document, archive, recording or other file kept for its contents",
-	bookmark = "A link to a website, product, tool or service to come back to",
+	bookmark = "A website, product landing page, tool, social post, gallery, or service saved to open later",
 	reference = "Documentation, a specification, a manual or other material to look things up in",
 }
 
@@ -303,11 +313,40 @@ local function manual_collections(collections)
 	return manual
 end
 
-local function build_questions(tags, collections)
+local function has_original_blob(blobs)
+	for _, blob in blobs do
+		if blob.role ~= "preview" then
+			return true
+		end
+	end
+	return false
+end
+
+local function is_webpage_url(ctx)
+	return non_empty(ctx.item.source_url) ~= nil
+		and not has_original_blob(ctx.blobs)
+		and not DIRECT_MEDIA_KINDS[ctx.item.resolved_kind]
+end
+
+local function taxonomy_for(ctx)
+	local all = unique_labels(mimir.config.taxonomy)
+	if not is_webpage_url(ctx) then
+		return all
+	end
+	local filtered = {}
+	for _, kind in all do
+		if not NON_WEB_KINDS[kind] then
+			table.insert(filtered, kind)
+		end
+	end
+	return if #filtered > 0 then filtered else all
+end
+
+local function build_questions(ctx, tags, collections)
 	local questions = {
 		detected_kind = choice_question(
 			"What kind of item is this?",
-			unique_labels(mimir.config.taxonomy),
+			taxonomy_for(ctx),
 			KIND_DESCRIPTIONS,
 			"kind"
 		),
@@ -598,7 +637,7 @@ return {
 
 		local tags = unique_labels(mimir.config.tags)
 		local collections = manual_collections(ctx.collections)
-		local questions = build_questions(tags, collections)
+		local questions = build_questions(ctx, tags, collections)
 		if next(questions) == nil then
 			return nil
 		end

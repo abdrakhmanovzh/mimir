@@ -398,7 +398,7 @@ fn trim_leading_blank_lines(mut text: &str) -> &str {
 }
 
 fn is_ignored(element: &Element) -> bool {
-    is_boilerplate(element.name()) || is_hidden(element)
+    is_boilerplate(element.name()) || is_hidden(element) || is_boilerplate_role(element)
 }
 
 fn is_hidden(element: &Element) -> bool {
@@ -406,6 +406,15 @@ fn is_hidden(element: &Element) -> bool {
         || element
             .attr("aria-hidden")
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
+}
+
+fn is_boilerplate_role(element: &Element) -> bool {
+    element.attr("role").is_some_and(|role| {
+        matches!(
+            role.trim().to_ascii_lowercase().as_str(),
+            "navigation" | "banner" | "contentinfo" | "complementary" | "dialog" | "search"
+        )
+    })
 }
 
 fn is_boilerplate(name: &str) -> bool {
@@ -421,12 +430,18 @@ fn is_boilerplate(name: &str) -> bool {
             | "footer"
             | "aside"
             | "head"
+            | "iframe"
+            | "canvas"
+            | "dialog"
+            | "menu"
+            | "form"
     )
 }
 
 fn gap_around(name: &str) -> Gap {
     match name {
-        "td" | "th" => Gap::Space,
+        "td" | "th" | "button" | "label" | "caption" | "legend" | "input" | "select"
+        | "textarea" => Gap::Space,
         "br" | "li" | "tr" | "dt" | "dd" | "option" => Gap::Line,
         "address" | "article" | "aside" | "blockquote" | "body" | "details" | "dialog" | "div"
         | "dl" | "fieldset" | "figcaption" | "figure" | "footer" | "form" | "h1" | "h2" | "h3"
@@ -522,6 +537,11 @@ mod tests {
             (
                 "<body><pre><div>first line</div><div>second line</div></pre><pre>  \n </pre></body>",
                 "first line\nsecond line",
+            ),
+            (
+                "<body><div role=\"navigation\">Menu</div><form><p>Subscribe</p></form>\
+                 <main><p><span>Figma</span><button>Heavy</button></p></main></body>",
+                "Figma Heavy",
             ),
         ];
         for (html, expected) in cases {

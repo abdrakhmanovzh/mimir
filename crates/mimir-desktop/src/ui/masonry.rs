@@ -25,6 +25,14 @@ const META_LINE: f32 = 16.;
 const ROW_LINE: f32 = 18.;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CardKind {
     Image,
     Cover,
@@ -137,6 +145,7 @@ pub fn estimate_height(item: &ItemSummary, col_width: f32) -> f32 {
     let kind = CardKind::of(item);
     let text_width = col_width - CARD_INSET * 2.;
     let has_tags = !item.resolved_tags.is_empty() || !item.user_tags.is_empty();
+    let has_footer = has_tags || presentation::status_label(item.status).is_some();
     let tag_row = if has_tags { 4. + ROW_LINE } else { 0. };
     let title_lines = |text: &str| wrapped_lines(text, text_width, SANS_CHAR_WIDTH, TITLE_LINES);
     match kind {
@@ -149,14 +158,16 @@ pub fn estimate_height(item: &ItemSummary, col_width: f32) -> f32 {
         CardKind::Note => {
             let title = note_title(item).map_or(0., |title| title_lines(title) * TITLE_LINE + 6.);
             let body = wrapped_lines(&note_body(item), text_width, SANS_CHAR_WIDTH, BODY_LINES);
-            CARD_INSET * 2. + title + body * BODY_LINE + 6. + ROW_LINE
+            let footer = if has_footer { 6. + ROW_LINE } else { 0. };
+            CARD_INSET * 2. + title + body * BODY_LINE + footer
         }
         CardKind::Snippet => {
             let body = note_body(item);
             let title = snippet_title(item, &body)
                 .map_or(0., |title| title_lines(&title) * TITLE_LINE + 6.);
             let code = wrapped_lines(&body, text_width, MONO_CHAR_WIDTH, BODY_LINES);
-            CARD_INSET * 2. + 2. + title + code * CODE_LINE + 6. + ROW_LINE
+            let footer = if has_footer { 6. + ROW_LINE } else { 0. };
+            CARD_INSET * 2. + 2. + title + code * CODE_LINE + footer
         }
         CardKind::Link => {
             let title = title_lines(&presentation::title(item)) * TITLE_LINE;
@@ -167,7 +178,10 @@ pub fn estimate_height(item: &ItemSummary, col_width: f32) -> f32 {
             let tags = if has_tags { 5. + ROW_LINE } else { 0. };
             CARD_INSET * 2. + title + 5. + ROW_LINE + summary + tags
         }
-        CardKind::File => CARD_INSET * 2. + TITLE_LINE + 5. + ROW_LINE,
+        CardKind::File => {
+            let footer = if has_footer { 5. + ROW_LINE } else { 0. };
+            CARD_INSET * 2. + TITLE_LINE + footer
+        }
     }
 }
 
@@ -193,6 +207,52 @@ pub fn pack_columns(
     placed
 }
 
+pub fn neighbor(
+    columns: &[Vec<usize>],
+    tops: &[f32],
+    heights: &[f32],
+    current: usize,
+    direction: Direction,
+) -> Option<usize> {
+    let (col, slot) = columns.iter().enumerate().find_map(|(col, indices)| {
+        indices
+            .iter()
+            .position(|&index| index == current)
+            .map(|slot| (col, slot))
+    })?;
+    match direction {
+        Direction::Up => slot
+            .checked_sub(1)
+            .and_then(|next| columns[col].get(next).copied()),
+        Direction::Down => columns[col].get(slot + 1).copied(),
+        Direction::Left => {
+            let target = col.checked_sub(1)?;
+            closest_vertical(
+                &columns[target],
+                tops,
+                heights,
+                center(tops, heights, current),
+            )
+        }
+        Direction::Right => {
+            let target = columns.get(col + 1)?;
+            closest_vertical(target, tops, heights, center(tops, heights, current))
+        }
+    }
+}
+
+fn center(tops: &[f32], heights: &[f32], index: usize) -> f32 {
+    tops.get(index).copied().unwrap_or(0.) + heights.get(index).copied().unwrap_or(0.) * 0.5
+}
+
+fn closest_vertical(column: &[usize], tops: &[f32], heights: &[f32], y: f32) -> Option<usize> {
+    column.iter().copied().min_by(|&a, &b| {
+        (center(tops, heights, a) - y)
+            .abs()
+            .total_cmp(&(center(tops, heights, b) - y).abs())
+    })
+}
+
 fn wrapped_lines(text: &str, width: f32, char_width: f32, max_lines: usize) -> f32 {
     let per_line = (width / char_width).max(1.);
     let lines: f32 = text
@@ -214,7 +274,7 @@ fn dimension(value: u32) -> f32 {
 mod tests {
     use mimir_protocol::{ItemStatus, ItemSummary, Visibility};
 
-    use super::{COLUMNS, GAP, image_height, pack_columns};
+    use super::{COLUMNS, Direction, GAP, image_height, neighbor, pack_columns};
 
     fn item(kind: &str, preview: Option<(u32, u32)>, has_blob: bool) -> ItemSummary {
         ItemSummary {
@@ -279,5 +339,33 @@ mod tests {
         let columns = pack_columns(&items, COLUMNS, 300., GAP);
 
         assert_eq!(columns, vec![vec![0], vec![1, 3, 5, 6], vec![2, 4]]);
+    }
+
+    #[test]
+    fn neighbor_moves_within_column_and_across_to_closest_card() {
+        let columns = vec![vec![0, 3], vec![1, 4, 5], vec![2]];
+        let tops = [0., 0., 0., 212., 112., 224.];
+        let heights = [200., 100., 300., 100., 100., 100.];
+        let cases = [
+            (0, Direction::Up, None),
+            (0, Direction::Down, Some(3)),
+            (0, Direction::Left, None),
+            (0, Direction::Right, Some(1)),
+            (3, Direction::Up, Some(0)),
+            (3, Direction::Down, None),
+            (3, Direction::Right, Some(5)),
+            (4, Direction::Left, Some(0)),
+            (4, Direction::Right, Some(2)),
+            (4, Direction::Down, Some(5)),
+            (2, Direction::Right, None),
+            (2, Direction::Left, Some(4)),
+        ];
+        for (current, direction, expected) in cases {
+            assert_eq!(
+                neighbor(&columns, &tops, &heights, current, direction),
+                expected,
+                "{current} {direction:?}"
+            );
+        }
     }
 }

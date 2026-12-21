@@ -9,6 +9,12 @@ local ARTICLE_MIN_LENGTH = 400
 
 local GENERIC_MIME = "application/octet-stream"
 
+local SOFT_BLOCK_STATUSES = {
+	[401] = true,
+	[403] = true,
+	[429] = true,
+}
+
 local HTML_MIMES = {
 	["text/html"] = true,
 	["application/xhtml+xml"] = true,
@@ -172,12 +178,13 @@ end
 local function title_from_url(url)
 	local location = string.match(url, "^[^?#]*")
 	local host, path = string.match(location, "^%a[%w+.-]*://([^/]*)(.*)$")
+	local clean_host = host and string.gsub(host, "^[Ww][Ww][Ww]%.", "")
 	local last_segment = nil
 	for segment in string.gmatch(path or "", "[^/]+") do
 		last_segment = segment
 	end
 	local filename = last_segment and first_line(to_utf8(percent_decode(last_segment)))
-	return filename or host or url
+	return filename or clean_host or url
 end
 
 local function preview_filename(source_name, format)
@@ -275,8 +282,12 @@ local function is_success(response)
 	return response.status >= 200 and response.status < 300
 end
 
+local function fetch_raw(url, timeout_ms)
+	return mimir.http.get(url, { timeout_ms = timeout_ms, max_bytes = MAX_FETCH_BYTES })
+end
+
 local function fetch(url, timeout_ms)
-	local response = mimir.http.get(url, { timeout_ms = timeout_ms, max_bytes = MAX_FETCH_BYTES })
+	local response = fetch_raw(url, timeout_ms)
 	if not is_success(response) then
 		error(`source returned HTTP {response.status}`, 0)
 	end
@@ -303,7 +314,13 @@ local function probe(url)
 			return head, nil
 		end
 	end
-	local response = fetch(url)
+	local response = fetch_raw(url)
+	if not is_success(response) then
+		if SOFT_BLOCK_STATUSES[response.status] then
+			return response, nil
+		end
+		error(`source returned HTTP {response.status}`, 0)
+	end
 	return response, response.body
 end
 
@@ -352,17 +369,41 @@ local function require_embed_field(embed, key)
 	return embed_field(embed, key) or error(`oEmbed answer has no {key}`, 0)
 end
 
+local function clean_tweet_html(raw)
+	local cleaned = string.gsub(raw, "<a[^>]*>%s*https?://t%.co/[^<]*</a>", "")
+	cleaned = string.gsub(cleaned, "<a[^>]*>%s*pic%.twitter%.com/[^<]*</a>", "")
+	cleaned = string.gsub(cleaned, "([^%s>])(<a[%s>])", "%1 %2")
+	return cleaned
+end
+
+local function clean_tweet_text(raw)
+	local cleaned = string.gsub(raw, "https?://t%.co/[%w]+", "")
+	cleaned = string.gsub(cleaned, "pic%.twitter%.com/[%w]+", "")
+	local lines = {}
+	for line in string.gmatch(cleaned, "[^\r\n]+") do
+		local trimmed = string.gsub(string.gsub(line, "^%s+", ""), "%s+$", "")
+		trimmed = string.gsub(trimmed, "  +", " ")
+		if trimmed ~= "" then
+			table.insert(lines, trimmed)
+		end
+	end
+	return table.concat(lines, "\n")
+end
+
 local function describe_tweet(embed)
 	local html = require_embed_field(embed, "html")
-	local text = mimir.html.extract(string.match(html, "<p[^>]*>(.-)</p>") or html).text
+	local inner = clean_tweet_html(string.match(html, "<p[^>]*>(.-)</p>") or html)
+	local text = clean_tweet_text(mimir.html.extract(inner).text)
 	local author = embed_field(embed, "author_name")
 	local headline = first_line(text)
 	if author then
 		headline = first_line(if headline then `{author} on X: {headline}` else `{author} on X`)
 	end
+	local summary = if text ~= "" then truncate_chars(text, 400) else nil
 	return {
 		detected_kind = page_kind(text),
 		title = headline or error("oEmbed answer has no text", 0),
+		summary = summary,
 		extracted_text = bounded_text(text),
 	}
 end
@@ -476,6 +517,13 @@ local function extract_url(url)
 	end
 
 	local response, body = probe(url)
+	if not is_success(response) then
+		return {
+			detected_kind = "bookmark",
+			title = title_from_url(response.url),
+			data = { final_url = response.url, fetch_status = response.status },
+		}
+	end
 	local mime = normalize_mime(response.headers["content-type"])
 	if is_html(mime) then
 		return extract_html(response, body, mime)

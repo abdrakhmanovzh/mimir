@@ -90,7 +90,7 @@ fn respond_to_oembed(provider: &str, query: &str) -> Response {
             embed(&json!({
                 "author_name": "Robin",
                 "thumbnail_url": null,
-                "html": "<blockquote class=\"twitter-tweet\"><p lang=\"en\">Wombats &amp; <a href=\"#\">#friends</a><br>second line</p>&mdash; Robin (@robin) <a href=\"#\">May 1, 2026</a></blockquote>",
+                "html": "<blockquote class=\"twitter-tweet\"><p lang=\"en\">Wombats &amp; <a href=\"#\">#friends</a><a href=\"https://t.co/abc\">https://t.co/abc</a><br>second line <a href=\"https://t.co/def\">pic.twitter.com/xyz123</a></p>&mdash; Robin (@robin) <a href=\"#\">May 1, 2026</a></blockquote>",
             }))
         }
         (
@@ -152,6 +152,7 @@ fn respond(method: &Method, path: &str) -> Response {
         "/head-rejected" if is_head => StatusCode::METHOD_NOT_ALLOWED.into_response(),
         "/head-rejected" => typed("text/html", "<title>Fallback page</title><p>Short</p>"),
         "/exploding" => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        "/rate-limited" => StatusCode::TOO_MANY_REQUESTS.into_response(),
         _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -484,6 +485,10 @@ async fn fetch_failures_preserve_the_capture_and_broken_og_images_are_ignored() 
         ),
         (None, Some("Still readable"), vec!["GET".to_string()])
     );
+
+    let gated = capture_url(&app, &web.url("/rate-limited")).await;
+    assert_ready(&gated, "bookmark", "rate-limited");
+    assert_eq!(enrichment(&gated).data["fetch_status"], json!(429));
 }
 
 #[tokio::test]
@@ -501,10 +506,12 @@ async fn social_links_are_extracted_through_oembed() {
     assert_ready(&tweet, "webpage", "Robin on X: Wombats & #friends");
     assert_eq!(
         (
+            tweet.summary.resolved_summary.as_deref(),
             enrichment(&tweet).extracted_text.as_deref(),
             &enrichment(&tweet).data,
         ),
         (
+            Some("Wombats & #friends\nsecond line"),
             Some("Wombats & #friends\nsecond line"),
             &json!({ "final_url": tweet_url, "site_name": "X", "author": "Robin" }),
         )

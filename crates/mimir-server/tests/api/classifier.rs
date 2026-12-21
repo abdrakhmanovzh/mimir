@@ -58,6 +58,16 @@ impl Call {
             .map(String::as_str)
             .collect()
     }
+
+    fn assert_web_kinds(&self) {
+        let kinds = self.options("detected_kind");
+        for excluded in ["screenshot", "image", "file", "note"] {
+            assert!(!kinds.contains(&excluded), "{kinds:?}");
+        }
+        for included in ["article", "bookmark", "reference"] {
+            assert!(kinds.contains(&included), "{kinds:?}");
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -267,6 +277,7 @@ async fn extracted_article_is_decided_in_one_call_and_filed_into_matching_collec
     assert_eq!(questions.len(), 23);
     assert!(!questions.contains(&"category"));
     assert!(!questions.contains(&format!("collection:{smart}").as_str()));
+    call.assert_web_kinds();
     let question = &call.body["questions"][format!("collection:{ice}")];
     assert!(question["instructions"].to_string().contains("Ice"));
 

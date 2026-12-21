@@ -14,7 +14,10 @@ use super::text_buffer::TextBuffer;
 use super::theme;
 
 const KEY_CONTEXT: &str = "TextInput";
+const EMPTY_KEY_CONTEXT: &str = "TextInput empty";
 const MULTILINE_KEY_CONTEXT: &str = "TextInput multiline";
+const MULTILINE_EMPTY_KEY_CONTEXT: &str = "TextInput multiline empty";
+const HAS_TEXT_CONTEXT: &str = "TextInput && !empty";
 const CURSOR_WIDTH: Pixels = px(1.5);
 const CURSOR_INSET: Pixels = px(2.);
 const SELECTION_COLOR: u32 = 0xd4a2_544d;
@@ -41,6 +44,7 @@ actions!(
 
 pub fn key_bindings() -> [KeyBinding; 13] {
     let context = Some(KEY_CONTEXT);
+    let has_text = Some(HAS_TEXT_CONTEXT);
     let multiline = Some("multiline");
     [
         KeyBinding::new("backspace", Backspace, context),
@@ -49,9 +53,9 @@ pub fn key_bindings() -> [KeyBinding; 13] {
         KeyBinding::new("ctrl-backspace", DeleteWord, context),
         KeyBinding::new("end", End, context),
         KeyBinding::new("home", Home, context),
-        KeyBinding::new("left", Left, context),
+        KeyBinding::new("left", Left, has_text),
         KeyBinding::new("ctrl-v", Paste, context),
-        KeyBinding::new("right", Right, context),
+        KeyBinding::new("right", Right, has_text),
         KeyBinding::new("ctrl-a", SelectAll, context),
         KeyBinding::new("shift-enter", InsertNewline, multiline),
         KeyBinding::new("down", MoveDown, multiline),
@@ -461,12 +465,14 @@ impl EntityInputHandler for TextInput {
 
 impl Render for TextInput {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let context = match (self.buffer.is_multiline(), self.is_empty()) {
+            (true, true) => MULTILINE_EMPTY_KEY_CONTEXT,
+            (true, false) => MULTILINE_KEY_CONTEXT,
+            (false, true) => EMPTY_KEY_CONTEXT,
+            (false, false) => KEY_CONTEXT,
+        };
         div()
-            .key_context(if self.buffer.is_multiline() {
-                MULTILINE_KEY_CONTEXT
-            } else {
-                KEY_CONTEXT
-            })
+            .key_context(context)
             .track_focus(&self.focus)
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(|this, _: &Backspace, window, cx| {

@@ -20,7 +20,7 @@ The source of truth for every Mimir interface: the GPUI desktop app and the buil
 
 Every text token has a contrast of at least 4.5:1 on `bg`, `surface`, `raised`, and `active`. `line` is for hairlines, not a background for text.
 
-Active states stay dark and low-glare: the active rail row uses `active` fill with `ink` text while keeping its topic dot color. The selected masonry card keeps its own fill and gains a calm 2px `bronze` inset ring drawn over the card, so selection never shifts the layout. No bright or white fills mark selection.
+Active states stay dark and low-glare: the active rail row uses `active` fill with `ink` text while keeping its topic dot color. The selected masonry card keeps its own fill and gains a double-ring frame — a 2px `bronze` outer ring backed by a 2px `bg` inner seam — so selection stays crisp against both dark and bright-white images without shifting layout. No bright or white fills mark selection.
 
 Topic dots are 8×8px squares with a 2px radius. Each kind, tag, or collection keeps one color, picked by hashing its lowercased name into this set:
 
@@ -78,16 +78,16 @@ These apply to every UI change.
 | Card | When | Look |
 |---|---|---|
 | Image | A screenshot or image with a preview and no title, note, or meaningful name of its own | Full-bleed image cropped to cover at its natural aspect (height at least 100px, at most 1.6× the width). No caption and no filename |
-| Cover | Any other item with a preview, such as an article with an `og:image` or a titled image | Full-bleed image (height at least 110px, at most 0.85× the width), then a `raised` footer: a 2-line 13px semibold `ink` title, an 11px tabular `faint` `domain · age` line, and tag pills when there are tags |
-| Note | A note, or text with no link and no preview | `raised`, 12px padding. The text itself (13px `ink`, clamped at 9 lines with `…`), or the user's title above the text in `muted` when there is one. A minimal footer: the age and tag pills |
-| Snippet | `snippet` or `code` | `surface` with a 1px `line` border; 12px mono text, clamped at 9 lines with `…`; an optional title and the same footer |
-| Link | A link without a preview | `raised`: the carved kind glyph and a 2-line title, `domain · age` with a status pill while queued, processing, or failed, an optional 3-line summary, and tag pills |
-| File | A file or PDF without a preview | `raised`: the carved file glyph and the file name, then the age and tag pills |
+| Cover | Any other item with a preview, such as an article with an `og:image` or a titled image | Full-bleed image (height at least 110px, at most 0.85× the width), then a `raised` footer: a 2-line 13px semibold `ink` title, an 11px `faint` domain line, and tag pills when there are tags |
+| Note | A note, or text with no link and no preview | `raised`, 12px padding. The text itself (13px `ink`, clamped at 9 lines with `…`), or the user's title above the text in `muted` when there is one. Tag or status pills only when present |
+| Snippet | `snippet` or `code` | `surface` with a 1px `line` border; 12px mono text, clamped at 9 lines with `…`; an optional title, and tag or status pills only when present |
+| Link | A link without a preview | `raised`: the carved kind glyph and a 2-line title, the domain with a status pill while queued, processing, or failed, an optional 3-line summary, and tag pills |
+| File | A file or PDF without a preview | `raised`: the carved file glyph and the file name, then tag or status pills only when present |
 
 - Tag pills never show a `#`. Images load in the background; until then, a `surface` block holds the exact image height, so nothing jumps.
 - More results load as the wall scrolls near its end, with a quiet `Load more` button below the wall as a fallback.
-- Up/Down and Ctrl+N/Ctrl+P move the selection one card in result order, scrolling it into view.
-- Clicking a card, or Enter, opens the reading sheet: a 540px `bg` panel with a `line` left border over the right of the wall, beside a backdrop of black at 45% that dims the rest of the wall. The search box stays live above it. The sheet shows the kind with its carved glyph (click to filter `kind:<kind>`), `Open ↗` when the item has a link, and a quiet `×` close button, then a 21px title, the time (`Dec 20 · 18:12`) with a status pill while queued, processing, or failed, tags, a 360px full-resolution image, quiet inline note, summary, content, files, and borderless bottom actions, inside a 24px gutter. Clicking the backdrop, `×`, or Esc closes it.
+- Up/Down/Left/Right (and Ctrl+N/Ctrl+P) move spatially across the masonry columns — Up/Down within a column, Left/Right to the vertically nearest card in the adjacent column — scrolling the selected card into view.
+- Clicking a card, or Enter, opens the reading sheet: a 540px `bg` panel with a `line` left border over the right of the wall, beside a backdrop of black at 45% that dims the rest of the wall. The search box stays live above it. The sheet shows the kind with its carved glyph (click to filter `kind:<kind>`), `Open ↗` when the item has a link, and a quiet `×` close button, then a 21px title, the time (`Dec 20 · 18:12`) with a status pill while queued, processing, or failed, tags, a 360px full-resolution image, quiet inline note, summary (when distinct from the title), content (for notes, snippets, and uploaded files — scraped webpage text stays indexed for search and classification rather than dumped into the sheet), files, and borderless bottom actions, inside a 24px gutter. Clicking the backdrop, `×`, or Esc closes it.
 - Clicking the reading sheet's image opens a lightbox over the whole overlay.
 
 ### Web app

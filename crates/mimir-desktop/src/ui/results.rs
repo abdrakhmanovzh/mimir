@@ -2,7 +2,6 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use chrono::Utc;
 use gpui::{
     Context, Div, FontWeight, Hsla, Image, ObjectFit, ScrollHandle, SharedString, Stateful,
     StyledImage, div, img, point, prelude::*, px, rgb,
@@ -105,6 +104,10 @@ impl Wall {
             .filter_map(|(item, _)| state.thumbnail(item))
     }
 
+    pub fn neighbor(&self, current: usize, direction: masonry::Direction) -> Option<usize> {
+        masonry::neighbor(&self.columns, &self.tops, &self.heights, current, direction)
+    }
+
     fn is_shown(&self, index: usize) -> bool {
         self.shown.get(index).copied().unwrap_or(true)
     }
@@ -156,11 +159,10 @@ impl Canvas<'_> {
         } else {
             masonry::column_width(self.scroll.bounds().size.width.as_f32())
         };
-        let now = Utc::now().timestamp_millis();
         let wall = div().flex().items_start().gap(px(masonry::GAP)).children(
             columns
                 .into_iter()
-                .map(|column| self.render_column(&column, col_width, now, cx)),
+                .map(|column| self.render_column(&column, col_width, cx)),
         );
         let viewport = div()
             .id("results")
@@ -183,13 +185,7 @@ impl Canvas<'_> {
         ))
     }
 
-    fn render_column(
-        &self,
-        column: &[usize],
-        col_width: f32,
-        now: i64,
-        cx: &Context<Launcher>,
-    ) -> Div {
+    fn render_column(&self, column: &[usize], col_width: f32, cx: &Context<Launcher>) -> Div {
         let state = self.state;
         let selected_slot = state
             .selected
@@ -206,7 +202,6 @@ impl Canvas<'_> {
                     .flatten(),
                 is_selected: state.selected == Some(index),
                 col_width,
-                now,
                 mono: self.mono,
             };
             let id = item.id.clone();
@@ -267,7 +262,6 @@ struct Card<'a> {
     thumbnail: Option<&'a Arc<Image>>,
     is_selected: bool,
     col_width: f32,
-    now: i64,
     mono: &'a SharedString,
 }
 
@@ -284,9 +278,9 @@ impl Card<'_> {
             .overflow_hidden()
             .cursor_pointer();
         let shell = match self.kind {
-            CardKind::Image => shell.child(self.render_image()),
+            CardKind::Image => shell.child(self.render_image(true)),
             CardKind::Cover => shell
-                .child(self.render_image())
+                .child(self.render_image(false))
                 .child(self.render_cover_footer()),
             CardKind::Note => shell.child(self.render_note()),
             CardKind::Snippet => shell.child(self.render_snippet()),
@@ -299,30 +293,47 @@ impl Card<'_> {
     fn render_ring(&self) -> Div {
         let ring = div().absolute().inset_0().rounded(px(CARD_RADIUS));
         if self.is_selected {
-            ring.border_2().border_color(rgb(theme::BRONZE))
+            ring.border_2().border_color(rgb(theme::BRONZE)).child(
+                div()
+                    .size_full()
+                    .rounded(px(CARD_RADIUS - 2.))
+                    .border_2()
+                    .border_color(rgb(theme::BACKGROUND)),
+            )
         } else {
             ring.border_1()
                 .border_color(gpui::transparent_black())
                 .group_hover("card", |ring| {
-                    ring.border_color(Hsla::from(rgb(theme::TEXT_FAINT)).opacity(0.35))
+                    ring.border_color(Hsla::from(rgb(theme::TEXT_FAINT)).opacity(0.45))
                 })
         }
     }
 
-    fn render_image(&self) -> Div {
+    fn render_image(&self, is_full_bleed: bool) -> Div {
         let height =
             masonry::card_image_height(self.item, self.kind, self.col_width).unwrap_or_default();
-        div()
+        let radius = px(CARD_RADIUS);
+        let frame = div()
             .flex_none()
             .w_full()
             .h(px(height))
-            .bg(rgb(theme::SURFACE))
-            .children(self.thumbnail.map(|image| {
-                img(Arc::clone(image))
-                    .size_full()
-                    .object_fit(ObjectFit::Cover)
-                    .with_fallback(|| div().into_any_element())
-            }))
+            .bg(rgb(theme::SURFACE));
+        let frame = if is_full_bleed {
+            frame.rounded(radius)
+        } else {
+            frame.rounded_t(radius)
+        };
+        frame.children(self.thumbnail.map(|image| {
+            let picture = img(Arc::clone(image))
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .with_fallback(|| div().into_any_element());
+            if is_full_bleed {
+                picture.rounded(radius)
+            } else {
+                picture.rounded_t(radius)
+            }
+        }))
     }
 
     fn render_cover_footer(&self) -> Div {
@@ -335,6 +346,7 @@ impl Card<'_> {
             .gap(px(4.))
             .px_3()
             .py(px(10.))
+            .rounded_b(px(CARD_RADIUS))
             .bg(rgb(theme::RAISED))
             .child(title_text(&presentation::title(self.item)))
             .child(
@@ -342,12 +354,7 @@ impl Card<'_> {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .child(
-                        meta_text(format!("{origin} · {}", self.age()))
-                            .flex_1()
-                            .min_w_0()
-                            .truncate(),
-                    )
+                    .child(meta_text(origin).flex_1().min_w_0().truncate())
                     .children(status_pill(self.item.status)),
             )
             .children(tag_row(&tags))
@@ -369,10 +376,11 @@ impl Card<'_> {
             .flex_col()
             .gap(px(6.))
             .p_3()
+            .rounded(px(CARD_RADIUS))
             .bg(rgb(theme::RAISED))
             .children(title.map(title_text))
             .child(body)
-            .child(self.render_footer())
+            .children(self.render_footer())
     }
 
     fn render_snippet(&self) -> Div {
@@ -398,7 +406,7 @@ impl Card<'_> {
                     .text_ellipsis()
                     .child(body),
             )
-            .child(self.render_footer())
+            .children(self.render_footer())
     }
 
     fn render_link(&self) -> Div {
@@ -409,6 +417,7 @@ impl Card<'_> {
             .flex_col()
             .gap(px(5.))
             .p_3()
+            .rounded(px(CARD_RADIUS))
             .bg(rgb(theme::RAISED))
             .child(
                 div()
@@ -435,12 +444,7 @@ impl Card<'_> {
                     .items_center()
                     .gap(px(6.))
                     .h(px(18.))
-                    .child(
-                        meta_text(format!("{origin} · {}", self.age()))
-                            .flex_1()
-                            .min_w_0()
-                            .truncate(),
-                    )
+                    .child(meta_text(origin).flex_1().min_w_0().truncate())
                     .children(status_pill(self.item.status)),
             )
             .children(masonry::link_summary(self.item).map(|summary| {
@@ -461,6 +465,7 @@ impl Card<'_> {
             .flex_col()
             .gap(px(5.))
             .p_3()
+            .rounded(px(CARD_RADIUS))
             .bg(rgb(theme::RAISED))
             .child(
                 div()
@@ -480,20 +485,25 @@ impl Card<'_> {
                             .child(presentation::headline(&presentation::title(self.item))),
                     ),
             )
-            .child(self.render_footer())
+            .children(self.render_footer())
     }
 
-    fn render_footer(&self) -> Div {
+    fn render_footer(&self) -> Option<Div> {
+        let status = status_pill(self.item.status);
         let tags = presentation::tags(self.item);
-        div()
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .h(px(18.))
-            .overflow_hidden()
-            .child(meta_text(self.age()).flex_none())
-            .children(status_pill(self.item.status))
-            .children(tags.into_iter().take(MAX_TAGS).map(tag_pill))
+        if status.is_none() && tags.is_empty() {
+            return None;
+        }
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .h(px(18.))
+                .overflow_hidden()
+                .children(status)
+                .children(tags.into_iter().take(MAX_TAGS).map(tag_pill)),
+        )
     }
 
     fn glyph(&self) -> gpui::Svg {
@@ -502,10 +512,6 @@ impl Card<'_> {
             GLYPH_SIZE,
             theme::TEXT_MUTED,
         )
-    }
-
-    fn age(&self) -> String {
-        presentation::age(self.item.created_at, self.now)
     }
 }
 

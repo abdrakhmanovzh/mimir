@@ -197,7 +197,7 @@ impl Inspector {
         let content = match custom {
             Some(custom) => content.child(plugin_blocks(custom, mono)),
             None => content
-                .children(text_section("Summary", item.resolved_summary.as_deref()))
+                .children(text_section("Summary", presentation::summary(item)))
                 .children(detail.and_then(|detail| body(detail, mono))),
         };
 

@@ -23,7 +23,7 @@ use super::profiles::{PICKER_KEY_CONTEXT, ProfilePicker};
 use super::rail::Rail;
 use super::text_input::{InputEvent, TextInput};
 use super::theme::{self, Fonts};
-use super::{commands, plugins, results, toast, trash};
+use super::{commands, masonry, plugins, results, toast, trash};
 use crate::palette::{CommandEffect, PaletteHandle, PaletteState, command_input};
 use crate::profile::ProfileSummary;
 use crate::recall::{ConnectionStatus, RecallCommand, RecallHandle, RecallState, Toast, Tone};
@@ -67,15 +67,17 @@ actions!(
         PreviousChoice,
         Quit,
         Reprocess,
+        SelectLeft,
         SelectNext,
         SelectPrevious,
+        SelectRight,
         TestConnection,
         ToggleProfiles,
         ToggleSuggestion,
     ]
 );
 
-pub fn key_bindings() -> [KeyBinding; 30] {
+pub fn key_bindings() -> [KeyBinding; 32] {
     let context = Some(KEY_CONTEXT);
     let choice = Some(CHOICE_KEY_CONTEXT);
     [
@@ -102,6 +104,8 @@ pub fn key_bindings() -> [KeyBinding; 30] {
         KeyBinding::new("ctrl-n", SelectNext, context),
         KeyBinding::new("up", SelectPrevious, context),
         KeyBinding::new("ctrl-p", SelectPrevious, context),
+        KeyBinding::new("left", SelectLeft, context),
+        KeyBinding::new("right", SelectRight, context),
         KeyBinding::new("ctrl-t", TestConnection, context),
         KeyBinding::new("ctrl-shift-p", ToggleProfiles, context),
         KeyBinding::new("ctrl-n", NewProfile, Some(PICKER_KEY_CONTEXT)),
@@ -594,14 +598,30 @@ impl Launcher {
         }
     }
 
+    fn move_wall(&self, direction: masonry::Direction, window: &Window, cx: &App) {
+        let is_available = matches!(self.page, Page::Browse)
+            && !self.shows_commands(cx)
+            && !self.inspector.has_focus(window, cx);
+        if !is_available {
+            return;
+        }
+        let target = match self.state.selected {
+            Some(current) => self.wall.neighbor(current, direction),
+            None => (!self.state.items.is_empty()).then_some(0),
+        };
+        if let Some(item) = target.and_then(|index| self.state.items.get(index)) {
+            self.recall.send(RecallCommand::Select(item.id.clone()));
+        }
+    }
+
     fn move_selection(&mut self, is_next: bool, window: &Window, cx: &mut Context<Self>) {
         let shows_commands = self.shows_commands(cx);
         let step = if is_next { 1 } else { -1 };
         match &mut self.page {
             Page::Browse if shows_commands && is_next => self.palette.select_next(),
             Page::Browse if shows_commands => self.palette.select_previous(),
-            Page::Browse if is_next => self.item_action(RecallCommand::SelectNext, window, cx),
-            Page::Browse => self.item_action(RecallCommand::SelectPrevious, window, cx),
+            Page::Browse if is_next => self.move_wall(masonry::Direction::Down, window, cx),
+            Page::Browse => self.move_wall(masonry::Direction::Up, window, cx),
             Page::Profiles(picker) => {
                 let last = self.profile_list.len().saturating_sub(1);
                 picker.select(picker.selected().saturating_add_signed(step).min(last));
@@ -817,6 +837,12 @@ impl Launcher {
             }))
             .on_action(cx.listener(|this, _: &SelectPrevious, window, cx| {
                 this.move_selection(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectLeft, window, cx| {
+                this.move_wall(masonry::Direction::Left, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectRight, window, cx| {
+                this.move_wall(masonry::Direction::Right, window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusNext, window, cx| {
                 this.cycle(true, window, cx);

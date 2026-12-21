@@ -115,9 +115,20 @@ where
     date.format(&format!("{day}{time}")).to_string()
 }
 
+pub fn summary(item: &ItemSummary) -> Option<&str> {
+    let summary = present(item.resolved_summary.as_deref())?;
+    let heading = single_line(&title(item));
+    (!single_line(summary).eq_ignore_ascii_case(&heading)).then_some(summary)
+}
+
 pub fn body(detail: &ItemDetail) -> Option<String> {
     let raw = present(detail.summary.raw_text.as_deref());
-    let extracted = extracted_text(detail).filter(|text| raw != Some(*text));
+    let is_link = present(detail.summary.source_url.as_deref()).is_some();
+    let extracted = if is_link {
+        None
+    } else {
+        extracted_text(detail).filter(|text| raw != Some(*text))
+    };
     let mut body = match (raw, extracted) {
         (Some(raw), Some(extracted)) => format!("{raw}\n\n{extracted}"),
         (text, None) | (None, text) => text?.to_string(),
@@ -274,5 +285,52 @@ mod tests {
             let item = item(user_title, resolved_title, note);
             assert_eq!(title(&item), expected, "{item:?}");
         }
+    }
+
+    #[test]
+    fn body_hides_scraped_webpage_text_but_keeps_notes_and_uploaded_files() {
+        let detail = |url: Option<&str>, raw: Option<&str>, extracted: Option<&str>| ItemDetail {
+            summary: ItemSummary {
+                source_url: url.map(str::to_string),
+                raw_text: raw.map(str::to_string),
+                ..item("", "Example", "")
+            },
+            blobs: Vec::new(),
+            enrichments: extracted
+                .map(|text| EnrichmentRecord {
+                    item_id: "item".to_string(),
+                    plugin_id: "extractor-web".to_string(),
+                    stage: mimir_protocol::JobStage::Extract,
+                    detected_kind: None,
+                    title: None,
+                    summary: None,
+                    extracted_text: Some(text.to_string()),
+                    category: None,
+                    auto_tags: Vec::new(),
+                    confidence: None,
+                    data: serde_json::Value::Null,
+                    error: None,
+                    updated_at: 0,
+                })
+                .into_iter()
+                .collect(),
+        };
+
+        assert_eq!(
+            body(&detail(Some("https://example.com"), None, Some("scraped"))),
+            None
+        );
+        assert_eq!(
+            body(&detail(
+                Some("https://example.com"),
+                Some("my excerpt"),
+                Some("scraped")
+            )),
+            Some("my excerpt".to_string())
+        );
+        assert_eq!(
+            body(&detail(None, None, Some("fn main() {}"))),
+            Some("fn main() {}".to_string())
+        );
     }
 }
