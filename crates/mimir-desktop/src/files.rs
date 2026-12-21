@@ -109,6 +109,8 @@ mod tests {
                 resolved_category: None,
                 resolved_tags: Vec::new(),
                 preview_blob_id: preview_blob_id.map(str::to_string),
+                preview_width: None,
+                preview_height: None,
                 created_at: 0,
                 updated_at: 0,
             },

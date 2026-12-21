@@ -26,6 +26,7 @@ use super::{
 use crate::capture::Capture;
 use crate::error::DesktopResult;
 use crate::files::preview_blob_id;
+use crate::filters::effective_query;
 use crate::garden;
 use crate::plugins::ClientPlugins;
 use crate::vault::{deleted_items, purge_item};
@@ -254,6 +255,9 @@ impl Controller {
         match command {
             RecallCommand::SetQuery(query) => self.set_query(query),
             RecallCommand::SetCollection(id) => self.set_collection(id),
+            RecallCommand::SetKind(kind) => self.set_kind(kind),
+            RecallCommand::SetTag(tag) => self.set_tag(tag),
+            RecallCommand::ClearFilters => self.clear_filters(),
             RecallCommand::NextCollection => self.cycle_collection(1),
             RecallCommand::PreviousCollection => {
                 let last = self.state.borrow().collections.len();
@@ -306,6 +310,44 @@ impl Controller {
         cancel(&mut self.search_task);
         self.state.send_modify(|state| {
             state.active_collection = id;
+            state.pending_delete = None;
+        });
+        self.search();
+    }
+
+    fn set_kind(&mut self, kind: Option<String>) {
+        if self.state.borrow().active_kind == kind {
+            return;
+        }
+        cancel(&mut self.search_task);
+        self.state.send_modify(|state| {
+            state.active_kind = kind;
+            state.pending_delete = None;
+        });
+        self.search();
+    }
+
+    fn set_tag(&mut self, tag: Option<String>) {
+        if self.state.borrow().active_tag == tag {
+            return;
+        }
+        cancel(&mut self.search_task);
+        self.state.send_modify(|state| {
+            state.active_tag = tag;
+            state.pending_delete = None;
+        });
+        self.search();
+    }
+
+    fn clear_filters(&mut self) {
+        if !self.state.borrow().has_rail_filter() {
+            return;
+        }
+        cancel(&mut self.search_task);
+        self.state.send_modify(|state| {
+            state.active_collection = None;
+            state.active_kind = None;
+            state.active_tag = None;
             state.pending_delete = None;
         });
         self.search();
@@ -1013,6 +1055,8 @@ impl Controller {
                     state
                         .results_collection
                         .clone_from(&state.active_collection);
+                    state.results_kind.clone_from(&state.active_kind);
+                    state.results_tag.clone_from(&state.active_tag);
                     state.items = Arc::new(page.items);
                     state.next_cursor = page.next_cursor;
                     state.search_error = None;
@@ -1137,7 +1181,12 @@ fn page_params(state: &RecallState) -> ListItemsParams {
     if let Some(collection) = &state.active_collection {
         params = params.with_collection(collection);
     }
-    match state.query.trim() {
+    let query = effective_query(
+        &state.query,
+        state.active_kind.as_deref(),
+        state.active_tag.as_deref(),
+    );
+    match query.trim() {
         "" => params,
         query => params.with_query(query),
     }

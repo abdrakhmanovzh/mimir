@@ -7,6 +7,7 @@ mod gardener;
 mod icons;
 mod inspector;
 mod launcher;
+mod masonry;
 mod plugins;
 mod preview;
 mod profile_form;

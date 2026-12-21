@@ -44,22 +44,25 @@ const FACET_TAGS: &str = "SELECT tag.value AS name, COUNT(DISTINCT i.id) AS coun
 macro_rules! select_active_item {
     ($condition:literal) => {
         concat!(
-            "SELECT id, owner_id, source_url, raw_text, user_note, user_title, user_category,
-                    user_tags_json, removed_tags_json, visibility, status, resolved_kind,
-                    resolved_title, resolved_summary, resolved_category, resolved_tags_json,
-                    preview_blob_id, created_at, updated_at
-             FROM items WHERE deleted_at IS NULL AND ",
+            "SELECT i.id, i.owner_id, i.source_url, i.raw_text, i.user_note, i.user_title,
+                    i.user_category, i.user_tags_json, i.removed_tags_json, i.visibility,
+                    i.status, i.resolved_kind, i.resolved_title, i.resolved_summary,
+                    i.resolved_category, i.resolved_tags_json, i.preview_blob_id,
+                    pb.width AS preview_width, pb.height AS preview_height,
+                    i.created_at, i.updated_at
+             FROM items i LEFT JOIN blobs pb ON pb.id = i.preview_blob_id
+             WHERE i.deleted_at IS NULL AND ",
             $condition
         )
     };
 }
 
-const SELECT_ITEM_BY_ID_AND_OWNER: &str = select_active_item!("id = ? AND owner_id = ?");
+const SELECT_ITEM_BY_ID_AND_OWNER: &str = select_active_item!("i.id = ? AND i.owner_id = ?");
 
-const SELECT_ITEM_BY_ID: &str = select_active_item!("id = ?");
+const SELECT_ITEM_BY_ID: &str = select_active_item!("i.id = ?");
 
 const SELECT_LATEST_ITEM_BY_URL: &str = select_active_item!(
-    "owner_id = ? AND source_url = ? ORDER BY created_at DESC, id DESC LIMIT 1"
+    "i.owner_id = ? AND i.source_url = ? ORDER BY i.created_at DESC, i.id DESC LIMIT 1"
 );
 
 const SELECT_BLOBS_BY_ITEM: &str =
@@ -129,6 +132,8 @@ impl ItemStore for SqliteStorage {
             resolved_category: None,
             resolved_tags: user_tags,
             preview_blob_id: None,
+            preview_width: None,
+            preview_height: None,
             created_at: item.created_at,
             updated_at: item.created_at,
         };
@@ -213,6 +218,7 @@ impl ItemStore for SqliteStorage {
         let title_changed = !patch.user_title.is_missing();
         let category_changed = !patch.user_category.is_missing();
         let tags_changed = patch.user_tags.is_some() || patch.removed_tags.is_some();
+        let preview_changed = !patch.preview_blob_id.is_missing();
 
         apply_patch_field(&mut summary.user_note, patch.user_note);
         apply_patch_field(&mut summary.user_title, patch.user_title);
@@ -234,6 +240,11 @@ impl ItemStore for SqliteStorage {
             summary.status = status;
         }
         summary.updated_at = patch.updated_at;
+        if preview_changed {
+            (summary.preview_width, summary.preview_height) =
+                fetch_preview_dimensions(&mut tx, owner_id, summary.preview_blob_id.as_deref())
+                    .await?;
+        }
 
         let extracted_for_fts = if note_changed || title_changed || category_changed || tags_changed
         {
@@ -574,10 +585,14 @@ impl ItemStore for SqliteStorage {
                     i.user_category, i.user_tags_json, i.removed_tags_json, i.visibility,
                     i.status, i.resolved_kind, i.resolved_title, i.resolved_summary,
                     i.resolved_category, i.resolved_tags_json, i.preview_blob_id,
+                    pb.width AS preview_width, pb.height AS preview_height,
                     i.created_at, i.updated_at, ",
         );
         qb.push(sort_column);
-        qb.push(" AS sort_key FROM items i WHERE i.owner_id = ");
+        qb.push(
+            " AS sort_key FROM items i LEFT JOIN blobs pb ON pb.id = i.preview_blob_id \
+             WHERE i.owner_id = ",
+        );
         qb.push_bind(owner_id);
         qb.push(deleted_filter);
 
@@ -1030,9 +1045,42 @@ fn row_to_item_summary(row: &SqliteRow) -> CoreResult<ItemSummary> {
         resolved_category: row.try_get("resolved_category").map_err(map_sqlx_err)?,
         resolved_tags: decode_json(&resolved_tags_json, "resolved_tags_json")?,
         preview_blob_id: row.try_get("preview_blob_id").map_err(map_sqlx_err)?,
+        preview_width: dimension(row, "preview_width")?,
+        preview_height: dimension(row, "preview_height")?,
         created_at: row.try_get("created_at").map_err(map_sqlx_err)?,
         updated_at: row.try_get("updated_at").map_err(map_sqlx_err)?,
     })
+}
+
+async fn fetch_preview_dimensions(
+    conn: &mut SqliteConnection,
+    owner_id: &str,
+    blob_id: Option<&str>,
+) -> CoreResult<(Option<u32>, Option<u32>)> {
+    let Some(blob_id) = blob_id else {
+        return Ok((None, None));
+    };
+    let row = sqlx::query(
+        "SELECT width AS preview_width, height AS preview_height
+         FROM blobs WHERE id = ? AND owner_id = ?",
+    )
+    .bind(blob_id)
+    .bind(owner_id)
+    .fetch_optional(conn)
+    .await
+    .map_err(map_sqlx_err)?;
+    match row {
+        Some(row) => Ok((
+            dimension(&row, "preview_width")?,
+            dimension(&row, "preview_height")?,
+        )),
+        None => Ok((None, None)),
+    }
+}
+
+fn dimension(row: &SqliteRow, column: &str) -> CoreResult<Option<u32>> {
+    let value: Option<i64> = row.try_get(column).map_err(map_sqlx_err)?;
+    Ok(value.and_then(|v| u32::try_from(v).ok()))
 }
 
 fn row_to_stored_blob(row: &SqliteRow) -> CoreResult<StoredBlob> {

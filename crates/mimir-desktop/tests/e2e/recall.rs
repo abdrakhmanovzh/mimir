@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
+use mimir_core::EnrichmentInput;
 use mimir_desktop::recall::blob_cache::BlobCache;
 use mimir_desktop::recall::{ConnectionStatus, Loadable, RecallCommand, RecallState};
-use mimir_protocol::{PatchField, UpdateItemRequest};
+use mimir_protocol::{JobStage, PatchField, UpdateItemRequest};
+use serde_json::Value;
 
 use crate::common::{LiveServer, select, start_recall, wait_for};
 
@@ -140,7 +142,7 @@ async fn facets_and_list_thumbnails_follow_the_vault() {
     assert!(shown.is_some_and(|item| loaded.thumbnail(item).is_some()));
     assert!(loaded.thumbnails.contains_key(&preview));
 
-    server.create_text("arrived live").await;
+    let live = server.create_text("arrived live").await;
     wait_for(&recall, |state| {
         state.facets.total == 3 && state.items.len() == 3
     })
@@ -168,6 +170,61 @@ async fn facets_and_list_thumbnails_follow_the_vault() {
     recall.send(RecallCommand::Restore(note.clone()));
     wait_for(&recall, |state| {
         state.facets.total == 3 && state.facets.trash == 0 && state.items.len() == 3
+    })
+    .await;
+
+    for item_id in [&note, &live] {
+        server
+            .record_enrichment(EnrichmentInput {
+                item_id: item_id.clone(),
+                plugin_id: "classifier".to_string(),
+                stage: JobStage::Classify,
+                detected_kind: Some("note".to_string()),
+                title: None,
+                summary: None,
+                extracted_text: None,
+                category: None,
+                auto_tags: Vec::new(),
+                confidence: None,
+                data: Value::Null,
+                error: None,
+                updated_at: 1,
+            })
+            .await;
+    }
+    let tag_update = UpdateItemRequest {
+        user_tags: Some(vec!["design".to_string()]),
+        ..UpdateItemRequest::default()
+    };
+    server.client.update_item(&note, &tag_update).await.unwrap();
+    wait_for(&recall, |state| {
+        state.facets.tags.iter().any(|tag| tag.name == "design")
+            && state
+                .facets
+                .kinds
+                .iter()
+                .any(|kind| kind.name == "note" && kind.count == 2)
+    })
+    .await;
+
+    recall.send(RecallCommand::SetKind(Some("note".to_string())));
+    let by_kind = wait_for(&recall, |state| {
+        state.results_kind.as_deref() == Some("note") && state.items.len() == 2
+    })
+    .await;
+    assert_eq!(by_kind.query, "");
+
+    recall.send(RecallCommand::SetTag(Some("design".to_string())));
+    let combined = wait_for(&recall, |state| {
+        state.results_tag.as_deref() == Some("design") && state.items.len() == 1
+    })
+    .await;
+    assert_eq!(combined.query, "");
+    assert_eq!(selected_id(&combined), Some(note.as_str()));
+
+    recall.send(RecallCommand::ClearFilters);
+    wait_for(&recall, |state| {
+        state.results_kind.is_none() && state.results_tag.is_none() && state.items.len() == 3
     })
     .await;
 }

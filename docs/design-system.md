@@ -9,7 +9,7 @@ The source of truth for every Mimir interface: the GPUI desktop app and the buil
 | `bg` | `#0E1113` | `#F3EFE6` | Window background |
 | `surface` | `#15191C` | `#FBF8F1` | Inputs, kind-glyph tiles, image frames |
 | `raised` | `#1C2125` | `#E9E3D6` | Hovered rows, hovered buttons, toasts |
-| `active` | `#252C31` | `#DFD8C8` | Active rail row, selected list row |
+| `active` | `#252C31` | `#DFD8C8` | Active rail row |
 | `line` | `#272D31` | `#D8D0C0` | 1px hairlines |
 | `ink` | `#E8E3D8` | `#1E2224` | Primary text |
 | `muted` | `#A29E94` | `#5C5A52` | Secondary text, kind glyphs |
@@ -20,7 +20,7 @@ The source of truth for every Mimir interface: the GPUI desktop app and the buil
 
 Every text token has a contrast of at least 4.5:1 on `bg`, `surface`, `raised`, and `active`. `line` is for hairlines, not a background for text.
 
-Active states stay dark and low-glare: the active rail row uses `active` fill with `ink` text while keeping its topic dot color; the selected list row uses `active` fill with an `ink` medium-weight title. No borders, rings, or bright fills mark selection.
+Active states stay dark and low-glare: the active rail row uses `active` fill with `ink` text while keeping its topic dot color. The selected masonry card keeps its own fill and gains a calm 2px `bronze` inset ring drawn over the card, so selection never shifts the layout. No bright or white fills mark selection.
 
 Topic dots are 8×8px squares with a 2px radius. Each kind, tag, or collection keeps one color, picked by hashing its lowercased name into this set:
 
@@ -64,19 +64,31 @@ These apply to every UI change.
 
 - The desktop app is a floating, centered 1200×720 overlay with a 10px radius and a `line` border. It is a layer-shell overlay with on-demand keyboard focus on Linux and a pop-up window elsewhere, falling back to a normal window when neither is available. It never resizes.
 - Toggling shows or hides it at once. Clicking outside closes it to the tray on Browse and Trash (while keeping Settings and Capture forms open if you switch away to copy a key or text). Esc steps back one level at a time and, at the top of Browse with an empty search, closes it to the tray. Quick capture with a note uses a 440×500 overlay while the main overlay is closed.
-- Browse has three fixed columns separated by subtle 1px vertical hairlines (`line` at 70% opacity), with no horizontal chrome dividers:
+- Browse has two columns, with no horizontal chrome dividers:
 
 | Column | Width | Content |
 |---|---|---|
-| Topic rail | 200px | Starts directly with All (the vault total), Tags (top 16, each `#tag` with its dot and a right-aligned count from `GET /v1/facets`), and Collections (when present). Quiet Trash (with its count) and Settings at the bottom. There are no categories |
-| List | 360px | Borderless top row with the full-width search box. Below it, a virtualized list of two-line rows |
-| Reading pane | Remaining (about 640px) | The kind with its dot (click to filter `kind:<kind>`) and `Open ↗` on the right when the item has a link, a 21px title, the time (`Dec 20 · 18:12`) with a status pill while queued, processing, or failed, tags, a 360px full-resolution image, quiet inline note, summary, content, files, and borderless bottom actions, inside a 24px gutter. It stays as an empty pane when nothing is selected |
+| Rail | 200px | Starts directly with All (the vault total), Types (present kinds with carved 14px glyphs and counts), Tags (top 16, each tag with its dot and a right-aligned count from `GET /v1/facets`), and Collections (when present). Quiet Trash (with its count) and Settings at the bottom. There are no categories |
+| Masonry wall | Remaining (about 1000px) | Borderless top row with the full-width search box. Below it, a 3-column, content-adaptive masonry wall of cards (about 314px per column) |
 
-- Rail rows are 30px with a 6px radius and no per-row divider lines, grouped by whitespace. Rows lead with a topic dot (or 14px glyph for Trash/Settings) and end with a 12px tabular count. Selecting a tag replaces any other topic in the search box and keeps free text. Selecting the active topic clears it.
-- The search box and the reading pane both start 16px from the top, level with All on the rail. Trash, Settings, Capture, and the `>` command list have no reading pane and fill everything right of the rail.
-- List rows are 56px with a 6px radius, `raised` on hover and `active` when selected. Each row leads with a 36×36px, 4px-radius tile: the item's preview image cropped to cover, or a `surface` tile with a centered 15px `muted` kind glyph. Line one is a 13px truncated `ink` title (medium weight when selected) with a right-aligned 11px tabular `faint` age. Line two is the 11px `faint` domain (or a short excerpt when there is none), up to two compact tag pills, and a status pill while queued, processing, or failed.
-- Up/Down and Ctrl+N/Ctrl+P move one row.
-- Clicking the reading pane's image opens a lightbox over the whole overlay.
+- Rail rows are 30px with a 6px radius and no per-row divider lines, grouped by whitespace. Rows lead with a 14px carved glyph (Types, Trash, Settings) or topic dot (All, Tags, Collections) and end with a 12px tabular count. Selecting a type or tag filters the wall without writing filter syntax into the search box, and a type and a tag can combine with each other and with typed search. Clicking an active type or tag clears it; clicking All clears every filter and the search box.
+- The search box starts 16px from the top, level with All on the rail. Trash, Settings, Capture, and the `>` command list fill everything right of the rail.
+- The masonry wall has 16px padding and 12px gaps. Each card goes, in order, into whichever column is currently shortest, using its exact image height or an estimate from its text, so the columns stay balanced with no empty space. Cards have an 8px radius, clip their content, and size strictly to it:
+
+| Card | When | Look |
+|---|---|---|
+| Image | A screenshot or image with a preview and no title, note, or meaningful name of its own | Full-bleed image cropped to cover at its natural aspect (height at least 100px, at most 1.6× the width). No caption and no filename |
+| Cover | Any other item with a preview, such as an article with an `og:image` or a titled image | Full-bleed image (height at least 110px, at most 0.85× the width), then a `raised` footer: a 2-line 13px semibold `ink` title, an 11px tabular `faint` `domain · age` line, and tag pills when there are tags |
+| Note | A note, or text with no link and no preview | `raised`, 12px padding. The text itself (13px `ink`, clamped at 9 lines with `…`), or the user's title above the text in `muted` when there is one. A minimal footer: the age and tag pills |
+| Snippet | `snippet` or `code` | `surface` with a 1px `line` border; 12px mono text, clamped at 9 lines with `…`; an optional title and the same footer |
+| Link | A link without a preview | `raised`: the carved kind glyph and a 2-line title, `domain · age` with a status pill while queued, processing, or failed, an optional 3-line summary, and tag pills |
+| File | A file or PDF without a preview | `raised`: the carved file glyph and the file name, then the age and tag pills |
+
+- Tag pills never show a `#`. Images load in the background; until then, a `surface` block holds the exact image height, so nothing jumps.
+- More results load as the wall scrolls near its end, with a quiet `Load more` button below the wall as a fallback.
+- Up/Down and Ctrl+N/Ctrl+P move the selection one card in result order, scrolling it into view.
+- Clicking a card, or Enter, opens the reading sheet: a 540px `bg` panel with a `line` left border over the right of the wall, beside a backdrop of black at 45% that dims the rest of the wall. The search box stays live above it. The sheet shows the kind with its carved glyph (click to filter `kind:<kind>`), `Open ↗` when the item has a link, and a quiet `×` close button, then a 21px title, the time (`Dec 20 · 18:12`) with a status pill while queued, processing, or failed, tags, a 360px full-resolution image, quiet inline note, summary, content, files, and borderless bottom actions, inside a 24px gutter. Clicking the backdrop, `×`, or Esc closes it.
+- Clicking the reading sheet's image opens a lightbox over the whole overlay.
 
 ### Web app
 

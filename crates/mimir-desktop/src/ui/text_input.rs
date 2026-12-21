@@ -15,7 +15,8 @@ use super::theme;
 
 const KEY_CONTEXT: &str = "TextInput";
 const MULTILINE_KEY_CONTEXT: &str = "TextInput multiline";
-const CURSOR_WIDTH: Pixels = px(2.);
+const CURSOR_WIDTH: Pixels = px(1.5);
+const CURSOR_INSET: Pixels = px(2.);
 const SELECTION_COLOR: u32 = 0xd4a2_544d;
 const MASK: &str = "•";
 
@@ -623,7 +624,9 @@ impl Element for InputText {
 
         let selection = input.shown_range(buffer.selection());
         let (highlights, highlight_color) = if selection.is_empty() {
-            let caret = Bounds::new(layout.origin + cursor, size(CURSOR_WIDTH, line_height));
+            let caret_height = (line_height - CURSOR_INSET * 2.).max(px(10.));
+            let caret_origin = layout.origin + cursor + point(px(0.), CURSOR_INSET);
+            let caret = Bounds::new(caret_origin, size(CURSOR_WIDTH, caret_height));
             (vec![caret], rgb(theme::ACCENT))
         } else {
             (

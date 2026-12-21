@@ -1,4 +1,6 @@
+use std::cell::Cell;
 use std::mem;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,6 +42,7 @@ const SEARCH_KEY_CONTEXT: &str = "Launcher && !TextInput";
 const TOAST_DURATION: Duration = Duration::from_secs(4);
 const ERROR_TOAST_DURATION: Duration = Duration::from_secs(8);
 const SAVED_FEEDBACK: Duration = Duration::from_millis(700);
+const SHEET_WIDTH: f32 = 540.;
 
 actions!(
     launcher,
@@ -174,7 +177,10 @@ pub struct Launcher {
     toast: Option<Toast>,
     toast_expiry: Task<()>,
     search: Entity<TextInput>,
-    list_scroll: UniformListScrollHandle,
+    list_scroll: ScrollHandle,
+    wall: results::Wall,
+    reveal_selected: Rc<Cell<bool>>,
+    is_detail_open: bool,
     commands_scroll: UniformListScrollHandle,
     trash_scroll: UniformListScrollHandle,
     rail_scroll: ScrollHandle,
@@ -255,7 +261,10 @@ impl Launcher {
             toast: None,
             toast_expiry: Task::ready(()),
             search,
-            list_scroll: UniformListScrollHandle::new(),
+            list_scroll: ScrollHandle::new(),
+            wall: results::Wall::default(),
+            reveal_selected: Rc::new(Cell::new(false)),
+            is_detail_open: false,
             commands_scroll: UniformListScrollHandle::new(),
             trash_scroll: UniformListScrollHandle::new(),
             rail_scroll: ScrollHandle::new(),
@@ -403,6 +412,7 @@ impl Launcher {
         self.page_serial += 1;
         self.refocus = Some(Refocus::Page);
         self.resets_on_open = false;
+        self.is_detail_open = false;
         self.inspector.is_enlarged = false;
         cx.notify();
     }
@@ -447,6 +457,7 @@ impl Launcher {
 
     pub(super) fn close_window(&mut self) {
         self.page_serial += 1;
+        self.is_detail_open = false;
         self.resets_on_open = true;
         self.window_requests.send(WindowCommand::Hide);
     }
@@ -479,11 +490,8 @@ impl Launcher {
         {
             self.show_toast(toast, cx);
         }
-        if let Some(index) = state.selected
-            && (!is_same_item || state.selected != self.state.selected)
-        {
-            self.list_scroll
-                .scroll_to_item(index, ScrollStrategy::Nearest);
+        if state.selected.is_some() && (!is_same_item || state.selected != self.state.selected) {
+            self.reveal_selected.set(true);
         }
         let has_new_context = self.shows_commands(cx) && state.detail != self.state.detail;
         self.state = state;
@@ -532,7 +540,8 @@ impl Launcher {
                 self.confirm_field(window, cx);
             }
             Page::Browse if self.shows_commands(cx) => self.run_command(cx),
-            Page::Browse => self.recall.send(RecallCommand::Copy),
+            Page::Browse if self.is_detail_open => self.recall.send(RecallCommand::Copy),
+            Page::Browse => self.open_detail(cx),
             Page::Trash | Page::Plugins => {}
             Page::Capture(_) => self.save_capture(cx),
             Page::Profiles(_) => {
@@ -562,8 +571,11 @@ impl Launcher {
     fn edit(&mut self, _: &Edit, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(name) = self.picked_profile() {
             self.edit_profile(&name, cx);
-        } else if matches!(self.page, Page::Browse) && !self.shows_commands(cx) {
+        } else if self.shows_items(cx) && self.is_detail_open {
             self.edit_item(window, cx);
+        } else if self.shows_items(cx) {
+            self.open_detail(cx);
+            cx.on_next_frame(window, Self::edit_item);
         }
     }
 
@@ -644,9 +656,55 @@ impl Launcher {
         matches!(self.page, Page::Browse) && !self.shows_commands(cx)
     }
 
-    fn render_detail(&self, window: &Window, cx: &Context<Self>) -> Div {
-        self.inspector
-            .render(&self.state, &self.fonts.mono, window, cx)
+    fn render_detail(&self, window: &Window, cx: &Context<Self>) -> Option<Div> {
+        let is_shown =
+            self.is_detail_open && self.shows_items(cx) && self.inspector.item_id().is_some();
+        is_shown.then(|| {
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .child(
+                    div()
+                        .id("sheet-backdrop")
+                        .flex_1()
+                        .h_full()
+                        .occlude()
+                        .cursor_pointer()
+                        .bg(gpui::black().opacity(0.45))
+                        .on_click(cx.listener(|launcher, _, _, cx| launcher.close_detail(cx))),
+                )
+                .child(
+                    div()
+                        .id("reading-sheet")
+                        .flex()
+                        .flex_none()
+                        .w(px(SHEET_WIDTH))
+                        .h_full()
+                        .occlude()
+                        .border_l_1()
+                        .border_color(rgb(theme::BORDER))
+                        .bg(rgb(theme::BACKGROUND))
+                        .child(
+                            self.inspector
+                                .render(&self.state, &self.fonts.mono, window, cx),
+                        ),
+                )
+        })
+    }
+
+    fn layout_wall(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.shows_items(cx) {
+            return;
+        }
+        let is_near_end = self.wall.measure(&self.state.items, &self.list_scroll);
+        if is_near_end && self.state.next_cursor.is_some() {
+            self.load_more();
+        }
+        let shown: Vec<Arc<Image>> = self.wall.shown_images(&self.state).cloned().collect();
+        for image in &shown {
+            self.keep_image(image, window, cx);
+        }
     }
 
     fn render_page(&self, window: &Window, cx: &Context<Self>) -> Div {
@@ -654,7 +712,14 @@ impl Launcher {
             Page::Browse if self.shows_commands(cx) => {
                 commands::render(&self.palette_state, &self.commands_scroll, cx)
             }
-            Page::Browse => results::render(&self.state, &self.list_scroll, cx),
+            Page::Browse => results::Canvas {
+                state: &self.state,
+                wall: &self.wall,
+                scroll: &self.list_scroll,
+                reveal: &self.reveal_selected,
+                mono: &self.fonts.mono,
+            }
+            .render(cx),
             Page::Trash => trash::render(&self.state.trash, &self.trash_scroll, cx),
             Page::Capture(form) => form.render(window, cx),
             Page::Garden(review) => review.render(cx),
@@ -677,7 +742,6 @@ impl Launcher {
     }
 
     fn render_workspace(&self, message: Option<Div>, window: &Window, cx: &Context<Self>) -> Div {
-        let shows_items = self.shows_items(cx);
         let top_bar = TopBar {
             route: self.page.route(),
             title: self.page.title(),
@@ -693,25 +757,20 @@ impl Launcher {
                     .relative()
                     .flex()
                     .flex_col()
+                    .flex_1()
                     .min_w_0()
-                    .map(|column| {
-                        if shows_items {
-                            column.flex_none().w(px(results::LIST_WIDTH))
-                        } else {
-                            column.flex_1()
-                        }
-                    })
                     .child(top_bar.render(cx))
                     .child(
                         div()
+                            .relative()
                             .flex()
                             .flex_1()
                             .min_h_0()
-                            .child(self.render_page(window, cx)),
+                            .child(self.render_page(window, cx))
+                            .children(self.render_detail(window, cx)),
                     )
                     .children(message.map(|message| self.place_toast(message))),
             )
-            .children(shows_items.then(|| self.render_detail(window, cx)))
     }
 
     fn place_toast(&self, message: Div) -> Div {
@@ -823,6 +882,7 @@ impl Focusable for Launcher {
 
 impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.layout_wall(window, cx);
         self.sync_window(window, cx);
 
         let message = toast::message(

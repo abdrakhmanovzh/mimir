@@ -263,6 +263,8 @@ type ItemSummary = {
 	resolved_category: string?,
 	resolved_tags: { string },
 	preview_blob_id: string?,
+	preview_width: number?,
+	preview_height: number?,
 	created_at: number,
 	updated_at: number,
 }

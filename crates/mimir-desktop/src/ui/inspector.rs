@@ -1,11 +1,12 @@
 use chrono::Utc;
 use gpui::{
-    AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, FontWeight, Hsla, ScrollHandle,
+    AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, FontWeight, ScrollHandle,
     SharedString, Stateful, Window, div, point, prelude::*, px, rgb,
 };
 use mimir_protocol::{BlobSummary, ItemDetail, ItemSummary, SearchFilter, UpdateItemRequest};
 
 use super::form::{button, steady_button};
+use super::icons::{self, icon};
 use super::launcher::Launcher;
 use super::preview::{body, contained, image, label_text, plugin_blocks, text_section};
 use super::rail::tooltip;
@@ -148,8 +149,6 @@ impl Inspector {
             .flex_1()
             .min_w_0()
             .h_full()
-            .border_l_1()
-            .border_color(Hsla::from(rgb(theme::BORDER)).opacity(0.7))
             .bg(rgb(theme::BACKGROUND));
         let Some(item) = self.item.as_deref() else {
             return pane;
@@ -323,13 +322,7 @@ fn render_meta(item: &ItemSummary, cx: &Context<Launcher>) -> Div {
                 .text_color(rgb(theme::TEXT_MUTED))
                 .hover(|kind| kind.text_color(rgb(theme::TEXT)))
                 .on_click(cx.listener(move |launcher, _, _, cx| launcher.filter_by(&filter, cx)))
-                .child(
-                    div()
-                        .flex_none()
-                        .size(px(8.))
-                        .rounded(px(2.))
-                        .bg(rgb(theme::topic_color(&kind))),
-                )
+                .child(icon(icons::for_kind(&kind), 14., theme::TEXT_MUTED))
                 .child(div().min_w_0().truncate().child(kind)),
         )
         .child(div().flex_1())
@@ -349,6 +342,23 @@ fn render_meta(item: &ItemSummary, cx: &Context<Launcher>) -> Div {
                 }))
                 .child(format!("Open {site} ↗"))
         }))
+        .child(
+            div()
+                .id("close-sheet")
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(22.))
+                .rounded(px(theme::RADIUS))
+                .cursor_pointer()
+                .text_size(px(15.))
+                .text_color(rgb(theme::TEXT_MUTED))
+                .hover(|close| close.bg(rgb(theme::RAISED)).text_color(rgb(theme::TEXT)))
+                .tooltip(tooltip("Close (Esc)"))
+                .on_click(cx.listener(|launcher, _, _, cx| launcher.close_detail(cx)))
+                .child("×"),
+        )
 }
 
 fn render_subtitle(item: &ItemSummary) -> Div {

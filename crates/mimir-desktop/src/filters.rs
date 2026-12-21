@@ -58,6 +58,32 @@ pub fn with_filter(query: &str, filter: &SearchFilter) -> String {
     terms.join(" ")
 }
 
+#[must_use]
+pub fn effective_query(query: &str, kind: Option<&str>, tag: Option<&str>) -> String {
+    let mut combined = query.trim().to_string();
+    if let Some(kind) = kind
+        && active_kind(&combined).is_none()
+    {
+        combined = with_filter(&combined, &SearchFilter::Kind(kind.to_string()));
+    }
+    if let Some(tag) = tag
+        && !mentions_tag(&combined, tag)
+    {
+        combined = with_filter(&combined, &SearchFilter::Tag(tag.to_string()));
+    }
+    combined
+}
+
+fn mentions_tag(query: &str, tag: &str) -> bool {
+    parse_search_query(query)
+        .filters
+        .into_iter()
+        .any(|term| match term.filter {
+            SearchFilter::Tag(existing) => existing.eq_ignore_ascii_case(tag),
+            _ => false,
+        })
+}
+
 fn positive_filters(query: &str) -> impl Iterator<Item = SearchFilter> {
     parse_search_query(query)
         .filters
@@ -201,6 +227,45 @@ mod tests {
             assert_eq!(switched, expected, "{query:?} {topic:?}");
             let is_on = has_topic(&switched, &topic);
             assert_eq!(is_on, !has_topic(query, &topic), "{query:?} {topic:?}");
+        }
+    }
+
+    #[test]
+    fn effective_query_combines_rail_filters_with_typed_search() {
+        let cases = [
+            ("", None, None, ""),
+            ("", Some("screenshot"), None, "kind:screenshot"),
+            (
+                "login",
+                Some("screenshot"),
+                Some("design"),
+                "login kind:screenshot tag:design",
+            ),
+            (
+                "kind:article",
+                Some("screenshot"),
+                Some("design"),
+                "kind:article tag:design",
+            ),
+            (
+                "-tag:design",
+                Some("screenshot"),
+                Some("design"),
+                "-tag:design kind:screenshot",
+            ),
+            (
+                "tag:rust",
+                None,
+                Some("Deep Work"),
+                r#"tag:rust tag:"Deep Work""#,
+            ),
+        ];
+        for (query, kind, tag, expected) in cases {
+            assert_eq!(
+                effective_query(query, kind, tag),
+                expected,
+                "{query:?} {kind:?} {tag:?}"
+            );
         }
     }
 }

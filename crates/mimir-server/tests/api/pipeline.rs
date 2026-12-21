@@ -626,12 +626,26 @@ async fn preview_generation_keeps_the_original_blob() {
         blobs.push((blob.role.as_str(), blob.width, blob.height));
     }
     blobs.sort_unstable();
+    let listed: Page<ItemSummary> = app.get("/v1/items").await.json();
+    let listed_dims: Vec<(Option<u32>, Option<u32>)> = listed
+        .items
+        .iter()
+        .map(|summary| (summary.preview_width, summary.preview_height))
+        .collect();
 
     assert_eq!(
-        blobs,
-        vec![
-            (BlobRole::Original.as_str(), None, None),
-            (BlobRole::Preview.as_str(), Some(64), Some(32)),
-        ]
+        (
+            blobs,
+            (item.summary.preview_width, item.summary.preview_height),
+            listed_dims,
+        ),
+        (
+            vec![
+                (BlobRole::Original.as_str(), None, None),
+                (BlobRole::Preview.as_str(), Some(64), Some(32)),
+            ],
+            (Some(64), Some(32)),
+            vec![(Some(64), Some(32))],
+        )
     );
 }

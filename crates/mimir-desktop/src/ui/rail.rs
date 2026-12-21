@@ -57,6 +57,7 @@ impl Rail<'_> {
                     .overflow_y_scroll()
                     .track_scroll(self.scroll)
                     .child(self.render_all(cx))
+                    .children(self.render_types(cx))
                     .children(self.render_tags(cx))
                     .children(self.render_collections(cx)),
                 scrollbar::vertical("rail-scrollbar", self.scroll),
@@ -79,38 +80,73 @@ impl Rail<'_> {
     }
 
     fn render_all(&self, cx: &Context<Launcher>) -> Stateful<Div> {
-        let is_active = self.is_browsing()
-            && self.state.active_collection.is_none()
-            && !has_any_topic(self.query);
+        let is_active =
+            self.is_browsing() && !self.state.has_rail_filter() && !has_any_topic(self.query);
         let total = Some(self.state.facets.total).filter(|total| *total > 0);
         row("all", Lead::Dot(theme::TEXT), "All", total, is_active)
             .on_click(cx.listener(|launcher, _, _, cx| launcher.show_all(cx)))
     }
 
-    fn topic_row(
-        &self,
-        id: impl Into<ElementId>,
-        lead: Lead,
-        label: impl Into<SharedString>,
-        count: Option<u64>,
-        topic: SearchFilter,
-        cx: &Context<Launcher>,
-    ) -> AnyElement {
-        let is_active = self.is_browsing() && has_topic(self.query, &topic);
-        row(id, lead, label, count, is_active)
-            .on_click(cx.listener(move |launcher, _, _, cx| launcher.show_topic(&topic, cx)))
-            .into_any_element()
+    fn render_types(&self, cx: &Context<Launcher>) -> Vec<AnyElement> {
+        section(
+            "Types",
+            self.state.facets.kinds.iter().map(|kind| {
+                let id = SharedString::from(format!("kind-{}", kind.name));
+                let lead = Lead::Glyph(icons::for_kind(&kind.name));
+                let label = kind_label(&kind.name);
+                let is_active = self.is_browsing()
+                    && (self.state.active_kind.as_deref() == Some(kind.name.as_str())
+                        || has_topic(self.query, &SearchFilter::Kind(kind.name.clone())));
+                let name = kind.name.clone();
+                row(id, lead, label, Some(kind.count), is_active)
+                    .on_click(cx.listener(move |launcher, _, _, cx| {
+                        launcher.show_kind(name.clone(), cx);
+                    }))
+                    .into_any_element()
+            }),
+        )
     }
 
     fn render_tags(&self, cx: &Context<Launcher>) -> Vec<AnyElement> {
-        let tags = self.state.facets.tags.iter().take(MAX_TAGS);
+        let mut tags: Vec<(String, Option<u64>)> = self
+            .state
+            .facets
+            .tags
+            .iter()
+            .take(MAX_TAGS)
+            .map(|tag| (tag.name.clone(), Some(tag.count)))
+            .collect();
+        if let Some(active) = &self.state.active_tag
+            && !tags
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(active))
+        {
+            let count = self
+                .state
+                .facets
+                .tags
+                .iter()
+                .find(|tag| tag.name.eq_ignore_ascii_case(active))
+                .map(|tag| tag.count);
+            tags.push((active.clone(), count));
+        }
         section(
             "Tags",
-            tags.map(|tag| {
-                let id = SharedString::from(format!("tag-{}", tag.name));
-                let lead = Lead::Dot(theme::topic_color(&tag.name));
-                let topic = SearchFilter::Tag(tag.name.clone());
-                self.topic_row(id, lead, tag.name.clone(), Some(tag.count), topic, cx)
+            tags.into_iter().map(|(name, count)| {
+                let id = SharedString::from(format!("tag-{name}"));
+                let lead = Lead::Dot(theme::topic_color(&name));
+                let is_active = self.is_browsing()
+                    && (self
+                        .state
+                        .active_tag
+                        .as_deref()
+                        .is_some_and(|active| active.eq_ignore_ascii_case(&name))
+                        || has_topic(self.query, &SearchFilter::Tag(name.clone())));
+                row(id, lead, name.clone(), count, is_active)
+                    .on_click(cx.listener(move |launcher, _, _, cx| {
+                        launcher.show_tag(name.clone(), cx);
+                    }))
+                    .into_any_element()
             }),
         )
     }
@@ -152,6 +188,21 @@ impl Rail<'_> {
             row(label, Lead::Glyph(path), label, count, self.route == route)
                 .on_click(cx.listener(move |launcher, _, _, cx| launcher.navigate(route, cx)))
         })
+    }
+}
+
+fn kind_label(kind: &str) -> SharedString {
+    match kind {
+        "article" => SharedString::from("Articles"),
+        "bookmark" => SharedString::from("Bookmarks"),
+        "file" => SharedString::from("Files"),
+        "image" => SharedString::from("Images"),
+        "note" => SharedString::from("Notes"),
+        "reference" => SharedString::from("Reference"),
+        "screenshot" => SharedString::from("Screenshots"),
+        "snippet" => SharedString::from("Snippets"),
+        "unknown" => SharedString::from("Other"),
+        other => SharedString::from(other.to_string()),
     }
 }
 

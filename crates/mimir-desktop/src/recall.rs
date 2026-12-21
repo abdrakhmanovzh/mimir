@@ -89,8 +89,12 @@ pub struct RecallState {
     pub query: String,
     pub collections: Arc<Vec<CollectionSummary>>,
     pub active_collection: Option<String>,
+    pub active_kind: Option<String>,
+    pub active_tag: Option<String>,
     pub results_query: Option<String>,
     pub results_collection: Option<String>,
+    pub results_kind: Option<String>,
+    pub results_tag: Option<String>,
     pub items: Arc<Vec<ItemSummary>>,
     pub next_cursor: Option<String>,
     pub searching: bool,
@@ -112,6 +116,13 @@ impl RecallState {
     fn is_showing_current_results(&self) -> bool {
         self.results_query.as_ref() == Some(&self.query)
             && self.results_collection == self.active_collection
+            && self.results_kind == self.active_kind
+            && self.results_tag == self.active_tag
+    }
+
+    #[must_use]
+    pub const fn has_rail_filter(&self) -> bool {
+        self.active_collection.is_some() || self.active_kind.is_some() || self.active_tag.is_some()
     }
 
     #[must_use]
@@ -138,6 +149,9 @@ impl RecallState {
 pub enum RecallCommand {
     SetQuery(String),
     SetCollection(Option<String>),
+    SetKind(Option<String>),
+    SetTag(Option<String>),
+    ClearFilters,
     NextCollection,
     PreviousCollection,
     SelectNext,

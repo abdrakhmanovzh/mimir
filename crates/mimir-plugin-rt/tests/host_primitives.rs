@@ -40,6 +40,8 @@ fn hook_context() -> HookContext {
             resolved_category: None,
             resolved_tags: vec![],
             preview_blob_id: None,
+            preview_width: None,
+            preview_height: None,
             created_at: 1_000,
             updated_at: 1_000,
         },

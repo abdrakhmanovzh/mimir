@@ -1,191 +1,489 @@
-use std::ops::Range;
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use chrono::Utc;
 use gpui::{
-    AnyElement, Context, Div, FontWeight, Hsla, Image, ObjectFit, SharedString, Stateful,
-    StyledImage, UniformListScrollHandle, div, img, prelude::*, px, rgb, uniform_list,
+    Context, Div, FontWeight, Hsla, Image, ObjectFit, ScrollHandle, SharedString, Stateful,
+    StyledImage, div, img, point, prelude::*, px, rgb,
 };
 use mimir_protocol::{ItemStatus, ItemSummary};
 
+use super::form::button;
 use super::icons::{self, icon};
 use super::launcher::Launcher;
+use super::masonry::{self, CardKind};
 use super::scrollbar;
 use super::theme;
 use crate::presentation::{self, Tag};
 use crate::recall::{ConnectionStatus, RecallState};
 
-pub const LIST_WIDTH: f32 = 360.;
-const ROW_HEIGHT: f32 = 56.;
-const LEAD_SIZE: f32 = 36.;
-const LEAD_RADIUS: f32 = 4.;
-const GLYPH_SIZE: f32 = 15.;
-const ROW_TAG_WIDTH: f32 = 84.;
-const MAX_TAGS: usize = 2;
-const PREFETCH_ROWS: usize = 6;
+const CARD_RADIUS: f32 = 8.;
+const GLYPH_SIZE: f32 = 14.;
+const MAX_TAGS: usize = 3;
+const RENDER_MARGIN: f32 = 480.;
+const LOAD_AHEAD: f32 = 720.;
+const FALLBACK_VIEWPORT: f32 = 720.;
 
-pub fn render(
-    state: &RecallState,
-    scroll: &UniformListScrollHandle,
-    cx: &Context<Launcher>,
-) -> Div {
-    let pane = div()
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_w_0()
-        .h_full()
-        .children(problem(state).map(|error| {
-            div()
-                .p_3()
-                .pb_0()
-                .child(banner(theme::DANGER, error.to_string().into()))
-        }));
-    if state.items.is_empty() {
-        return pane.child(centered(empty_message(state)));
-    }
-
-    let items = Arc::clone(&state.items);
-    let thumbnails = Arc::clone(&state.thumbnails);
-    let selected = state.selected;
-    let has_more = state.next_cursor.is_some();
-    let rows = uniform_list(
-        "results",
-        items.len(),
-        cx.processor(move |launcher, visible: Range<usize>, window, cx| {
-            if has_more && visible.end + PREFETCH_ROWS >= items.len() {
-                launcher.load_more();
-            }
-            let now = Utc::now().timestamp_millis();
-            visible
-                .filter_map(|index| items.get(index).map(|item| (index, item)))
-                .map(|(index, item)| {
-                    let thumbnail = item
-                        .preview_blob_id
-                        .as_ref()
-                        .and_then(|blob_id| thumbnails.get(blob_id));
-                    if let Some(image) = thumbnail {
-                        launcher.keep_image(image, window, cx);
-                    }
-                    let row = Row {
-                        item,
-                        thumbnail,
-                        is_selected: selected == Some(index),
-                        now,
-                    };
-                    let id = item.id.clone();
-                    row.render(index)
-                        .on_click(cx.listener(move |launcher, _, _, cx| {
-                            launcher.open_item(id.clone(), cx);
-                        }))
-                })
-                .collect::<Vec<_>>()
-        }),
-    );
-    pane.child(scrollbar::overlay(
-        rows.track_scroll(scroll).flex_1().px_3().pt_2().pb_3(),
-        scrollbar::for_list("results-scrollbar", scroll),
-    ))
+#[derive(Default)]
+pub struct Wall {
+    source: Option<Arc<Vec<ItemSummary>>>,
+    col_width: f32,
+    columns: Vec<Vec<usize>>,
+    tops: Vec<f32>,
+    heights: Vec<f32>,
+    content_height: f32,
+    shown: Vec<bool>,
 }
 
-struct Row<'a> {
+impl Wall {
+    pub fn measure(&mut self, items: &Arc<Vec<ItemSummary>>, scroll: &ScrollHandle) -> bool {
+        let viewport = scroll.bounds();
+        let col_width = masonry::column_width(viewport.size.width.as_f32());
+        let is_current = self
+            .source
+            .as_ref()
+            .is_some_and(|source| Arc::ptr_eq(source, items))
+            && (self.col_width - col_width).abs() < 0.5;
+        if !is_current {
+            self.pack(items, col_width);
+        }
+        let view_height = match viewport.size.height.as_f32() {
+            height if height > 0. => height,
+            _ => FALLBACK_VIEWPORT,
+        };
+        let scroll_top = -scroll.offset().y.as_f32();
+        let (low, high) = (
+            scroll_top - RENDER_MARGIN,
+            scroll_top + view_height + RENDER_MARGIN,
+        );
+        self.shown = self
+            .tops
+            .iter()
+            .zip(&self.heights)
+            .map(|(top, height)| {
+                let top = masonry::PADDING + top;
+                top + height >= low && top <= high
+            })
+            .collect();
+        self.content_height + masonry::PADDING * 2. - (scroll_top + view_height) < LOAD_AHEAD
+    }
+
+    fn pack(&mut self, items: &Arc<Vec<ItemSummary>>, col_width: f32) {
+        self.columns = masonry::pack_columns(items, masonry::COLUMNS, col_width, masonry::GAP);
+        self.heights = items
+            .iter()
+            .map(|item| masonry::estimate_height(item, col_width))
+            .collect();
+        self.tops = vec![0.; items.len()];
+        self.content_height = 0.;
+        for column in &self.columns {
+            let mut y = 0.;
+            for &index in column {
+                if let (Some(top), Some(height)) =
+                    (self.tops.get_mut(index), self.heights.get(index))
+                {
+                    *top = y;
+                    y += height + masonry::GAP;
+                }
+            }
+            self.content_height = self.content_height.max(y - masonry::GAP);
+        }
+        self.col_width = col_width;
+        self.source = Some(Arc::clone(items));
+    }
+
+    pub fn shown_images<'a>(
+        &'a self,
+        state: &'a RecallState,
+    ) -> impl Iterator<Item = &'a Arc<Image>> {
+        state
+            .items
+            .iter()
+            .zip(&self.shown)
+            .filter(|(_, is_shown)| **is_shown)
+            .filter_map(|(item, _)| state.thumbnail(item))
+    }
+
+    fn is_shown(&self, index: usize) -> bool {
+        self.shown.get(index).copied().unwrap_or(true)
+    }
+}
+
+pub struct Canvas<'a> {
+    pub state: &'a RecallState,
+    pub wall: &'a Wall,
+    pub scroll: &'a ScrollHandle,
+    pub reveal: &'a Rc<Cell<bool>>,
+    pub mono: &'a SharedString,
+}
+
+impl Canvas<'_> {
+    pub fn render(&self, cx: &Context<Launcher>) -> Div {
+        let state = self.state;
+        let pane = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .children(problem(state).map(|error| {
+                div()
+                    .px_4()
+                    .pt_3()
+                    .child(banner(theme::DANGER, error.to_string().into()))
+            }));
+        if state.items.is_empty() {
+            return pane.child(centered(empty_message(state)));
+        }
+        let is_packed = self
+            .wall
+            .source
+            .as_ref()
+            .is_some_and(|source| Arc::ptr_eq(source, &state.items));
+        let columns = if is_packed {
+            self.wall.columns.clone()
+        } else {
+            masonry::pack_columns(
+                &state.items,
+                masonry::COLUMNS,
+                masonry::column_width(self.scroll.bounds().size.width.as_f32()),
+                masonry::GAP,
+            )
+        };
+        let col_width = if is_packed {
+            self.wall.col_width
+        } else {
+            masonry::column_width(self.scroll.bounds().size.width.as_f32())
+        };
+        let now = Utc::now().timestamp_millis();
+        let wall = div().flex().items_start().gap(px(masonry::GAP)).children(
+            columns
+                .into_iter()
+                .map(|column| self.render_column(&column, col_width, now, cx)),
+        );
+        let viewport = div()
+            .id("results")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(self.scroll)
+            .p(px(masonry::PADDING))
+            .child(wall)
+            .children(state.next_cursor.is_some().then(|| {
+                div().flex().justify_center().pt_4().pb_2().child(
+                    button("load-more", "Load more", theme::TEXT_MUTED)
+                        .px_3()
+                        .on_click(cx.listener(|launcher, _, _, _| launcher.load_more())),
+                )
+            }));
+        pane.child(scrollbar::overlay(
+            viewport,
+            scrollbar::vertical("results-scrollbar", self.scroll),
+        ))
+    }
+
+    fn render_column(
+        &self,
+        column: &[usize],
+        col_width: f32,
+        now: i64,
+        cx: &Context<Launcher>,
+    ) -> Div {
+        let state = self.state;
+        let selected_slot = state
+            .selected
+            .and_then(|selected| column.iter().position(|index| *index == selected));
+        let cards = column.iter().filter_map(|&index| {
+            let item = state.items.get(index)?;
+            let card = Card {
+                item,
+                kind: CardKind::of(item),
+                thumbnail: self
+                    .wall
+                    .is_shown(index)
+                    .then(|| state.thumbnail(item))
+                    .flatten(),
+                is_selected: state.selected == Some(index),
+                col_width,
+                now,
+                mono: self.mono,
+            };
+            let id = item.id.clone();
+            Some(
+                card.render(index)
+                    .on_click(cx.listener(move |launcher, _, _, cx| {
+                        launcher.open_card(id.clone(), cx);
+                    })),
+            )
+        });
+        let column_div = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .gap(px(masonry::GAP))
+            .children(cards);
+        match selected_slot {
+            Some(slot) => {
+                let (reveal, scroll) = (Rc::clone(self.reveal), self.scroll.clone());
+                column_div.on_children_prepainted(move |bounds, window, _| {
+                    if !reveal.get() {
+                        return;
+                    }
+                    reveal.set(false);
+                    let Some(card) = bounds.get(slot) else {
+                        return;
+                    };
+                    let viewport = scroll.bounds();
+                    let inset = px(masonry::PADDING);
+                    let above = card.top() - (viewport.top() + inset);
+                    let below = card.bottom() - (viewport.bottom() - inset);
+                    let shift = if above < px(0.) {
+                        -above
+                    } else if below > px(0.) {
+                        -below.min(above)
+                    } else {
+                        return;
+                    };
+                    let offset = scroll.offset();
+                    let floor = -scroll.max_offset().y;
+                    let target = point(offset.x, (offset.y + shift).clamp(floor, px(0.)));
+                    let scroll = scroll.clone();
+                    window.on_next_frame(move |window, _| {
+                        scroll.set_offset(target);
+                        window.refresh();
+                    });
+                })
+            }
+            None => column_div,
+        }
+    }
+}
+
+struct Card<'a> {
     item: &'a ItemSummary,
+    kind: CardKind,
     thumbnail: Option<&'a Arc<Image>>,
     is_selected: bool,
+    col_width: f32,
     now: i64,
+    mono: &'a SharedString,
 }
 
-impl Row<'_> {
+impl Card<'_> {
     fn render(&self, index: usize) -> Stateful<Div> {
-        div()
+        let shell = div()
             .id(index)
+            .group("card")
+            .relative()
             .flex()
-            .items_center()
-            .gap_3()
+            .flex_col()
             .w_full()
-            .h(px(ROW_HEIGHT))
-            .px_2()
-            .rounded(px(theme::CARD_RADIUS))
-            .cursor_pointer()
-            .map(|row| {
-                if self.is_selected {
-                    row.bg(rgb(theme::ACTIVE))
-                } else {
-                    row.hover(|row| row.bg(rgb(theme::RAISED)))
-                }
-            })
-            .child(self.render_lead())
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(2.))
-                    .child(self.render_heading())
-                    .child(self.render_details()),
-            )
+            .rounded(px(CARD_RADIUS))
+            .overflow_hidden()
+            .cursor_pointer();
+        let shell = match self.kind {
+            CardKind::Image => shell.child(self.render_image()),
+            CardKind::Cover => shell
+                .child(self.render_image())
+                .child(self.render_cover_footer()),
+            CardKind::Note => shell.child(self.render_note()),
+            CardKind::Snippet => shell.child(self.render_snippet()),
+            CardKind::Link => shell.child(self.render_link()),
+            CardKind::File => shell.child(self.render_file()),
+        };
+        shell.child(self.render_ring())
     }
 
-    fn render_lead(&self) -> AnyElement {
-        match self.thumbnail {
-            Some(image) => img(Arc::clone(image))
-                .flex_none()
-                .size(px(LEAD_SIZE))
-                .rounded(px(LEAD_RADIUS))
-                .object_fit(ObjectFit::Cover)
-                .with_fallback(|| div().into_any_element())
-                .into_any_element(),
-            None => div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .size(px(LEAD_SIZE))
-                .rounded(px(LEAD_RADIUS))
-                .bg(rgb(theme::SURFACE))
-                .child(icon(
-                    icons::for_kind(&self.item.resolved_kind),
-                    GLYPH_SIZE,
-                    theme::TEXT_MUTED,
-                ))
-                .into_any_element(),
+    fn render_ring(&self) -> Div {
+        let ring = div().absolute().inset_0().rounded(px(CARD_RADIUS));
+        if self.is_selected {
+            ring.border_2().border_color(rgb(theme::BRONZE))
+        } else {
+            ring.border_1()
+                .border_color(gpui::transparent_black())
+                .group_hover("card", |ring| {
+                    ring.border_color(Hsla::from(rgb(theme::TEXT_FAINT)).opacity(0.35))
+                })
         }
     }
 
-    fn render_heading(&self) -> Div {
-        let age = presentation::age(self.item.created_at, self.now);
+    fn render_image(&self) -> Div {
+        let height =
+            masonry::card_image_height(self.item, self.kind, self.col_width).unwrap_or_default();
         div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(13.))
-                    .line_height(px(18.))
-                    .text_color(rgb(theme::TEXT))
-                    .when(self.is_selected, |title| {
-                        title.font_weight(FontWeight::MEDIUM)
-                    })
-                    .child(presentation::headline(&presentation::title(self.item))),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(px(11.))
-                    .line_height(px(16.))
-                    .text_color(rgb(theme::TEXT_FAINT))
-                    .font_features(theme::tabular_numbers())
-                    .child(age),
-            )
+            .flex_none()
+            .w_full()
+            .h(px(height))
+            .bg(rgb(theme::SURFACE))
+            .children(self.thumbnail.map(|image| {
+                img(Arc::clone(image))
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
+                    .with_fallback(|| div().into_any_element())
+            }))
     }
 
-    fn render_details(&self) -> Div {
+    fn render_cover_footer(&self) -> Div {
+        let tags = presentation::tags(self.item);
         let origin =
-            presentation::domain(self.item).unwrap_or_else(|| presentation::excerpt(self.item));
+            presentation::domain(self.item).unwrap_or_else(|| self.item.resolved_kind.clone());
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .px_3()
+            .py(px(10.))
+            .bg(rgb(theme::RAISED))
+            .child(title_text(&presentation::title(self.item)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        meta_text(format!("{origin} · {}", self.age()))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .children(status_pill(self.item.status)),
+            )
+            .children(tag_row(&tags))
+    }
+
+    fn render_note(&self) -> Div {
+        let title = masonry::note_title(self.item);
+        let body = div()
+            .text_size(px(13.))
+            .line_clamp(masonry::BODY_LINES)
+            .text_ellipsis()
+            .child(masonry::note_body(self.item));
+        let body = match title {
+            Some(_) => body.line_height(px(19.)).text_color(rgb(theme::TEXT_MUTED)),
+            None => body.line_height(px(20.)).text_color(rgb(theme::TEXT)),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .p_3()
+            .bg(rgb(theme::RAISED))
+            .children(title.map(title_text))
+            .child(body)
+            .child(self.render_footer())
+    }
+
+    fn render_snippet(&self) -> Div {
+        let body = masonry::note_body(self.item);
+        let title = masonry::snippet_title(self.item, &body);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .p_3()
+            .rounded(px(CARD_RADIUS))
+            .border_1()
+            .border_color(rgb(theme::BORDER))
+            .bg(rgb(theme::SURFACE))
+            .children(title.as_deref().map(title_text))
+            .child(
+                div()
+                    .font_family(self.mono.clone())
+                    .text_size(px(12.))
+                    .line_height(px(18.))
+                    .text_color(rgb(theme::TEXT))
+                    .line_clamp(masonry::BODY_LINES)
+                    .text_ellipsis()
+                    .child(body),
+            )
+            .child(self.render_footer())
+    }
+
+    fn render_link(&self) -> Div {
+        let tags = presentation::tags(self.item);
+        let origin = presentation::domain(self.item).unwrap_or_else(|| "link".to_string());
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .p_3()
+            .bg(rgb(theme::RAISED))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .h(px(18.))
+                            .child(self.glyph()),
+                    )
+                    .child(
+                        title_text(&presentation::title(self.item))
+                            .flex_1()
+                            .min_w_0(),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(18.))
+                    .child(
+                        meta_text(format!("{origin} · {}", self.age()))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .children(status_pill(self.item.status)),
+            )
+            .children(masonry::link_summary(self.item).map(|summary| {
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(18.))
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .line_clamp(masonry::SUMMARY_LINES)
+                    .text_ellipsis()
+                    .child(summary)
+            }))
+            .children(tag_row(&tags))
+    }
+
+    fn render_file(&self) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .p_3()
+            .bg(rgb(theme::RAISED))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(18.))
+                    .child(self.glyph())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT))
+                            .child(presentation::headline(&presentation::title(self.item))),
+                    ),
+            )
+            .child(self.render_footer())
+    }
+
+    fn render_footer(&self) -> Div {
         let tags = presentation::tags(self.item);
         div()
             .flex()
@@ -193,23 +491,54 @@ impl Row<'_> {
             .gap(px(6.))
             .h(px(18.))
             .overflow_hidden()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(11.))
-                    .line_height(px(16.))
-                    .text_color(rgb(theme::TEXT_FAINT))
-                    .child(origin),
-            )
-            .children(
-                tags.into_iter()
-                    .take(MAX_TAGS)
-                    .map(|tag| tag_pill(tag).max_w(px(ROW_TAG_WIDTH))),
-            )
+            .child(meta_text(self.age()).flex_none())
             .children(status_pill(self.item.status))
+            .children(tags.into_iter().take(MAX_TAGS).map(tag_pill))
     }
+
+    fn glyph(&self) -> gpui::Svg {
+        icon(
+            icons::for_kind(&self.item.resolved_kind),
+            GLYPH_SIZE,
+            theme::TEXT_MUTED,
+        )
+    }
+
+    fn age(&self) -> String {
+        presentation::age(self.item.created_at, self.now)
+    }
+}
+
+fn title_text(text: &str) -> Div {
+    div()
+        .text_size(px(13.))
+        .line_height(px(18.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(theme::TEXT))
+        .line_clamp(masonry::TITLE_LINES)
+        .text_ellipsis()
+        .child(presentation::headline(text))
+}
+
+fn meta_text(text: String) -> Div {
+    div()
+        .text_size(px(11.))
+        .line_height(px(16.))
+        .text_color(rgb(theme::TEXT_FAINT))
+        .font_features(theme::tabular_numbers())
+        .child(text)
+}
+
+fn tag_row(tags: &[Tag<'_>]) -> Option<Div> {
+    (!tags.is_empty()).then(|| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .h(px(18.))
+            .overflow_hidden()
+            .children(tags.iter().take(MAX_TAGS).copied().map(tag_pill))
+    })
 }
 
 fn problem(state: &RecallState) -> Option<&str> {
@@ -226,6 +555,9 @@ fn empty_message(state: &RecallState) -> &'static str {
     match state.results_query.as_deref().map(str::trim) {
         None if problem(state).is_some() => "",
         None => "Loading your vault...",
+        Some("") if state.results_kind.is_some() || state.results_tag.is_some() => {
+            "No matching items"
+        }
         Some("") if state.results_collection.is_some() => "This collection is empty",
         Some("") => "Your vault is empty",
         Some(_) => "No matching items",

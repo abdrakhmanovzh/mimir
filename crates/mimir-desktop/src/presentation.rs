@@ -6,7 +6,6 @@ use crate::capture::{CLIPBOARD_IMAGE_FILENAME, SCREENSHOT_FILENAME};
 
 const MAX_BODY_CHARS: usize = 20_000;
 const MAX_HEADLINE_CHARS: usize = 300;
-const MAX_EXCERPT_CHARS: usize = 360;
 const TRACEBACK_MARKER: &str = "stack traceback:";
 const MINUTE_MS: i64 = 60_000;
 const HOUR_MS: i64 = 60 * MINUTE_MS;
@@ -27,7 +26,7 @@ pub fn title(item: &ItemSummary) -> String {
         .to_string()
 }
 
-fn is_capture_filename(title: &str) -> bool {
+pub fn is_capture_filename(title: &str) -> bool {
     [SCREENSHOT_FILENAME, CLIPBOARD_IMAGE_FILENAME]
         .iter()
         .any(|filename| title.eq_ignore_ascii_case(filename))
@@ -114,24 +113,6 @@ where
     let is_this_year = local(now).is_some_and(|today| today.year() == date.year());
     let day = if is_this_year { "%b %-d" } else { "%b %-d, %Y" };
     date.format(&format!("{day}{time}")).to_string()
-}
-
-pub fn excerpt(item: &ItemSummary) -> String {
-    let title = single_line(&title(item));
-    let text = [
-        item.resolved_summary.as_deref(),
-        item.user_note.as_deref(),
-        item.raw_text.as_deref(),
-    ]
-    .into_iter()
-    .filter_map(present)
-    .map(single_line)
-    .find(|text| *text != title);
-    let mut excerpt = text
-        .or_else(|| domain(item))
-        .unwrap_or_else(|| item.resolved_kind.clone());
-    truncate_chars(&mut excerpt, MAX_EXCERPT_CHARS);
-    excerpt
 }
 
 pub fn body(detail: &ItemDetail) -> Option<String> {

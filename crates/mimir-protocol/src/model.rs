@@ -249,6 +249,10 @@ pub struct ItemSummary {
     pub resolved_category: Option<String>,
     pub resolved_tags: Vec<String>,
     pub preview_blob_id: Option<String>,
+    #[serde(default)]
+    pub preview_width: Option<u32>,
+    #[serde(default)]
+    pub preview_height: Option<u32>,
     pub created_at: i64,
     pub updated_at: i64,
 }
