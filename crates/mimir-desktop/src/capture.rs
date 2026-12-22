@@ -1,7 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gpui::{Image, ImageFormat};
 use mimir_cli::capture::{
     CLIPBOARD_IMAGE_FILENAME, Capture, PNG_MIME, SCREENSHOT_FILENAME, format_tags, non_blank,
     parse_tags, read_files, single_url,
@@ -11,6 +10,8 @@ use mimir_client_sdk::UploadFile;
 use mimir_platform::{Clipboard, ClipboardContent, PlatformError, ScreenshotCapturer};
 use mimir_protocol::CreateItemRequest;
 
+use crate::picture::Picture;
+
 const MAX_TEXT_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -18,7 +19,7 @@ pub enum CaptureDraft {
     Text(String),
     Files {
         files: Vec<UploadFile>,
-        preview: Option<Arc<Image>>,
+        preview: Option<Arc<Picture>>,
     },
 }
 
@@ -88,10 +89,10 @@ impl CaptureDraft {
     }
 
     fn from_files(files: Vec<UploadFile>) -> Self {
-        let preview = files.first().and_then(|file| {
-            let format = ImageFormat::from_mime_type(&file.mime_type)?;
-            Some(Arc::new(Image::from_bytes(format, file.bytes.to_vec())))
-        });
+        let preview = files
+            .first()
+            .and_then(|file| Picture::from_mime(&file.mime_type, &file.bytes))
+            .map(Arc::new);
         Self::Files { files, preview }
     }
 

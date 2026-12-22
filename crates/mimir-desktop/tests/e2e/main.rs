@@ -9,6 +9,7 @@ mod garden;
 mod instance;
 mod instant;
 mod plugins;
+mod preview;
 mod profiles;
 mod recall;
 

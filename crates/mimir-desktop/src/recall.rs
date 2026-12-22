@@ -3,7 +3,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use gpui::Image;
 use mimir_platform::Clipboard;
 use mimir_plugin_rt::PluginPreview;
 use mimir_protocol::{
@@ -12,6 +11,7 @@ use mimir_protocol::{
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::picture::Picture;
 use crate::plugins::ClientPlugins;
 use mimir_cli::capture::Capture;
 use mimir_cli::error::{MimirError, MimirResult};
@@ -103,10 +103,10 @@ pub struct RecallState {
     pub search_error: Option<String>,
     pub selected: Option<usize>,
     pub detail: Loadable<Arc<ItemDetail>>,
-    pub preview: Loadable<Arc<Image>>,
+    pub preview: Loadable<Arc<Picture>>,
     pub custom_preview: Option<Arc<PluginPreview>>,
     pub facets: VaultFacets,
-    pub thumbnails: Arc<HashMap<String, Arc<Image>>>,
+    pub thumbnails: Arc<HashMap<String, Arc<Picture>>>,
     pub connection: ConnectionStatus,
     pub pending_delete: Option<String>,
     pub trash: TrashState,
@@ -133,7 +133,7 @@ impl RecallState {
     }
 
     #[must_use]
-    pub fn thumbnail(&self, item: &ItemSummary) -> Option<&Arc<Image>> {
+    pub fn thumbnail(&self, item: &ItemSummary) -> Option<&Arc<Picture>> {
         let blob_id = item.preview_blob_id.as_ref()?;
         self.thumbnails.get(blob_id)
     }

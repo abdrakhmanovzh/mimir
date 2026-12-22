@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
 
-use gpui::ImageFormat;
 use mimir_protocol::{BlobRole, BlobSummary, ItemDetail};
+
+use crate::picture::PictureFormat;
 
 const MAX_FILE_NAME_CHARS: usize = 80;
 const MAX_DIRECT_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
@@ -24,9 +25,7 @@ pub fn preview_blob_id(detail: &ItemDetail) -> Option<&str> {
 }
 
 fn is_direct_image(blob: &BlobSummary) -> bool {
-    let mime = blob.mime_type.split(';').next().unwrap_or_default().trim();
-    blob.byte_size <= MAX_DIRECT_IMAGE_BYTES
-        && ImageFormat::from_mime_type(&mime.to_ascii_lowercase()).is_some()
+    blob.byte_size <= MAX_DIRECT_IMAGE_BYTES && PictureFormat::from_mime(&blob.mime_type).is_some()
 }
 
 #[must_use]

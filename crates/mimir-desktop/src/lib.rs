@@ -2,6 +2,7 @@ pub mod capture;
 pub mod files;
 pub mod gpu;
 pub mod palette;
+pub mod picture;
 pub mod plugins;
 pub mod recall;
 pub mod route;

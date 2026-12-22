@@ -4,7 +4,7 @@ Mimir is a self-hostable, extendable personal capture vault for saving anything 
 
 ## 1. Design Principles
 
-1. **OS-level capture first**: The primary client is a native GPU-rendered desktop app in a floating overlay window, built in Rust with GPUI—no Electron, no WebView wrappers.
+1. **OS-level capture first**: The primary client is a native GPU-rendered desktop app in an ordinary resizable window, built in Rust with [Rune](https://github.com/anomalyco/rune) and `rune-kit`—no Electron, no WebView wrappers.
 2. **Strict server/client decoupling**: The desktop client and server never share internal state or database access. Everything communicates through a versioned HTTP/SSE protocol (`mimir-protocol` + `mimir-client-sdk`), so anyone can fork the client or build new ones (TUI, mobile, web, CLI).
 3. **Small fixed primitives, infinite semantic types**: Core stores only three raw input primitives—URL, text, and binary blobs. Semantic kinds (`article`, `image`, `screenshot`, `arxiv-paper`, etc.) are open strings owned by plugins.
 4. **Everything policy-driven is a plugin**: Authentication, content extraction, System 1 AI classification, archival, and custom UI previews are Luau plugins. Cloning and running Mimir defaults to zero-auth local mode (`auth-none`).
@@ -29,7 +29,7 @@ mimir/
 │   ├── mimir-client-sdk/   (Typed async Rust client for the public API)
 │   ├── mimir-platform/     (Profiles, IPC wake, managed server; `desktop` feature: screen capture, clipboard, tray, notifications)
 │   ├── mimir-cli/          (Headless `mimir` CLI and `mimir mcp`, no GUI dependencies)
-│   ├── mimir-desktop/      (Optional `mimir-desktop` GPUI launcher, vault browser, client plugin host)
+│   ├── mimir-desktop/      (Optional `mimir-desktop` Rune desktop app, vault browser, client plugin host)
 │   └── mimir-testkit/      (Test-only: in-process server, managed-server fixture, fake model endpoints)
 ├── plugins/
 │   ├── auth-none/          (Default single-owner local auth)
@@ -78,14 +78,14 @@ The workspace builds three binaries:
 |---|---|---|
 | `mimir-server` | `mimir-server` | The headless HTTP/SSE server and job worker |
 | `mimir` | `mimir-cli` | The headless CLI (`profile`, `ai`, `garden`, `collection`, `item`, `trash`, `plugins`, `facets`) and the `mimir mcp` server for AI agents |
-| `mimir-desktop` | `mimir-desktop` | The optional GPUI floating launcher, tray, and instant capture |
+| `mimir-desktop` | `mimir-desktop` | The optional Rune desktop window, tray, and instant capture |
 
-- `mimir-server` and `mimir` are headless and cross-platform: neither links GPUI, a display server, D-Bus, or a clipboard library, so both run on servers, in containers, and over SSH.
+- `mimir-server` and `mimir` are headless and cross-platform: neither links Rune, a display server, D-Bus, or a clipboard library, so both run on servers, in containers, and over SSH.
 - The `desktop` feature of `mimir-platform` adds what needs a desktop session: Wayland/X11 clipboard, region screenshots through the XDG Desktop Portal, StatusNotifierItem tray, D-Bus notifications, and opening files and links. These native backends are Linux-only today; macOS has the clipboard, and other systems report these features as unsupported. Only `mimir-desktop` enables it; `mimir-cli` uses `mimir-platform` with `default-features = false`.
 - `mimir-cli` owns every client module that needs no display: argument parsing, profiles, plugin settings, the gardener, vault commands, MCP, presentation, and the shared `MimirError`. `mimir-desktop` reuses them and adds only the GUI, recall, palette, client plugins, and desktop services.
 - The launcher commands of `mimir` (`start`, `toggle`, `show`, `hide`, `capture`, `capture-screenshot`, `quit`) first wake a running launcher over IPC. Only when none is running does `mimir` replace itself with `mimir-desktop`, found through `MIMIR_DESKTOP_BIN`, next to the `mimir` executable, or on `PATH`, forwarding the same command and options. Without `mimir-desktop` installed, those commands fail with a message pointing at the CLI; every other command works the same.
 - `mimir-desktop` and `mimir-cli` **never** depend on `mimir-core`, `mimir-storage`, or `mimir-server`.
-- `mimir-core` **never** depends on SQLite, Postgres, S3, Axum, or GPUI.
+- `mimir-core` **never** depends on SQLite, Postgres, S3, Axum, or Rune.
 
 ---
 
@@ -510,7 +510,7 @@ All endpoints are mounted under `/v1` and speak JSON (with multipart/binary stre
 | `GET /v1/collections` / `POST /v1/collections` | List or create manual/smart collections |
 | `PATCH /v1/collections/:id` / `DELETE /v1/collections/:id` | Update or remove a collection |
 | `POST /v1/collections/:id/items` / `DELETE /v1/collections/:id/items/:item_id` | Add or remove manual collection membership |
-| `GET /v1/facets` | Item and trash totals plus per-kind, per-tag, and per-category counts for the rail |
+| `GET /v1/facets` | Item and trash totals plus per-kind, per-tag, and per-category counts for the filter strip |
 | `GET /v1/plugins` | Inspect loaded plugins, status, permissions, config schema, sanitized config, and which secrets are set |
 | `PATCH /v1/plugins/:id` | Owner only. Enable, disable, or reconfigure a plugin (`{ "enabled": bool, "config": { key: value \| null } }`); reloads the registry live and persists to `mimir.toml` |
 | `POST /v1/plugins/:id/actions/:action` | Run the `plugin.action` hook of an enabled plugin with an optional `{ "input": ... }` body and return `{ plugin_id, action, result }` |
@@ -547,27 +547,41 @@ All endpoints are mounted under `/v1` and speak JSON (with multipart/binary stre
 | **Global Wake** | XDG Desktop Portal `GlobalShortcuts` + fast local IPC CLI (`mimir toggle`, `mimir capture`, `mimir capture-screenshot`) for compositor keybinds; `mimir` starts `mimir-desktop` when no launcher is running | Carbon / CGEvent hotkey + IPC CLI | `RegisterHotKey` + IPC CLI |
 | **Region Screenshot** | XDG Desktop Portal `Screenshot` (with optional compositor backend) | ScreenCaptureKit / native capture | Windows Graphics Capture API |
 | **Clipboard** | Wayland/X11 native clipboard (text, URL, PNG image) | `NSPasteboard` | Win32 Clipboard |
-| **Background Presence** | StatusNotifierItem tray + daemonized GPUI window | Menu bar item | System tray icon |
+| **Background Presence** | StatusNotifierItem tray + daemonized Rune window | Menu bar item | System tray icon |
 
-### Launcher UX Flows (GPUI)
+### Desktop UX Flows (Rune)
 
-- **Start (`mimir start`)**: Starts the launcher in the tray without opening its window, e.g. from the desktop's autostart. It does nothing when the launcher is already running.
-- **Summon (`mimir toggle`)**: Opens the 1200×720 overlay centered on the screen when it is closed, and closes it to the tray when it is open. Ctrl+W also closes it to the tray, and so does Esc once there is nothing left to step back from.
+`mimir-desktop` is one process: a tokio runtime owns the services (`RecallHandle`, `PaletteHandle`, `ProfileSwitcher`, the tray, IPC, and the client plugin host), and the main thread runs the Rune event loop. The UI lives in `crates/mimir-desktop/src/ui/`:
+
+| Module | Role |
+|---|---|
+| `app.rs` | Builds the Rune `App`, forwards recall, palette, and profile changes into the UI state through `AppHandle::update`, and serves `WindowRequest`s (toggle, show, hide, capture, screenshot, quit) |
+| `state.rs` | `Ui`, the one state value every view reads: the latest `RecallState` and `PaletteState`, the route, the open forms, and the decoded images |
+| `actions.rs` | Everything the keyboard and the pointer can do, as methods on `Ui` |
+| `shell.rs`, `browse.rs`, `reading.rs`, `capture.rs`, `trash.rs`, `settings/` | Views: plain functions from `&Ui` to a Rune element tree |
+| `theme.rs`, `widgets.rs`, `icons.rs` | Tokens, shared controls, and glyphs (see `docs/design-system.md`) |
+| `sample.rs` | Sample data for `mimir-desktop preview`, which renders any screen to a PNG without a display |
+
+The views are built from Rune's own elements with the tokens in `theme.rs`; `rune-kit` supplies the switches, spinners, and scroll bars. Images travel through the services as `Picture` (`src/picture.rs`): encoded bytes and their format, with no UI type attached. The UI decodes them with Rune's `ImageCache` when a card or the detail sheet needs them. Work that waits (saving, testing a profile, a gardener review) runs on the tokio runtime and posts its result back with `AppHandle::update`.
+
+- **Start (`mimir start`)**: Starts the app in the tray without opening its window, e.g. from the desktop's autostart. It does nothing when the app is already running.
+- **Summon (`mimir toggle`)**: Opens the window (1280×820, resizable, at least 860×560) when it is hidden or behind other windows, and hides it to the tray when it has focus. `mimir show` and `mimir hide` do one or the other. Ctrl+W and the window's close button also hide it to the tray; the state stays as it was. `mimir quit`, Ctrl+Q, or the tray menu ends the process after pending edits are saved.
 - **Capture Mode**:
-  - `+ Capture`, or Ctrl+Shift+V, opens the capture form with the clipboard contents.
-  - `mimir capture`, `mimir capture-screenshot`, and the tray menu save instantly in the background and confirm with a desktop notification; the launcher never opens.
-  - `--note`, or the shortcuts inside the window, open the form instead → optional 1-line note/tag → Enter saves. The form opens inside the overlay when it is already open, and as a small overlay otherwise. Ctrl+Shift+S hides the overlay before taking the screenshot and brings it back with the form.
-  - Drag & drop any file onto the window → saves as blob item.
-- **Workspace**: Two columns in the 1200×720 overlay: a 200px tags rail, and a search box above a 3-column masonry wall that fills the rest (about 1000px). Every view is a route: Browse, Trash, or Settings (Classifier, Profiles, Gardener, Plugins). Esc goes back one step at a time: lightbox, pending delete, focused field, reading sheet, then search, and finally closes the overlay. Other views return to Browse.
-  - **Rail**: All, Types, the top 16 tags, and Collections, with live counts from `GET /v1/facets`, then Trash and Settings. Counts reload on connect, refresh, and every change to the vault. Picking a type, tag, or collection sets `active_kind`, `active_tag`, or `active_collection` in the recall state, tracked separately from the search box and combined with whatever is typed there; picking the same row again clears it, and All clears every rail filter and the search box. A tag the search box already filters by (`tag:<name>`) also shows as active.
-  - **Search** (`/` or Ctrl+K): Type to live-search (`kind:screenshot rust`, free text, tags). `>` lists commands across the full width right of the rail, with no reading pane.
-  - **Masonry wall**: Items flow in result order into whichever of the three columns is currently shortest (`ui/masonry.rs`), so mixed content stays balanced. Each card renders by content: bare screenshots and images as full-bleed images at their natural aspect, items with a preview as a cover image above a title footer, notes as their text, snippets as mono text, and links and files as compact cards with a kind glyph. Image heights come from `preview_width` and `preview_height` on `ItemSummary`, which storage reads by joining the preview blob, so cards never jump when their image arrives. Thumbnails load in the background, six at a time, and only cards near the viewport decode their image. The next page loads as the wall scrolls near its end. Up/Down and Ctrl+N/Ctrl+P move the selection, which scrolls into view. Enter, or a click, opens the reading sheet; Ctrl+C copies, Ctrl+O opens the link, Ctrl+R reprocesses, and Ctrl+D twice deletes, with or without the sheet.
-  - **Reading sheet** (a 540px sheet over the right of the wall, beside a dimmed backdrop; Ctrl+E opens it and edits the title): Enter copies while it is open. Clicking the backdrop, `×`, or Esc closes it, and so does changing route, picking a rail topic, filtering from the sheet, or closing the overlay. It shows the full-resolution original image in a 360px frame, which opens in a lightbox over the whole overlay. Title and note save when they lose focus. Your tags are bronze and automatic tags are teal; `+` accepts an automatic tag and `×` removes a tag for good, also after reprocessing. The top row shows the kind, which filters by `kind:<kind>` when clicked, and `Open ↗` for items with a link, then `×` to close. Below the title are the time and, while it is not ready, the status. Click a tag to filter by it. Attached files open from a private runtime directory or save to a chosen path.
-  - **Trash**: Restore an item, or click twice to delete it forever. `Empty trash` in the top bar arms, then `Confirm empty` deletes everything in the trash with `DELETE /v1/trash`; Esc or leaving the page disarms it.
-  - **Plugins** (`Settings → Plugins`, or `Plugins` in the command palette): The server's plugins from `GET /v1/plugins`, with their version, status, hooks, and permissions. Every plugin except the auth plugin has an Enable/Disable button. `Configure` opens the classifier or gardener settings, or, for any other plugin with a config schema, a form built from that schema: on/off toggles, text, numbers, comma-separated lists, and JSON objects. Secret fields stay masked, show "Saved (leave blank to keep)" when set, and have a Clear toggle. Every change goes through `PATCH /v1/plugins/:id` and applies live, on local and remote profiles alike. Below them, the client plugins loaded by the desktop app, with their status and any load error.
-- **Taxonomy Gardener (Ctrl+Shift+G, or `Taxonomy Gardener` in the command palette)**:
-  - Opens the settings form until the gardener is enabled, then the review. `Settings → Gardener` always opens the form, where `Run review` starts a review, saving any changes first. The classifier and gardener forms read their settings from `GET /v1/plugins` and save them with `PATCH /v1/plugins/:id`, so they work on remote profiles and never restart the server. Applying a review updates the classifier's `tags` and `tag_descriptions` the same way.
-  - Review list: Up/Down moves, Space or a click toggles a suggestion, Enter applies, Ctrl+Enter applies and reprocesses the matching items, Ctrl+R runs it again.
+  - `Clipboard` beside the search box, or Ctrl+Shift+V, opens the capture form with the clipboard contents. Pasting an image into the search box does the same.
+  - `mimir capture`, `mimir capture-screenshot`, and the tray menu save instantly in the background and confirm with a desktop notification; the window never opens.
+  - `--note`, or the shortcuts inside the window, open the form instead → optional note and tags → Ctrl+Enter saves. The form is a panel over the window, which is brought forward when it was hidden. `Screenshot`, or Ctrl+Shift+S, hides the window before taking the screenshot and brings it back with the form.
+  - Drag & drop any file onto the window → opens the form with the files attached.
+- **Workspace**: A full-bleed window with a top bar (the mark and wordmark, the profile and its connection dot, search, capture, Trash, Settings, and appearance) and, on Browse, a filter strip above the wall. There is no sidebar. Every view is a route: Browse, Trash, or Settings (Classifier, Profiles, Gardener, Plugins). Esc goes back one step at a time: lightbox, filter popover, capture form, a settings sub-form, pending delete, focused field, detail sheet, other routes back to Browse, the search text, and finally the filters.
+  - **Filters**: Type tabs with live counts from `GET /v1/facets`, and `Tags` and `Collections` popovers with counts. Counts reload on connect, refresh, and every change to the vault. Picking a type, tag, or collection sets `active_kind`, `active_tag`, or `active_collection` in the recall state, tracked separately from the search box and combined with whatever is typed there; picking the same entry again clears it, `All` clears the type, and an active tag or collection shows as a removable `#tag ×` in the strip. Clicking the profile name in the top bar opens `Settings → Profiles`.
+  - **Search** (`/` or Ctrl+K): Type to live-search (`kind:screenshot rust`, free text, tags). `>` lists the built-in commands and those of `ui.commands` plugins in a panel under the box; Up/Down moves and Enter runs.
+  - **Masonry wall**: Items flow in result order into whichever column is currently shortest (`ui/browse.rs`), and the number of columns follows the width of the page. Every item is a card with the same radius, border and selection ring. Items with a preview are shown as the picture alone, with the title on hover; everything else is a text card with a title, a few lines of summary, note or code, and your tags as quiet text. Image heights come from `preview_width` and `preview_height` on `ItemSummary`, which storage reads by joining the preview blob, so cards never jump when their image arrives. Thumbnails load in the background, six at a time. The next page loads as the wall scrolls to its end. Arrows and Ctrl+N/Ctrl+P move the selection, which scrolls into view. Enter, or a click, opens the detail sheet; Ctrl+C copies, Ctrl+O opens the link, Ctrl+R reprocesses, and Ctrl+D or Delete twice moves the item to the trash, with or without the sheet. New and changed items arrive over the server's event stream and update the wall in place.
+  - **Detail sheet** (a centered sheet over the dimmed wall; Ctrl+E opens it and edits the title): Esc, `×`, or a click outside closes it. It shows the full-resolution original image, which opens in a lightbox over the whole window with `Fit` and `Actual size`. Title and note are inline fields that save when they lose focus or the window hides. Your tags are filled monochrome chips and automatic tags are dashed; `✓` accepts an automatic tag and `×` removes a tag for good, also after reprocessing; `Add tag` takes comma-separated tags. The toolbar opens the link, copies, reprocesses, and deletes in two steps. Below are the source link, the summary, the content for notes, snippets, and uploaded files (scraped page text stays indexed but is not shown), the attached files, which open from a private runtime directory or save to a path chosen in the system file dialog, and the blocks of `ui.preview` plugins.
+  - **Trash**: Restore an item, or click `Delete` and then `Delete forever`. `Empty trash` arms, then `Delete all N forever` deletes everything in the trash with `DELETE /v1/trash`; Esc or `Cancel` disarms it.
+  - **Profiles** (`Settings → Profiles`, Ctrl+Shift+P): Every profile with its address and sign-in. `Use` switches, `Edit` and `Add profile` open a form for local or remote profiles with `Test connection` (Ctrl+T), and the trash button deletes in two steps.
+  - **Plugins** (`Settings → Plugins`, or `Plugins` in the command palette): The server's plugins from `GET /v1/plugins`, with their version, hooks, and permissions. Every plugin except the auth plugin has an on/off switch. `Configure` opens the classifier or gardener settings, or, for any other plugin with a config schema, a form built from that schema: switches, text, numbers, comma-separated lists, and JSON objects. Secret fields stay masked, show "Saved (leave blank to keep)" when set, and have Keep / Clear. Only changed fields are sent, through `PATCH /v1/plugins/:id`, and apply live on local and remote profiles alike. Below them, the client plugins loaded by the desktop app, with their status and any load error.
+- **Taxonomy Gardener (Ctrl+Shift+G, `Settings → Gardener`, or `Run the gardener` in the command palette)**:
+  - One page holds the review card and, below it, the gardener's model settings. `Run the gardener` saves any changes, enables the plugin if needed, and starts a review. The classifier and gardener forms read their settings from `GET /v1/plugins` and save them with `PATCH /v1/plugins/:id`, so they work on remote profiles and never restart the server. Applying a review updates the classifier's `tags` and `tag_descriptions` the same way.
+  - Review: each suggestion has a checkbox. `Apply` applies the checked ones, `Apply and reprocess` (Ctrl+Enter) also reprocesses the matching items, and `Run again` (Ctrl+R) starts over.
 
 ---
 
@@ -643,10 +657,10 @@ Each phase delivers complete, tested modules rather than shallow prototypes:
   - Native Rust host primitives (`mimir.http`, `mimir.json`, `mimir.base64`, `mimir.html`, `mimir.image`).
   - Complete `extractor-web` and `classifier-system1` Luau plugins, structured search query parser, and `docs/plugins.md` agent authoring guide.
   - Verified against real URLs (direct images, articles, non-HTML files) and mock System 1 decision endpoints.
-- **Phase 3 — Native GPUI Desktop Launcher**
-  - `mimir-platform` (global shortcuts, IPC wake, and, behind its `desktop` feature, region screenshots, clipboard, tray), the headless `mimir` CLI in `mimir-cli`, and `mimir-desktop` (GPUI window, capture flows, live search, rich native previews, local managed server + remote profile switching, client-side Luau plugin hooks).
+- **Phase 3 — Native Rune Desktop App**
+  - `mimir-platform` (global shortcuts, IPC wake, and, behind its `desktop` feature, region screenshots, clipboard, tray), the headless `mimir` CLI in `mimir-cli`, and `mimir-desktop` (Rune window, capture flows, live search, rich native previews, local managed server + remote profile switching, client-side Luau plugin hooks).
 - **Phase 4 — Personal Self-Hosting Polish, Web App & Power Plugins**
-  - **No-TOML desktop UX**: manage profiles (add/edit/remove/test connection) and settings directly in the GPUI app and via `mimir profile ...` CLI commands (`desktop.toml` remains internal storage).
+  - **No-TOML desktop UX**: manage profiles (add/edit/remove/test connection) and settings directly in the desktop app and via `mimir profile ...` CLI commands (`desktop.toml` remains internal storage).
   - **No-TOML AI setup**: `mimir ai status|enable|disable|configure` and the launcher's classifier settings edit the endpoint, key, tags, and tag threshold through `PATCH /v1/plugins/classifier-system1`. The change applies live on the server of the active profile, local or remote, or of the one given with `--profile`; the server persists it to its own `mimir.toml`. An API key is sent once and never shown again: `GET /v1/plugins` only reports that it is set. `--json` prints the plugin as the server returns it.
   - **Taxonomy gardener**: `mimir garden status|enable|disable|configure|run` and the launcher's `Taxonomy Gardener` set up the System 2 endpoint through `PATCH /v1/plugins/taxonomy-gardener` and apply its suggestions to the classifier's taxonomy the same way. `mimir garden run` attaches to the local server, or starts one for the duration of the command; `--json` prints the proposal and what was applied.
   - **CLI control**: these work on the active profile, or on the one given with `--profile`, and attach to the local server or start one for the duration of the command. `--json` prints the API response instead.

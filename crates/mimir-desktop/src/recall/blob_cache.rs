@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use gpui::{Image, ImageFormat};
 use mimir_client_sdk::{BlobDownload, BlobResponse, Bytes, ClientError, ClientResult, MimirClient};
+
+use crate::picture::Picture;
 
 pub const DEFAULT_CAPACITY_BYTES: usize = 64 * 1024 * 1024;
 
@@ -12,14 +13,12 @@ pub struct CachedBlob {
     pub etag: Option<String>,
     pub content_type: String,
     pub bytes: Bytes,
-    pub image: Option<Arc<Image>>,
+    pub image: Option<Arc<Picture>>,
 }
 
 impl CachedBlob {
     fn new(item_id: &str, download: BlobDownload) -> Self {
-        let mime = download.content_type.split(';').next().unwrap_or_default();
-        let image = ImageFormat::from_mime_type(&mime.trim().to_ascii_lowercase())
-            .map(|format| Arc::new(Image::from_bytes(format, download.bytes.to_vec())));
+        let image = Picture::from_mime(&download.content_type, &download.bytes).map(Arc::new);
         Self {
             item_id: item_id.to_string(),
             etag: download.etag,
@@ -30,7 +29,7 @@ impl CachedBlob {
     }
 
     fn weight(&self) -> usize {
-        self.bytes.len() + self.image.as_ref().map_or(0, |image| image.bytes.len())
+        self.bytes.len() + self.image.as_ref().map_or(0, |image| image.len())
     }
 }
 

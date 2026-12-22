@@ -19,9 +19,10 @@ use tokio::runtime::{Builder, Runtime};
 use tracing_subscriber::EnvFilter;
 
 const DEFAULT_LOG_FILTER: &str = "warn,mimir_desktop=info,mimir_cli=info";
+const PREVIEW_COMMAND: &str = "preview";
 const USAGE: &str = "Usage: mimir-desktop [command] [options]
 
-Runs the Mimir launcher. Use mimir for every other command.
+Runs the Mimir desktop app. Use mimir for every other command.
 
 Commands:
   start              Start the launcher in the background without showing it
@@ -31,6 +32,8 @@ Commands:
   capture            Save the clipboard in the background
   capture-screenshot Select a screen region and save it in the background
   quit               Stop the launcher and the server it manages
+  preview            Render sample scenes headlessly, e.g.
+                     preview --snap out.png --scene browse [--theme dark]
 
 Options:
   --note             Open the form to add a note before saving (capture commands)
@@ -40,7 +43,20 @@ Options:
   -h, --help         Print this help";
 
 fn main() -> ExitCode {
-    let options = match parse_args(std::env::args().skip(1)) {
+    let mut arguments = std::env::args().skip(1).peekable();
+    if arguments
+        .next_if(|argument| argument == PREVIEW_COMMAND)
+        .is_some()
+    {
+        return match ui::preview(arguments.collect()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let options = match parse_args(arguments) {
         Ok(Invocation::Run(options)) => options,
         Ok(Invocation::Help) => {
             println!("{USAGE}");
@@ -164,6 +180,7 @@ fn launch(options: LaunchOptions) -> MimirResult<()> {
         requests,
         inbox,
         shutdown: services.shutdown_handle(),
+        runtime: services.runtime(),
     });
     services.join();
     outcome

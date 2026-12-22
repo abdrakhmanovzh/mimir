@@ -232,6 +232,11 @@ impl Services {
     }
 
     #[must_use]
+    pub fn runtime(&self) -> Handle {
+        self.runtime.handle().clone()
+    }
+
+    #[must_use]
     pub fn capture_sources(&self) -> CaptureSources {
         CaptureSources {
             runtime: self.runtime.handle().clone(),

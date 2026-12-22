@@ -24,7 +24,7 @@ impl SettingsSection {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Classifier => "Classifier",
+            Self::Classifier => "Auto-tagging",
             Self::Profiles => "Profiles",
             Self::Gardener => "Gardener",
             Self::Plugins => "Plugins",

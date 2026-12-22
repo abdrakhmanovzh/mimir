@@ -1341,7 +1341,7 @@ fn carry_selection(state: &RecallState, items: &[ItemSummary]) -> Option<usize> 
     })
 }
 
-fn preview_of(blob: &CachedBlob) -> Loadable<Arc<gpui::Image>> {
+fn preview_of(blob: &CachedBlob) -> Loadable<Arc<crate::picture::Picture>> {
     blob.image.as_ref().map_or_else(
         || Loadable::Failed(format!("cannot display {}", blob.content_type)),
         |image| Loadable::Ready(Arc::clone(image)),
