@@ -9,13 +9,7 @@ workspace = true
 
 [features]
 default = ["desktop"]
-desktop = [
-    "dep:ashpd",
-    "dep:async-trait",
-    "dep:ksni",
-    "dep:open",
-    "dep:wl-clipboard-rs",
-]
+desktop = ["dep:ashpd", "dep:async-trait", "dep:open"]
 
 [dependencies]
 async-trait = { workspace = true, optional = true }
@@ -36,8 +30,6 @@ rustix = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { workspace = true, optional = true }
-ksni = { workspace = true, optional = true }
-wl-clipboard-rs = { workspace = true, optional = true }
 
 [dev-dependencies]
 axum = { workspace = true }

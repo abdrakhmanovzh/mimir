@@ -12,10 +12,10 @@ use tokio::process::Command;
 use tokio::time::timeout;
 use url::Url;
 
+use super::into_png;
 use crate::command;
 use crate::error::{PlatformError, PlatformResult};
 
-const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 const NIRI_CAPTURE_TIMEOUT: Duration = Duration::from_secs(300);
 const NIRI_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -196,16 +196,6 @@ fn parse_niri_screenshot_event(line: &str) -> Option<NiriScreenshotEvent> {
                 NiriScreenshotEvent::Saved(std::path::PathBuf::from(path))
             }),
     )
-}
-
-fn into_png(data: Vec<u8>) -> PlatformResult<Bytes> {
-    if data.starts_with(PNG_SIGNATURE) {
-        Ok(Bytes::from(data))
-    } else {
-        Err(PlatformError::Screenshot(
-            "captured image is not a PNG".into(),
-        ))
-    }
 }
 
 fn is_installed(program: &str) -> bool {

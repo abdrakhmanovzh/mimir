@@ -6,15 +6,14 @@ use mimir_cli::error::{MimirError, MimirResult};
 use mimir_cli::instance::{Wake, wake};
 use mimir_cli::profile::ProfileStore;
 use mimir_desktop::palette::palette;
+use mimir_desktop::platform::{RuneClipboard, RuneNotifier};
 use mimir_desktop::plugins::ClientPlugins;
 use mimir_desktop::recall::recall;
 use mimir_desktop::services::{
     CaptureDevices, InstantCapture, Services, WindowCommand, WindowRequests,
 };
 use mimir_desktop::ui::{self, LauncherSession};
-use mimir_platform::{
-    Clipboard, Notifier, SystemClipboard, SystemNotifier, SystemScreenshot, paths,
-};
+use mimir_platform::{Clipboard, Notifier, SystemScreenshot, paths};
 use tokio::runtime::{Builder, Runtime};
 use tracing_subscriber::EnvFilter;
 
@@ -120,8 +119,7 @@ fn run(options: LaunchOptions) -> MimirResult<()> {
     let instant = instant_capture(options.action);
     let outcome = launch(options);
     if let (Some(capture), Err(err)) = (instant, &outcome) {
-        client_runtime()?
-            .block_on(SystemNotifier.notify(capture.failure_title(), &err.to_string()));
+        client_runtime()?.block_on(RuneNotifier.notify(capture.failure_title(), &err.to_string()));
     }
     outcome
 }
@@ -136,7 +134,7 @@ fn launch(options: LaunchOptions) -> MimirResult<()> {
     }
 
     let profiles = ProfileStore::load(options.config, options.profile)?;
-    let clipboard: Arc<dyn Clipboard> = Arc::new(SystemClipboard);
+    let clipboard: Arc<dyn Clipboard> = Arc::new(RuneClipboard);
     let plugins = ClientPlugins::load(profiles.plugins());
     let startup_warning = plugins.startup_warning();
     let client_plugins = plugins.statuses();
@@ -145,7 +143,7 @@ fn launch(options: LaunchOptions) -> MimirResult<()> {
     let devices = CaptureDevices {
         clipboard,
         screenshots: Arc::new(SystemScreenshot),
-        notifier: Arc::new(SystemNotifier),
+        notifier: Arc::new(RuneNotifier),
     };
     let (requests, inbox) = WindowRequests::channel();
     let services = match Services::start(

@@ -25,6 +25,7 @@ mimir-plugin-rt = { workspace = true }
 mimir-protocol = { workspace = true }
 rune = { workspace = true }
 rune-kit = { workspace = true }
+rune-notify = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["signal"] }

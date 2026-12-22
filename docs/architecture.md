@@ -27,9 +27,9 @@ mimir/
 │   ├── mimir-plugin-rt/    (mlua Luau sandbox, manifests, permissions, host primitives)
 │   ├── mimir-server/       (Axum HTTP/SSE server, background worker, CLI binary)
 │   ├── mimir-client-sdk/   (Typed async Rust client for the public API)
-│   ├── mimir-platform/     (Profiles, IPC wake, managed server; `desktop` feature: screen capture, clipboard, tray, notifications)
+│   ├── mimir-platform/     (Profiles, IPC wake, managed server; `desktop` feature: region screenshots, opening files and links, clipboard and notifier traits)
 │   ├── mimir-cli/          (Headless `mimir` CLI and `mimir mcp`, no GUI dependencies)
-│   ├── mimir-desktop/      (Optional `mimir-desktop` Rune desktop app, vault browser, client plugin host)
+│   ├── mimir-desktop/      (Optional `mimir-desktop` Rune desktop app, tray, clipboard, notifications, vault browser, client plugin host)
 │   └── mimir-testkit/      (Test-only: in-process server, managed-server fixture, fake model endpoints)
 ├── plugins/
 │   ├── auth-none/          (Default single-owner local auth)
@@ -81,7 +81,8 @@ The workspace builds three binaries:
 | `mimir-desktop` | `mimir-desktop` | The optional Rune desktop window, tray, and instant capture |
 
 - `mimir-server` and `mimir` are headless and cross-platform: neither links Rune, a display server, D-Bus, or a clipboard library, so both run on servers, in containers, and over SSH.
-- The `desktop` feature of `mimir-platform` adds what needs a desktop session: Wayland/X11 clipboard, region screenshots through the XDG Desktop Portal, StatusNotifierItem tray, D-Bus notifications, and opening files and links. These native backends are Linux-only today; macOS has the clipboard, and other systems report these features as unsupported. Only `mimir-desktop` enables it; `mimir-cli` uses `mimir-platform` with `default-features = false`.
+- `mimir-platform` never depends on Rune. Its `desktop` feature adds region screenshots, opening files and links, and the `Clipboard` and `Notifier` traits. Screenshots go through the XDG Desktop Portal on Linux, falling back to niri's own screenshot UI or `grim` + `slurp`, and through `screencapture -i` on macOS; Windows reports them as unsupported. Only `mimir-desktop` enables the feature; `mimir-cli` uses `mimir-platform` with `default-features = false`.
+- `mimir-desktop` implements the tray, the clipboard, and notifications in `src/platform/` on Rune's cross-platform backends (`rune::Tray`, `rune::clipboard`, and `rune-notify`) for Linux, macOS, and Windows. The launcher keeps running without a tray icon or notifications when the desktop offers none.
 - `mimir-cli` owns every client module that needs no display: argument parsing, profiles, plugin settings, the gardener, vault commands, MCP, presentation, and the shared `MimirError`. `mimir-desktop` reuses them and adds only the GUI, recall, palette, client plugins, and desktop services.
 - The launcher commands of `mimir` (`start`, `toggle`, `show`, `hide`, `capture`, `capture-screenshot`, `quit`) first wake a running launcher over IPC. Only when none is running does `mimir` replace itself with `mimir-desktop`, found through `MIMIR_DESKTOP_BIN`, next to the `mimir` executable, or on `PATH`, forwarding the same command and options. Without `mimir-desktop` installed, those commands fail with a message pointing at the CLI; every other command works the same.
 - `mimir-desktop` and `mimir-cli` **never** depend on `mimir-core`, `mimir-storage`, or `mimir-server`.
@@ -540,14 +541,15 @@ All endpoints are mounted under `/v1` and speak JSON (with multipart/binary stre
 1. **Local Managed Mode (default)**: On startup, checks for a running local `mimir-server` (via Unix domain socket on Linux/macOS or localhost port on Windows). If absent, spawns `mimir-server` as a managed child process with `auth-none` and SQLite+LocalFS in the OS data directory.
 2. **Remote Mode**: Points `mimir-client-sdk` at a remote `https://...` URL with the auth credentials expected by that server's auth plugin. Switching profiles requires no code changes.
 
-### OS-Level Capture & Global Invocation (`mimir-platform`)
+### OS-Level Capture & Global Invocation (`mimir-platform` & `mimir-desktop`)
 
 | Capability | Linux (Wayland / X11) | macOS | Windows |
 |---|---|---|---|
 | **Global Wake** | XDG Desktop Portal `GlobalShortcuts` + fast local IPC CLI (`mimir toggle`, `mimir capture`, `mimir capture-screenshot`) for compositor keybinds; `mimir` starts `mimir-desktop` when no launcher is running | Carbon / CGEvent hotkey + IPC CLI | `RegisterHotKey` + IPC CLI |
-| **Region Screenshot** | XDG Desktop Portal `Screenshot` (with optional compositor backend) | ScreenCaptureKit / native capture | Windows Graphics Capture API |
-| **Clipboard** | Wayland/X11 native clipboard (text, URL, PNG image) | `NSPasteboard` | Win32 Clipboard |
-| **Background Presence** | StatusNotifierItem tray + daemonized Rune window | Menu bar item | System tray icon |
+| **Region Screenshot** | XDG Desktop Portal `Screenshot`, then niri's screenshot UI or `grim` + `slurp` | `screencapture -i` | Not available yet; reported as unsupported |
+| **Clipboard** | `rune::clipboard`: Wayland/X11 (text, URL, PNG image) | `rune::clipboard`: `NSPasteboard` | `rune::clipboard`: Win32 clipboard (reads images offered as `PNG`, not bitmap-only ones) |
+| **Background Presence** | `rune::Tray`: StatusNotifierItem | `rune::Tray`: menu bar item | `rune::Tray`: notification area icon |
+| **Notifications** | `rune-notify`: `org.freedesktop.Notifications` | `rune-notify`: `UNUserNotificationCenter`, only from a bundled `.app` | `rune-notify`: toasts |
 
 ### Desktop UX Flows (Rune)
 
@@ -658,7 +660,7 @@ Each phase delivers complete, tested modules rather than shallow prototypes:
   - Complete `extractor-web` and `classifier-system1` Luau plugins, structured search query parser, and `docs/plugins.md` agent authoring guide.
   - Verified against real URLs (direct images, articles, non-HTML files) and mock System 1 decision endpoints.
 - **Phase 3 — Native Rune Desktop App**
-  - `mimir-platform` (global shortcuts, IPC wake, and, behind its `desktop` feature, region screenshots, clipboard, tray), the headless `mimir` CLI in `mimir-cli`, and `mimir-desktop` (Rune window, capture flows, live search, rich native previews, local managed server + remote profile switching, client-side Luau plugin hooks).
+  - `mimir-platform` (global shortcuts, IPC wake, and, behind its `desktop` feature, region screenshots), the headless `mimir` CLI in `mimir-cli`, and `mimir-desktop` (Rune window, tray, clipboard, notifications, capture flows, live search, rich native previews, local managed server + remote profile switching, client-side Luau plugin hooks).
 - **Phase 4 — Personal Self-Hosting Polish, Web App & Power Plugins**
   - **No-TOML desktop UX**: manage profiles (add/edit/remove/test connection) and settings directly in the desktop app and via `mimir profile ...` CLI commands (`desktop.toml` remains internal storage).
   - **No-TOML AI setup**: `mimir ai status|enable|disable|configure` and the launcher's classifier settings edit the endpoint, key, tags, and tag threshold through `PATCH /v1/plugins/classifier-system1`. The change applies live on the server of the active profile, local or remote, or of the one given with `--profile`; the server persists it to its own `mimir.toml`. An API key is sent once and never shown again: `GET /v1/plugins` only reports that it is set. `--json` prints the plugin as the server returns it.

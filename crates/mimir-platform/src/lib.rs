@@ -13,18 +13,16 @@ pub mod profile;
 pub mod screenshot;
 pub mod server;
 pub mod server_config;
-#[cfg(feature = "desktop")]
-pub mod tray;
 
 #[cfg(all(feature = "desktop", any(target_os = "linux", target_os = "macos")))]
 mod command;
 
 #[cfg(feature = "desktop")]
-pub use clipboard::{Clipboard, ClipboardContent, SystemClipboard};
+pub use clipboard::{Clipboard, ClipboardContent};
 pub use error::{PlatformError, PlatformResult};
 pub use ipc::{IpcCommand, IpcResponse, IpcServer, Responder, send_command};
 #[cfg(feature = "desktop")]
-pub use notify::{Notifier, SystemNotifier};
+pub use notify::Notifier;
 #[cfg(feature = "desktop")]
 pub use opener::{open_file, open_url, opened_files_dir};
 pub use profile::{
@@ -41,5 +39,3 @@ pub use server_config::{
     TagDescription, default_server_config_path, load_ai_settings, load_gardener_settings,
     normalize_labels, save_ai_settings, save_gardener_settings, server_restart_fingerprint,
 };
-#[cfg(feature = "desktop")]
-pub use tray::{TrayEvent, TrayHandle};

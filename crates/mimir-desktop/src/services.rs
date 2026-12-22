@@ -2,17 +2,21 @@ use std::future::Future;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
-use mimir_platform::{IpcCommand, IpcResponse, IpcServer, TrayEvent, TrayHandle};
+use mimir_platform::{IpcCommand, IpcResponse, IpcServer, PlatformResult};
 use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::capture::CaptureDraft;
 use crate::palette::PaletteDriver;
+use crate::platform::{RuneTray, TrayCommand};
 use crate::recall::{RecallDriver, RecallHandle};
 use mimir_cli::error::{MimirError, MimirResult};
 use mimir_cli::profile::ProfileStore;
+
+const BLOCKING_TASK_GRACE: Duration = Duration::from_secs(1);
 
 mod instant;
 mod session;
@@ -186,9 +190,11 @@ impl Services {
             profiles: switcher.clone(),
             instant: instant.clone(),
         };
+        let tray = enable_tray.then(|| start_tray(runtime.handle()));
         let supervisor = runtime.spawn(async move {
             let signals = tokio::spawn(quit_on_signal(window));
-            let tray = enable_tray.then(|| tokio::spawn(serve_tray(router.clone(), stop.clone())));
+            let tray =
+                tray.map(|tray| tokio::spawn(serve_tray(tray, router.clone(), stop.clone())));
             let palette = tokio::spawn(palette.run());
             let recall = tokio::spawn(profile_driver.run(target, recall, stop.clone()));
             let drained = async {
@@ -253,6 +259,7 @@ impl Services {
         if let Err(err) = self.runtime.block_on(self.supervisor) {
             tracing::error!(error = %err, "background services failed");
         }
+        self.runtime.shutdown_timeout(BLOCKING_TASK_GRACE);
     }
 }
 
@@ -309,30 +316,47 @@ async fn serve_ipc(ipc: IpcServer, router: CommandRouter, stop: impl Future<Outp
     ipc.serve(handler, stop).await;
 }
 
-async fn serve_tray(router: CommandRouter, stop: watch::Receiver<bool>) {
-    tokio::select! {
-        () = stopped(stop) => {}
-        () = forward_tray_events(router) => {}
+fn start_tray(runtime: &Handle) -> JoinHandle<PlatformResult<RuneTray>> {
+    if cfg!(target_os = "macos") {
+        let tray = RuneTray::new();
+        runtime.spawn(async move { tray })
+    } else {
+        runtime.spawn_blocking(RuneTray::new)
     }
 }
 
-async fn forward_tray_events(router: CommandRouter) {
-    let mut tray = match TrayHandle::spawn().await {
-        Ok(tray) => tray,
+async fn serve_tray(
+    tray: JoinHandle<PlatformResult<RuneTray>>,
+    router: CommandRouter,
+    stop: watch::Receiver<bool>,
+) {
+    tokio::select! {
+        () = stopped(stop) => {}
+        () = forward_tray_commands(tray, router) => {}
+    }
+}
+
+async fn forward_tray_commands(tray: JoinHandle<PlatformResult<RuneTray>>, router: CommandRouter) {
+    let mut tray = match tray.await {
+        Ok(Ok(tray)) => tray,
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "running without a system tray icon");
+            return;
+        }
         Err(err) => {
-            tracing::info!(error = %err, "running without a system tray icon");
+            tracing::error!(error = %err, "system tray failed to start");
             return;
         }
     };
-    while let Some(event) = tray.next_event().await {
-        let command = match event {
-            TrayEvent::Toggle => IpcCommand::Toggle,
-            TrayEvent::Capture => IpcCommand::Capture,
-            TrayEvent::CaptureScreenshot => IpcCommand::CaptureScreenshot,
-            TrayEvent::Quit => IpcCommand::Quit,
+    while let Some(picked) = tray.next_command().await {
+        let command = match picked {
+            TrayCommand::Toggle => IpcCommand::Toggle,
+            TrayCommand::Capture => IpcCommand::Capture,
+            TrayCommand::CaptureScreenshot => IpcCommand::CaptureScreenshot,
+            TrayCommand::Quit => IpcCommand::Quit,
         };
         if let Err(err) = router.run(command).await {
-            tracing::warn!(error = %err, ?event, "tray command failed");
+            tracing::warn!(error = %err, ?picked, "tray command failed");
         }
     }
 }

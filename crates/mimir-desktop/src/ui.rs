@@ -2,7 +2,7 @@ mod actions;
 mod app;
 mod browse;
 mod capture;
-mod icons;
+pub(crate) mod icons;
 mod reading;
 mod sample;
 mod settings;

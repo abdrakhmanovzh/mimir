@@ -312,7 +312,9 @@ impl Ui {
         self.toast = Some((id, toast));
         if let Some(live) = &self.live {
             live.then(
-                tokio::time::sleep(std::time::Duration::from_secs(seconds)),
+                async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+                },
                 move |ui, (), _| {
                     if ui.toast.as_ref().is_some_and(|(shown, _)| *shown == id) {
                         ui.toast = None;
