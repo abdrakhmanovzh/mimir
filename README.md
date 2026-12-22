@@ -44,24 +44,23 @@ All content extraction, preview generation, auto-tagging, and taxonomy maintenan
 
 ## Install
 
-Requires a recent Rust toolchain (`edition = "2024"`) and a C/C++ compiler (for bundled SQLite and Luau).
-
-### Headless (server + CLI + MCP)
-
-Works on any Linux machine (including servers/containers), macOS, and Windows with no display libraries:
+Requires Rust (`edition = "2024"`) and a C/C++ compiler.
 
 ```sh
+git clone https://github.com/abdrakhmanovzh/mimir.git
+cd mimir
+
 cargo install --path crates/mimir-server --locked
 cargo install --path crates/mimir-cli --locked
 ```
 
-### Desktop app (optional)
+Add the desktop app if you want the GUI:
 
 ```sh
 cargo install --path crates/mimir-desktop --locked
 ```
 
-No GTK, Qt, Electron, or `-dev` system headers are required — Rune talks directly to the OS and falls back to CPU rendering automatically if no GPU driver is available. On any standard Linux desktop, everything it needs is already installed (minimal containers/CI environments need `libxkbcommon` and `libwayland-client` at runtime). Optional on Linux for region screenshots: `xdg-desktop-portal` (or `grim` + `slurp`).
+No GTK, Qt, Electron, or system `-dev` packages are required — Rune renders directly on Linux, macOS, and Windows and falls back to CPU rendering automatically when no GPU is available.
 
 ## Quickstart
 

@@ -156,6 +156,7 @@ mod tests {
 
     #[test]
     fn untouched_edits_keep_every_setting_the_form_does_not_show() {
+        let root = std::env::temp_dir();
         let profiles = [
             remote(RemoteAuth::None),
             bearer("s3cret"),
@@ -167,9 +168,9 @@ mod tests {
                 env: "KEY".into(),
             }),
             ProfileConfig::LocalManaged(LocalServerConfig {
-                data_dir: Some("/srv/vault".into()),
-                config_path: Some("/etc/mimir.toml".into()),
-                server_bin: Some("/opt/mimir-server".into()),
+                data_dir: Some(root.join("vault")),
+                config_path: Some(root.join("mimir.toml")),
+                server_bin: Some(root.join("mimir-server")),
                 startup_timeout_ms: 1234,
                 ..LocalServerConfig::default()
             }),
