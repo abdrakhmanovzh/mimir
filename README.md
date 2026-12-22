@@ -61,13 +61,7 @@ cargo install --path crates/mimir-cli --locked
 cargo install --path crates/mimir-desktop --locked
 ```
 
-On Linux, `mimir-desktop` loads `libxkbcommon.so.0` and `libwayland-client.so.0` at runtime (no `-dev` headers needed to build) and falls back to CPU rendering automatically if no Vulkan driver is present:
-
-- **Debian / Ubuntu:** `sudo apt install libxkbcommon0 libwayland-client0`
-- **Fedora:** `sudo dnf install libxkbcommon wayland-client`
-- **Arch:** `sudo pacman -S libxkbcommon wayland`
-
-Optional on Linux for interactive region screenshots: `xdg-desktop-portal` (or `grim` + `slurp` on Wayland).
+No GTK, Qt, Electron, or `-dev` system headers are required — Rune talks directly to the OS and falls back to CPU rendering automatically if no GPU driver is available. On any standard Linux desktop, everything it needs is already installed (minimal containers/CI environments need `libxkbcommon` and `libwayland-client` at runtime). Optional on Linux for region screenshots: `xdg-desktop-portal` (or `grim` + `slurp`).
 
 ## Quickstart
 
