@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux (fmt, clippy, test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Rune runtime libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon0 \
+            libwayland-client0 \
+            libxkbcommon-x11-0 \
+            mesa-vulkan-drivers \
+            fonts-noto-core
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Check headless mimir-platform
+        run: cargo check -p mimir-platform --no-default-features --locked
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+  cross-platform:
+    name: ${{ matrix.os }} (check + tests)
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check workspace compilation
+        run: cargo check --workspace --locked
+      - name: Run CLI & MCP tests on macOS
+        if: runner.os == 'macOS'
+        run: cargo test -p mimir-cli --locked
+      - name: Run core & CLI unit tests on Windows
+        if: runner.os == 'Windows'
+        run: cargo test -p mimir-protocol -p mimir-core -p mimir-storage --locked && cargo test -p mimir-cli --lib --locked
