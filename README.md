@@ -31,10 +31,10 @@ It splits cleanly into **three independent binaries** so you only install what y
 
 All content extraction, preview generation, auto-tagging, and taxonomy maintenance run as **sandboxed Luau plugins** (`plugins/`), not hardcoded vendor integrations in Rust:
 
-- `extractor-web` — fetches links and extracts titles, summaries, and cover images.
-- `preview-image` — generates thumbnails for uploaded images and screenshots.
+- `extractor-web` — fetches links, extracts titles/summaries/cover images, and generates image thumbnails.
 - `classifier-system1` — optional AI classifier that tags incoming items and adapts per-tag thresholds from your tag edits (`item.updated`).
 - `taxonomy-gardener` — optional on-demand review that inspects your vault and corrections to propose cleaner tags and smart collections.
+- `auth-none` / `auth-token` — pluggable request authentication (`auth-none` for local use, `auth-token` for self-hosted servers).
 
 <details>
 <summary>Detail sheet preview</summary>
@@ -131,6 +131,34 @@ Add to your MCP client configuration:
 ```
 
 Pass `["mcp", "--profile", "home"]` to target a specific remote server profile.
+
+## Agent skills
+
+The CLI bundles two [Agent Skills](https://agentskills.io): `mimir` teaches a coding agent to save, find, and organize items in your vault, and `mimir-plugins` teaches it to write Luau plugins. Install them offline from the `mimir` binary:
+
+```sh
+mimir skill install --claude
+mimir skill install --codex --cursor
+mimir skill install --opencode --agents
+mimir skill install --all --claude --project
+mimir skill install mimir-plugins --path ./my-agent/skills
+```
+
+`mimir` is installed unless you name `mimir-plugins` or pass `--all`. `--project` installs into the current project instead of your home directory. Run the same command again after updating Mímir, or `mimir skill uninstall` with the same targets to remove a skill. `mimir skill list` and `mimir skill print` show what is bundled.
+
+You can also install them from this repository, with the `skills` CLI:
+
+```sh
+npx skills add abdrakhmanovzh/mimir
+```
+
+or as Claude Code plugins:
+
+```text
+/plugin marketplace add abdrakhmanovzh/mimir
+/plugin install mimir@mimir
+/plugin install mimir-plugins@mimir
+```
 
 ## Platform support
 

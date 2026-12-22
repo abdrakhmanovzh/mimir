@@ -4,6 +4,7 @@ mod launcher;
 #[cfg(unix)]
 mod mcp;
 mod profiles;
+mod skill;
 #[cfg(unix)]
 mod vault;
 

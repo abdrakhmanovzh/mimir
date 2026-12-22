@@ -8,6 +8,7 @@ use mimir_protocol::PatchField;
 use serde_json::Value;
 
 use crate::capture::{parse_tags, single_url};
+use crate::skill::{SKILLS, Skill, VAULT_SKILL};
 
 pub const USAGE: &str = "Usage: mimir [command] [options]
 
@@ -28,6 +29,7 @@ Commands:
   plugins            List, enable, disable, configure, or run the plugins of the server
   facets             Count the items, kinds, and tags in the vault
   mcp                Serve the vault to AI agents over MCP on standard input and output
+  skill              Install the Mimir skills for AI agents such as Claude Code or Codex
 
 The launcher commands, start to quit, wake the running mimir-desktop or start it;
 every other command works without a display.
@@ -144,9 +146,28 @@ Plugin commands:
                                  Run a plugin action and print its JSON result,
                                  e.g. taxonomy-gardener propose --input '{\"tags\":[\"rust\"]}'
 
+Skill commands ([name] is mimir, the default, or mimir-plugins):
+  skill list                     List the bundled skills (default, alias: ls)
+  skill print [name]             Print the SKILL.md of a skill
+  skill install [name | --all] <target>...
+                                 Install or update a skill, e.g. skill install --claude --codex
+  skill uninstall [name | --all] <target>...
+                                 Remove an installed skill
+
+Skill targets:
+  --claude                       ~/.claude/skills
+  --codex                        ~/.codex/skills
+  --cursor                       ~/.cursor/skills
+  --opencode                     ~/.config/opencode/skills
+  --agents                       ~/.agents/skills
+  --path <dir>                   Any other skills folder
+  --project                      Use the folders of the current project instead, e.g.
+                                 ./.claude/skills; does not change --path
+
 Options:
   --note             Open the form to add a note before saving (capture commands)
-  --json             Print JSON instead (ai, garden, collection, item, trash, plugins, facets)
+  --json             Print JSON instead (ai, garden, collection, item, trash, plugins, facets,
+                     skill)
   --config <path>    Use this desktop config file
   --profile <name>   Use this profile instead of the configured one
   --socket <path>    Use this IPC socket
@@ -245,6 +266,18 @@ const ITEM_REPROCESS_FLAGS: [&str; 8] = [
 const PLUGINS_SET_FLAGS: [&str; 4] = ["--config", "--profile", "--json", "--unset"];
 const PLUGINS_RUN_FLAGS: [&str; 4] = ["--config", "--profile", "--json", "--input"];
 const ITEM_DELETE_FLAGS: [&str; 4] = ["--config", "--profile", "--json", "--hard"];
+const SKILL_LIST_FLAGS: [&str; 1] = ["--json"];
+const SKILL_PLACEMENT_FLAGS: [&str; 9] = [
+    "--json",
+    "--all",
+    "--project",
+    "--claude",
+    "--codex",
+    "--cursor",
+    "--opencode",
+    "--agents",
+    "--path",
+];
 const TITLE_FLAGS: &str = "either --title or --clear-title";
 const NOTE_FLAGS: &str = "either --note or --clear-note";
 const DEFAULT_ITEM_LIMIT: u32 = 20;
@@ -573,6 +606,44 @@ pub struct McpOptions {
     pub profile: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkillTarget {
+    Claude,
+    Codex,
+    Cursor,
+    Opencode,
+    Agents,
+    Path(PathBuf),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SkillScope {
+    #[default]
+    User,
+    Project,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillPlacement {
+    pub skills: Vec<&'static Skill>,
+    pub targets: Vec<SkillTarget>,
+    pub scope: SkillScope,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkillCommand {
+    List,
+    Print(&'static Skill),
+    Install(SkillPlacement),
+    Uninstall(SkillPlacement),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillOptions {
+    pub command: SkillCommand,
+    pub json: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Invocation {
     Help,
@@ -582,6 +653,7 @@ pub enum Invocation {
     Garden(GardenOptions),
     Vault(VaultOptions),
     Mcp(McpOptions),
+    Skill(SkillOptions),
 }
 
 #[derive(Default)]
@@ -639,6 +711,8 @@ struct Arguments {
     item: ItemArguments,
     unset: Vec<String>,
     action_input: Option<String>,
+    skill_targets: Vec<SkillTarget>,
+    skill_scope: SkillScope,
 }
 
 pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Invocation, String> {
@@ -687,6 +761,10 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Invocation, 
             let rest = rest.to_vec();
             parsed.into_mcp_options(&rest).map(Invocation::Mcp)
         }
+        Some((command, rest)) if command == "skill" => {
+            let rest = rest.to_vec();
+            parsed.into_skill_options(&rest).map(Invocation::Skill)
+        }
         Some((command, rest))
             if matches!(
                 command.as_str(),
@@ -723,6 +801,12 @@ impl Arguments {
             "--api-key-stdin" => self.set_api_key(ApiKeySource::Stdin)?,
             "--clear-api-key" => self.set_api_key(ApiKeySource::Clear)?,
             "--reset-tags" => self.set_tags(normalize_labels(DEFAULT_AI_TAGS))?,
+            "--claude" => self.skill_targets.push(SkillTarget::Claude),
+            "--codex" => self.skill_targets.push(SkillTarget::Codex),
+            "--cursor" => self.skill_targets.push(SkillTarget::Cursor),
+            "--opencode" => self.skill_targets.push(SkillTarget::Opencode),
+            "--agents" => self.skill_targets.push(SkillTarget::Agents),
+            "--project" => self.skill_scope = SkillScope::Project,
             _ => return Ok(false),
         }
         Ok(true)
@@ -742,6 +826,7 @@ impl Arguments {
             ITEM_REPROCESS_FLAGS.as_slice(),
             PLUGINS_SET_FLAGS.as_slice(),
             PLUGINS_RUN_FLAGS.as_slice(),
+            SKILL_PLACEMENT_FLAGS.as_slice(),
         ]
         .iter()
         .any(|flags| flags.contains(&flag));
@@ -767,6 +852,7 @@ impl Arguments {
             "--query" => self.item.query = Some(value),
             "--unset" => self.unset.push(value),
             "--input" => self.action_input = Some(value),
+            "--path" => self.skill_targets.push(SkillTarget::Path(value.into())),
             "--limit" => {
                 let limit = value
                     .parse()
@@ -1096,6 +1182,63 @@ impl Arguments {
         })
     }
 
+    fn into_skill_options(self, words: &[String]) -> Result<SkillOptions, String> {
+        let words: Vec<_> = words.iter().map(String::as_str).collect();
+        self.allow_flags(match words.first() {
+            Some(&("install" | "uninstall")) => &SKILL_PLACEMENT_FLAGS,
+            Some(&"print") => &[],
+            _ => &SKILL_LIST_FLAGS,
+        })?;
+        let json = self.item.json;
+        let command = match words.as_slice() {
+            [] | ["list" | "ls"] => SkillCommand::List,
+            ["print"] => SkillCommand::Print(&VAULT_SKILL),
+            ["print", name] => SkillCommand::Print(find_skill(name)?),
+            ["install"] => SkillCommand::Install(self.into_skill_placement(None)?),
+            ["install", name] => SkillCommand::Install(self.into_skill_placement(Some(name))?),
+            ["uninstall"] => SkillCommand::Uninstall(self.into_skill_placement(None)?),
+            ["uninstall", name] => SkillCommand::Uninstall(self.into_skill_placement(Some(name))?),
+            ["list" | "ls" | "print" | "install" | "uninstall", .., extra] => {
+                return Err(format!("unexpected argument: {extra}"));
+            }
+            [other, ..] => return Err(format!("unknown skill command: {other}")),
+        };
+        Ok(SkillOptions { command, json })
+    }
+
+    fn into_skill_placement(self, name: Option<&str>) -> Result<SkillPlacement, String> {
+        let skills = match name {
+            Some(_) if self.item.takes_all => {
+                return Err("pass either a skill name or --all".to_string());
+            }
+            Some(name) => vec![find_skill(name)?],
+            None if self.item.takes_all => SKILLS.to_vec(),
+            None => vec![&VAULT_SKILL],
+        };
+        let targets = self.skill_targets;
+        if targets.is_empty() {
+            return Err(
+                "choose where the skill goes: --claude, --codex, --cursor, --opencode, --agents, or --path <dir>"
+                    .to_string(),
+            );
+        }
+        let is_project = self.skill_scope == SkillScope::Project;
+        if is_project
+            && targets
+                .iter()
+                .all(|target| matches!(target, SkillTarget::Path(_)))
+        {
+            return Err(
+                "--project does not change --path; pass an agent such as --claude".to_string(),
+            );
+        }
+        Ok(SkillPlacement {
+            skills,
+            targets,
+            scope: self.skill_scope,
+        })
+    }
+
     fn new_profile(&self) -> Result<ProfileChange, String> {
         match self.change()? {
             ProfileChange::Local {
@@ -1125,6 +1268,13 @@ impl Arguments {
             (false, false) => Ok(ProfileChange::Keep),
         }
     }
+}
+
+fn find_skill(name: &str) -> Result<&'static Skill, String> {
+    Skill::find(name).ok_or_else(|| {
+        let names = SKILLS.map(|skill| skill.name).join(", ");
+        format!("unknown skill: {name}; available skills: {names}")
+    })
 }
 
 fn collection_command(words: &[&str], query: Option<String>) -> Result<CollectionCommand, String> {
@@ -1431,6 +1581,7 @@ fn plugin_setting(setting: &str) -> Result<(String, String), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::skill::PLUGINS_SKILL;
 
     fn parse(line: &str) -> Result<Invocation, String> {
         parse_args(line.split(' ').filter(|s| !s.is_empty()).map(String::from))
@@ -2202,6 +2353,105 @@ mod tests {
             "trash purge a --smart tag:rust",
             "plugins nope",
             "plugins --apply",
+        ] {
+            assert!(parse(line).is_err(), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn skill_commands_choose_skills_targets_and_a_scope() {
+        use SkillScope::{Project, User};
+        use SkillTarget::{Agents, Claude, Codex, Cursor, Opencode, Path};
+        let (vault, plugins) = (&VAULT_SKILL, &PLUGINS_SKILL);
+        let place = |skills: &[&'static Skill], targets: &[SkillTarget], scope| SkillPlacement {
+            skills: skills.to_vec(),
+            targets: targets.to_vec(),
+            scope,
+        };
+        let every_agent = [Claude, Codex, Cursor, Opencode, Agents];
+        let mut cases = vec![
+            ("skill".to_string(), SkillCommand::List, false),
+            ("skill --json".to_string(), SkillCommand::List, true),
+            ("skill list".to_string(), SkillCommand::List, false),
+            ("skill ls --json".to_string(), SkillCommand::List, true),
+            ("skill print".to_string(), SkillCommand::Print(vault), false),
+            (
+                "skill print mimir-plugins".to_string(),
+                SkillCommand::Print(plugins),
+                false,
+            ),
+        ];
+        for (settings, placement, json) in [
+            ("--claude", place(&[vault], &[Claude], User), false),
+            ("--codex", place(&[vault], &[Codex], User), false),
+            ("--cursor", place(&[vault], &[Cursor], User), false),
+            ("--opencode", place(&[vault], &[Opencode], User), false),
+            ("--agents", place(&[vault], &[Agents], User), false),
+            (
+                "mimir-plugins --path /skills --json",
+                place(&[plugins], &[Path("/skills".into())], User),
+                true,
+            ),
+            (
+                "--all --claude --codex --cursor --opencode --agents --project",
+                place(&[vault, plugins], &every_agent, Project),
+                false,
+            ),
+            (
+                "--project mimir --path=/skills --claude",
+                place(&[vault], &[Path("/skills".into()), Claude], Project),
+                false,
+            ),
+        ] {
+            cases.push((
+                format!("skill install {settings}"),
+                SkillCommand::Install(placement.clone()),
+                json,
+            ));
+            cases.push((
+                format!("skill uninstall {settings}"),
+                SkillCommand::Uninstall(placement),
+                json,
+            ));
+        }
+        for (line, command, json) in cases {
+            assert_eq!(
+                parse(&line),
+                Ok(Invocation::Skill(SkillOptions { command, json })),
+                "{line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_incomplete_or_misplaced_skill_input() {
+        for line in [
+            "skill nope",
+            "skill list extra",
+            "skill list --claude",
+            "skill --all",
+            "skill print nope",
+            "skill print mimir mimir-plugins",
+            "skill print --json",
+            "skill install",
+            "skill install mimir",
+            "skill install --all",
+            "skill install --project",
+            "skill install nope --claude",
+            "skill install mimir mimir-plugins --claude",
+            "skill install mimir --all --claude",
+            "skill install --claude=yes",
+            "skill install --path",
+            "skill install --path --claude",
+            "skill install --path /skills --project",
+            "skill install --claude --nope",
+            "skill install --claude --profile vps",
+            "skill uninstall",
+            "skill uninstall nope --claude",
+            "skill uninstall --all --path /skills --project",
+            "item list --claude",
+            "item list --path /skills",
+            "plugins --project",
         ] {
             assert!(parse(line).is_err(), "{line:?}");
         }

@@ -1,0 +1,12 @@
+{
+  "name": "mimir",
+  "version": "0.1.0",
+  "description": "Save, search, organize, and maintain items in a Mimir vault from the CLI or MCP",
+  "author": {
+    "name": "Zhassulan",
+    "url": "https://github.com/abdrakhmanovzh"
+  },
+  "repository": "https://github.com/abdrakhmanovzh/mimir",
+  "license": "MIT",
+  "keywords": ["mimir", "vault", "bookmarks", "notes", "capture", "search", "mcp"]
+}

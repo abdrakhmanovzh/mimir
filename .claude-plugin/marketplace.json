@@ -1,0 +1,23 @@
+{
+  "name": "mimir",
+  "owner": {
+    "name": "Zhassulan",
+    "url": "https://github.com/abdrakhmanovzh"
+  },
+  "metadata": {
+    "description": "Agent skills for Mimir, a self-hostable personal capture and recall vault",
+    "version": "0.1.0"
+  },
+  "plugins": [
+    {
+      "name": "mimir",
+      "source": "./skills/mimir",
+      "description": "Save, search, organize, and maintain items in a Mimir vault from the CLI or MCP"
+    },
+    {
+      "name": "mimir-plugins",
+      "source": "./skills/mimir-plugins",
+      "description": "Write, validate, and debug sandboxed Luau plugins for Mimir"
+    }
+  ]
+}

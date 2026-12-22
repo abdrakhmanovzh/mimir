@@ -11,4 +11,5 @@ pub mod mcp;
 pub mod plugin_settings;
 pub mod presentation;
 pub mod profile;
+pub mod skill;
 pub mod vault;

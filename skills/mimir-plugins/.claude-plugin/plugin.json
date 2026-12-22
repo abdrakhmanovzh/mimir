@@ -1,0 +1,12 @@
+{
+  "name": "mimir-plugins",
+  "version": "0.1.0",
+  "description": "Write, validate, and debug sandboxed Luau plugins for Mimir",
+  "author": {
+    "name": "Zhassulan",
+    "url": "https://github.com/abdrakhmanovzh"
+  },
+  "repository": "https://github.com/abdrakhmanovzh/mimir",
+  "license": "MIT",
+  "keywords": ["mimir", "plugins", "luau", "sandbox", "sdk", "hooks"]
+}

@@ -1,17 +1,18 @@
-use std::io;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
 use mimir_cli::ai::commands::run_ai_command;
 use mimir_cli::cli::{
-    AiOptions, GardenOptions, Invocation, LaunchOptions, McpOptions, ProfileOptions, USAGE,
-    VaultOptions, parse_args,
+    AiOptions, GardenOptions, Invocation, LaunchOptions, McpOptions, ProfileOptions, SkillOptions,
+    USAGE, VaultOptions, parse_args,
 };
 use mimir_cli::error::{MimirError, MimirResult};
 use mimir_cli::garden::commands::run_garden_command;
 use mimir_cli::instance::{Wake, wake};
 use mimir_cli::mcp::run_mcp_command;
 use mimir_cli::profile::commands::run_profile_command;
+use mimir_cli::skill::run_skill_command;
 use mimir_cli::vault::run_vault_command;
 use mimir_platform::paths;
 use tokio::runtime::{Builder, Runtime};
@@ -46,6 +47,7 @@ fn main() -> ExitCode {
         Invocation::Garden(options) => manage_garden(options).map(|()| ExitCode::SUCCESS),
         Invocation::Vault(options) => manage_vault(options).map(|()| ExitCode::SUCCESS),
         Invocation::Mcp(options) => serve_mcp(options).map(|()| ExitCode::SUCCESS),
+        Invocation::Skill(options) => manage_skills(options).map(|()| ExitCode::SUCCESS),
         Invocation::Help => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -100,6 +102,17 @@ fn serve_mcp(options: McpOptions) -> MimirResult<()> {
         .build()
         .map_err(MimirError::Runtime)?
         .block_on(run_mcp_command(options))
+}
+
+fn manage_skills(options: SkillOptions) -> MimirResult<()> {
+    let mut report = run_skill_command(options)?;
+    if !report.ends_with('\n') {
+        report.push('\n');
+    }
+    match io::stdout().lock().write_all(report.as_bytes()) {
+        Err(err) if err.kind() != io::ErrorKind::BrokenPipe => Err(MimirError::Output(err)),
+        _ => Ok(()),
+    }
 }
 
 fn launch(options: &LaunchOptions) -> MimirResult<ExitCode> {

@@ -28,7 +28,7 @@ mimir/
 │   ├── mimir-server/       (Axum HTTP/SSE server, background worker, CLI binary)
 │   ├── mimir-client-sdk/   (Typed async Rust client for the public API)
 │   ├── mimir-platform/     (Profiles, IPC wake, managed server; `desktop` feature: region screenshots, opening files and links, clipboard and notifier traits)
-│   ├── mimir-cli/          (Headless `mimir` CLI and `mimir mcp`, no GUI dependencies)
+│   ├── mimir-cli/          (Headless `mimir` CLI, `mimir mcp`, and `mimir skill`, no GUI dependencies)
 │   ├── mimir-desktop/      (Optional `mimir-desktop` Rune desktop app, tray, clipboard, notifications, vault browser, client plugin host)
 │   └── mimir-testkit/      (Test-only: in-process server, managed-server fixture, fake model endpoints)
 ├── plugins/
@@ -77,7 +77,7 @@ The workspace builds three binaries:
 | Binary | Crate | What it is |
 |---|---|---|
 | `mimir-server` | `mimir-server` | The headless HTTP/SSE server and job worker |
-| `mimir` | `mimir-cli` | The headless CLI (`profile`, `ai`, `garden`, `collection`, `item`, `trash`, `plugins`, `facets`) and the `mimir mcp` server for AI agents |
+| `mimir` | `mimir-cli` | The headless CLI (`profile`, `ai`, `garden`, `collection`, `item`, `trash`, `plugins`, `facets`), the `mimir mcp` server for AI agents, and the `mimir skill` installer for agent skills |
 | `mimir-desktop` | `mimir-desktop` | The optional Rune desktop window, tray, and instant capture |
 
 - `mimir-server` and `mimir` are headless and cross-platform: neither links Rune, a display server, D-Bus, or a clipboard library, so both run on servers, in containers, and over SSH.
@@ -679,6 +679,11 @@ Each phase delivers complete, tested modules rather than shallow prototypes:
         - Destructive: `delete_item` (to the trash, or permanently with `hard`), `empty_trash`, and `delete_collection`.
       - **Results**: a successful call returns the JSON as pretty-printed `text` content and as `structuredContent`, which is always an object: lists come wrapped as `{ "collections": [...] }` and `{ "plugins": [...] }`. Failures return `isError: true` with the message as text.
       - **Blobs**: `get_blob` picks `blob_id`, else the original, else the preview. PNG, JPEG, WebP, and GIF images up to 8 MiB come back as metadata text plus native `image` content (base64 `data` and `mimeType`); text blobs up to 256 KiB come back as UTF-8 text; anything else returns its metadata and a hint. `save_to` writes the exact bytes to a file, or into a folder under the blob's file name, instead.
+  - **Agent skills**: `mimir skill list|print|install|uninstall` manages the two [Agent Skills](https://agentskills.io) in `skills/`, `mimir` and `mimir-plugins`.
+    - The files are embedded in the binary at compile time, so `skills/` is their only source and the commands work offline, without a runtime or a server.
+    - `install` writes `SKILL.md` and `references/` to `<target>/<name>` for each of `--claude`, `--codex`, `--cursor`, `--opencode`, `--agents`, and `--path <dir>`, in the home directory or, with `--project`, in the current one. Installing again overwrites the files.
+    - `uninstall` only removes a directory that contains `SKILL.md`, and `install` refuses to write into a directory that has other files but no `SKILL.md`. Both check every target before they change one.
+    - `.claude-plugin/marketplace.json` offers the same skills as Claude Code plugins. Keep its version and those in `skills/*/.claude-plugin/plugin.json` in step.
   - **Plugin checks**: `mimir-server --check-plugin <dir>` loads and compiles one plugin directory and prints its summary without reading `mimir.toml` or starting the server.
   - **Single-user personal hosting first**: self-hostable personal VPS with `auth-token` (plus SQLite + LocalFS, and optional `PostgresStorage` / `S3BlobStore`), keeping `owner_id` isolation and composable `auth.resolve` / `Actor` boundaries clean so multi-user `auth-accounts` can be added in a later version without core rewrites.
   - **Web App (phone & browser access)**: mobile-friendly web UI served over the same `/v1` HTTP + SSE API (frontend stack to be chosen before implementation).

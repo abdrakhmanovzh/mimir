@@ -53,6 +53,14 @@ pub enum MimirError {
         #[source]
         source: io::Error,
     },
+    #[error("failed to remove {}: {source}", path.display())]
+    RemoveDir {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("failed to write to standard output: {0}")]
+    Output(#[source] io::Error),
     #[error("interrupted before the server confirmed it")]
     Interrupted,
     #[error("failed to start the async runtime: {0}")]
