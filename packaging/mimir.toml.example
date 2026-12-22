@@ -1,0 +1,10 @@
+[server]
+bind = "0.0.0.0:7420"
+data_dir = "/var/lib/mimir"
+
+[auth]
+plugin = "auth-token"
+
+[plugins.config.auth-token]
+token_env = "MIMIR_API_TOKEN"
+owner_id = "local"

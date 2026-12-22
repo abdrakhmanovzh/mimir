@@ -44,6 +44,15 @@ All content extraction, preview generation, auto-tagging, and taxonomy maintenan
 
 ## Install
 
+### Prebuilt binaries
+
+Download a release archive from [GitHub Releases](https://github.com/abdrakhmanovzh/mimir/releases):
+
+- `mimir-<tag>-<target>` — headless bundle (`mimir` + `mimir-server`)
+- `mimir-desktop-<tag>-<target>` — full bundle (`mimir` + `mimir-server` + `mimir-desktop`)
+
+### Build from source
+
 Requires Rust (`edition = "2024"`) and a C/C++ compiler.
 
 ```sh
@@ -90,16 +99,24 @@ mimir collection create Reading --smart "kind:article"
 
 ### Self-hosting & remote profiles
 
-Run the server anywhere:
+Run the binary directly:
 
 ```sh
 mimir-server --bind 0.0.0.0:7420 --data-dir /var/lib/mimir
 ```
 
-Point any client at it:
+Or with Docker (`compose.yaml` pulls `ghcr.io/abdrakhmanovzh/mimir:latest` or builds locally):
 
 ```sh
-mimir profile add home --url https://mimir.example.com --token-env MIMIR_TOKEN --use
+docker compose up -d
+```
+
+For token authentication on an exposed server, copy [packaging/mimir.toml.example](packaging/mimir.toml.example) into your config directory (or `/etc/mimir/mimir.toml` with [packaging/mimir-server.service](packaging/mimir-server.service)) and set `MIMIR_API_TOKEN`.
+
+Point any client at the server:
+
+```sh
+mimir profile add home --url https://mimir.example.com --token-env MIMIR_API_TOKEN --use
 mimir profile test
 ```
 

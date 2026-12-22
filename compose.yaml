@@ -1,0 +1,16 @@
+services:
+  mimir:
+    image: ghcr.io/abdrakhmanovzh/mimir:latest
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:7420:7420"
+    environment:
+      MIMIR_API_TOKEN: ${MIMIR_API_TOKEN:-}
+    volumes:
+      - mimir-data:/data
+      - mimir-config:/config
+
+volumes:
+  mimir-data:
+  mimir-config:

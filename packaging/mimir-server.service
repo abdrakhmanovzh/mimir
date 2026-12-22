@@ -1,0 +1,26 @@
+[Unit]
+Description=Mimir personal capture and recall server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mimir
+Group=mimir
+StateDirectory=mimir
+ConfigurationDirectory=mimir
+WorkingDirectory=/etc/mimir
+Environment=HOME=/var/lib/mimir
+Environment=RUST_LOG=warn,mimir_server=info
+EnvironmentFile=-/etc/mimir/mimir.env
+ExecStart=/usr/local/bin/mimir-server --bind 127.0.0.1:7420 --data-dir /var/lib/mimir
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/mimir /etc/mimir
+
+[Install]
+WantedBy=multi-user.target

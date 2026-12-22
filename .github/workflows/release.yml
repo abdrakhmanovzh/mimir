@@ -1,0 +1,161 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (e.g. v0.1.0)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            ext: ""
+            unix: true
+            linux: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+            ext: ""
+            unix: true
+            linux: true
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            ext: ""
+            unix: true
+            linux: false
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            ext: .exe
+            unix: false
+            linux: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        run: cargo build --release --locked -p mimir-server -p mimir-cli -p mimir-desktop
+      - name: Package Unix archives
+        if: matrix.unix
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          TARGET: ${{ matrix.target }}
+          IS_LINUX: ${{ matrix.linux }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          HEADLESS="mimir-${TAG}-${TARGET}"
+          mkdir -p "stage/${HEADLESS}"
+          cp target/release/mimir target/release/mimir-server LICENSE README.md "stage/${HEADLESS}/"
+          tar -C stage -czf "dist/${HEADLESS}.tar.gz" "${HEADLESS}"
+
+          DESKTOP="mimir-desktop-${TAG}-${TARGET}"
+          mkdir -p "stage/${DESKTOP}"
+          cp target/release/mimir target/release/mimir-server target/release/mimir-desktop LICENSE README.md "stage/${DESKTOP}/"
+          if [ "${IS_LINUX}" = "true" ]; then
+            cp packaging/mimir.desktop packaging/mimir.svg "stage/${DESKTOP}/"
+          fi
+          tar -C stage -czf "dist/${DESKTOP}.tar.gz" "${DESKTOP}"
+      - name: Package Windows archives
+        if: ${{ !matrix.unix }}
+        shell: pwsh
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          $headless = "mimir-$env:TAG-$env:TARGET"
+          New-Item -ItemType Directory -Force -Path "stage/$headless" | Out-Null
+          Copy-Item target/release/mimir.exe, target/release/mimir-server.exe, LICENSE, README.md "stage/$headless/"
+          Compress-Archive -Path "stage/$headless" -DestinationPath "dist/$headless.zip"
+
+          $desktop = "mimir-desktop-$env:TAG-$env:TARGET"
+          New-Item -ItemType Directory -Force -Path "stage/$desktop" | Out-Null
+          Copy-Item target/release/mimir.exe, target/release/mimir-server.exe, target/release/mimir-desktop.exe, LICENSE, README.md "stage/$desktop/"
+          Compress-Archive -Path "stage/$desktop" -DestinationPath "dist/$desktop.zip"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate checksums
+        working-directory: artifacts
+        run: sha256sum * > SHA256SUMS.txt
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/* --clobber
+          else
+            gh release create "$TAG" artifacts/* --title "Mímir $TAG" --generate-notes
+          fi
+
+  docker:
+    name: Publish container image
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
