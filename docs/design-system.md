@@ -135,9 +135,9 @@ Never pass a literal to `radius` or `clip_rounded`; the one computed case is a d
 
 | Token | Value | Use |
 |---|---|---|
-| `BAR_HEIGHT` | 60px | Top bar |
-| `STRIP_HEIGHT` | 44px | Filter strip |
-| `GUTTER` | 28px | Canvas side padding |
+| `BAR_HEIGHT` | 66px | Top bar (`CONTROL_HEIGHT` + 2×16px vertical padding) |
+| `STRIP_HEIGHT` | 28px | Filter strip (`COMPACT_HEIGHT`, 16px below header controls and 16px above the wall) |
+| `GUTTER` | 20px | Shared outer horizontal margin for top bar, filter strip, and canvas |
 | `CONTROL_HEIGHT` | 34px | Search, Capture, buttons, icon buttons, menu rows |
 | `FIELD_HEIGHT` | 38px | Minimum height of a text field |
 | `COMPACT_HEIGHT` | 28px | Tag chips, filter menus, inline actions |
@@ -184,8 +184,8 @@ Every view is a route: `Route { Browse, Trash, Settings(Section) }`. There is no
 
 | Part | Height | Content |
 |---|---|---|
-| Top bar | 60px | Left: the mark and `Mímir` (back to the library), then, only when there are several profiles or no connection, the profile name with a 6px connection dot. Center: the search field, at most 560px. Right: screenshot, Trash, Settings and appearance icon buttons, then `Capture` |
-| Filter strip | 44px, Browse only | Type tabs with live counts, scrolling sideways when narrow (counts hide below 1180px). At the right, `Tags ⌄` and `Collections ⌄` |
+| Top bar | 66px | Integrated client-side titlebar (`.window_drag()`, 16px top/bottom padding, 20px outer side margin; hides OS caption buttons on Linux tiling compositors). Left: the mark and `Mímir` (back to the library), then, only when there are several profiles or no connection, the profile name with a 6px connection dot. Center: the search field, at most 560px. Right: screenshot, Trash, Settings and appearance icon buttons (6px gap), then `Capture` |
+| Filter strip | 28px, Browse only | Type tabs with live counts, scrolling sideways when narrow (counts hide below 1180px). At the right, quiet bordered `Tags ⌄` and `Collections ⌄` controls aligned flush with the 20px right margin |
 | Canvas | The rest | The wall, Trash or Settings |
 
 The bar and the strip share the canvas color and have no line under them.

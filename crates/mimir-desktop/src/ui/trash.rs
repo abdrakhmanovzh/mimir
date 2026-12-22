@@ -5,7 +5,7 @@ use rune::{El, SurfaceFit, col, row, spacer, text};
 use super::icons::{self, kind_name};
 use super::state::{Looks, Ui};
 use super::theme::{
-    self, COMPACT_HEIGHT, GUTTER, PAGE_WIDTH, THUMB_INSET, THUMB_RADIUS, THUMB_SIZE,
+    self, COMPACT_HEIGHT, GUTTER, PAGE_WIDTH, SECTION_GAP, THUMB_INSET, THUMB_RADIUS, THUMB_SIZE,
 };
 use super::widgets::{
     Emphasis, banner, button, empty, glyph, link, scroller, shelf, spinner, surfaced,
@@ -174,7 +174,7 @@ pub fn view(ui: &Ui, l: &Looks) -> El {
         col()
             .w_full()
             .px(GUTTER)
-            .pt(28.0)
+            .pt(SECTION_GAP)
             .pb(72.0)
             .items_center()
             .child(page)

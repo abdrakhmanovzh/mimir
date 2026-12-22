@@ -4,7 +4,7 @@ use mimir_cli::plugin_settings::{
 use rune::{El, col, row, text};
 
 use super::state::{Looks, Ui};
-use super::theme::{self, GUTTER, LEDGER_WIDTH, PAGE_WIDTH, SHEET_INSET};
+use super::theme::{self, GUTTER, LEDGER_WIDTH, PAGE_WIDTH, SECTION_GAP, SHEET_INSET};
 use super::widgets::{scroller, spinner, tab};
 use crate::recall::Loadable;
 use crate::route::{Route, SettingsSection};
@@ -195,7 +195,7 @@ pub fn view(ui: &Ui, l: &Looks, section: SettingsSection) -> El {
         col()
             .w_full()
             .px(GUTTER)
-            .pt(28.0)
+            .pt(SECTION_GAP)
             .pb(80.0)
             .items_center()
             .child(page),

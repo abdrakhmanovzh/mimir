@@ -167,7 +167,7 @@ fn actions(ui: &Ui, l: &Looks, is_compact: bool) -> El {
         )
     };
     row()
-        .gap(2.0)
+        .gap(6.0)
         .center_y()
         .child(
             nav_button(
@@ -295,17 +295,21 @@ fn menu_button(ui: &Ui, l: &Looks, menu: Menu) -> El {
         });
     let Some(active) = active else {
         let opener = opener
+            .fill(t.card.fill)
+            .border(1.0, if is_open { t.line_strong } else { t.card.edge })
+            .hover_fill(t.card.hover)
+            .hover_border(t.line_strong)
             .child(
                 text(name)
-                    .font(theme::ui(13.5, 450.0))
+                    .font(theme::ui(13.0, 500.0))
                     .color(if is_open { t.ink } else { t.soft })
                     .group_color(t.ink),
             )
             .child(glyph(&icons::CHEVRON, 12.0, t.faint).group_color(t.soft));
         return if is_open {
-            opener.fill(t.hover)
+            opener.fill(t.selected)
         } else {
-            opener.hover_fill(t.hover)
+            opener
         };
     };
     row()
@@ -377,7 +381,7 @@ fn strip(ui: &Ui, l: &Looks, width: f32) -> El {
             .on_press(filter(RecallCommand::SetKind(next))),
         );
     }
-    let mut menus = row().gap(4.0).center_y().pl(16.0);
+    let mut menus = row().gap(6.0).center_y().pl(16.0);
     if !state.facets.tags.is_empty() {
         menus = menus.child(menu_button(ui, l, Menu::Tags));
     }

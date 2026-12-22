@@ -7,12 +7,14 @@ pub const SANS_FAMILIES: &str = "Inter Variable, Adwaita Sans, Noto Sans, Inter,
 pub const MONO_FAMILIES: &str = "Fira Code, Adwaita Mono, monospace";
 const MONO: Family = Family::Named(MONO_FAMILIES);
 
-pub const BAR_HEIGHT: f32 = 60.0;
-pub const STRIP_HEIGHT: f32 = 44.0;
-pub const GUTTER: f32 = 28.0;
 pub const CONTROL_HEIGHT: f32 = 34.0;
 pub const FIELD_HEIGHT: f32 = 38.0;
 pub const COMPACT_HEIGHT: f32 = 28.0;
+pub const GUTTER: f32 = 20.0;
+pub const BAR_PAD_Y: f32 = 16.0;
+pub const BAR_HEIGHT: f32 = CONTROL_HEIGHT + 2.0 * BAR_PAD_Y;
+pub const STRIP_HEIGHT: f32 = COMPACT_HEIGHT;
+pub const SECTION_GAP: f32 = 16.0;
 pub const PAGE_WIDTH: f32 = 880.0;
 pub const LEDGER_WIDTH: f32 = 212.0;
 

@@ -66,10 +66,29 @@ fn window_error(reason: &str) -> MimirError {
     MimirError::Rejected(format!("failed to open the launcher window: {reason}"))
 }
 
+fn is_tiling_wm() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("NIRI_SOCKET").is_some()
+            || std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
+            || std::env::var_os("SWAYSOCK").is_some()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+fn titlebar() -> Titlebar {
+    Titlebar::new(theme::BAR_HEIGHT)
+        .own_frame(true)
+        .controls(!is_tiling_wm())
+}
+
 pub fn preview(arguments: Vec<String>) -> MimirResult<()> {
     App::new(spec(sample::empty))
         .app_id(APP_ID)
-        .titlebar(Titlebar::new(theme::BAR_HEIGHT).own_frame(true))
+        .titlebar(titlebar())
         .args(arguments)
         .try_run()
         .map_err(|reason| window_error(&reason))
@@ -92,7 +111,7 @@ pub fn run(session: LauncherSession) -> MimirResult<()> {
     let opens = initial == Some(WindowCommand::Show);
     let mut app = App::new(spec(sample::empty))
         .app_id(APP_ID)
-        .titlebar(Titlebar::new(theme::BAR_HEIGHT).own_frame(true))
+        .titlebar(titlebar())
         .args(Vec::new())
         .keep_running()
         .on_key_capture(actions::on_key)

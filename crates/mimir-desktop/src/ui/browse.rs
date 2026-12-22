@@ -7,7 +7,7 @@ use super::icons::{self, kind_name};
 use super::state::{Looks, Ui};
 use super::theme::{
     self, CARD_RADIUS, CONTROL_HEIGHT, CONTROL_RADIUS, GUTTER, KEY_HEIGHT, KEY_INSET, KEY_RADIUS,
-    MENU_INSET, MENU_RADIUS, Material, RING_WIDTH,
+    MENU_INSET, MENU_RADIUS, Material, RING_WIDTH, SECTION_GAP,
 };
 use super::widgets::{
     Emphasis, banner, button, empty, empty_with, glyph, input, keycap, mark, pixels, pressable,
@@ -37,12 +37,12 @@ fn on_picture() -> Color {
 
 #[must_use]
 pub fn is_compact(window: f32) -> bool {
-    window < 1040.0
+    window < 1080.0
 }
 
 #[must_use]
 pub fn side_width(window: f32) -> f32 {
-    if is_compact(window) { 210.0 } else { 272.0 }
+    if is_compact(window) { 216.0 } else { 284.0 }
 }
 
 #[must_use]
@@ -591,7 +591,7 @@ fn wall(ui: &Ui, l: &Looks, width: f32) -> El {
     let mut page = col()
         .w_full()
         .px(GUTTER)
-        .pt(12.0)
+        .pt(SECTION_GAP)
         .pb(56.0)
         .children(results_line(ui, l))
         .child(grid);
