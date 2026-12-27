@@ -1,0 +1,32 @@
+---
+import type { ImageMetadata } from "astro";
+import { getImage, Image } from "astro:assets";
+
+interface Props {
+  dark: ImageMetadata;
+  light?: ImageMetadata;
+  alt: string;
+  sizes: string;
+  eager?: boolean;
+}
+
+const { dark, light, alt, sizes, eager = false } = Astro.props;
+const options = { widths: [800, 1280, 1904], sizes, format: "webp", quality: 82 } as const;
+const lightShot = light && (await getImage({ src: light, ...options }));
+---
+
+<picture class="shot">
+  {
+    lightShot && (
+      <source media="(prefers-color-scheme: light)" srcset={lightShot.srcSet.attribute} sizes={sizes} />
+    )
+  }
+  <Image
+    src={dark}
+    alt={alt}
+    loading={eager ? "eager" : "lazy"}
+    fetchpriority={eager ? "high" : "auto"}
+    decoding="auto"
+    {...options}
+  />
+</picture>

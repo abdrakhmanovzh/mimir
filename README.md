@@ -10,6 +10,12 @@
 </p>
 
 <p align="center">
+  <a href="https://mimir.iuvenne.workers.dev">Website</a> ·
+  <a href="https://github.com/abdrakhmanovzh/mimir/releases">Download</a> ·
+  <a href="docs/architecture.md">Docs</a>
+</p>
+
+<p align="center">
   <picture>
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/browse-light.webp" />
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/browse-dark.webp" />
@@ -204,6 +210,14 @@ Validate a Luau plugin directory:
 
 ```sh
 cargo run -p mimir-server -- --check-plugin plugins/classifier-system1
+```
+
+Work on the website in `site/` (Astro, Node 22.23 or newer), and publish it to Cloudflare with `pnpm run deploy`:
+
+```sh
+cd site
+pnpm install
+pnpm dev
 ```
 
 ## Documentation

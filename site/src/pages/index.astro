@@ -1,0 +1,655 @@
+---
+import { getImage, Image } from "astro:assets";
+import { Code } from "astro:components";
+import browseDark from "../../../docs/assets/browse-dark.webp";
+import browseLight from "../../../docs/assets/browse-light.webp";
+import detailDark from "../../../docs/assets/detail-dark.webp";
+import branchDark from "../../../crates/mimir-desktop/assets/branch-dark.png";
+import branchLight from "../../../crates/mimir-desktop/assets/branch-light.png";
+import Icon from "../../../packaging/mimir.svg";
+import icon from "../../../packaging/mimir.svg?url";
+import Shot from "../components/Shot.astro";
+import "../styles/site.css";
+
+const repo = "https://github.com/abdrakhmanovzh/mimir";
+const docs = `${repo}/blob/main/docs`;
+const releases = `${repo}/releases`;
+const description =
+  "Keep links, notes, snippets, screenshots, and files in one searchable library on your own machine or server. Native desktop app, command line, and MCP server, written in Rust.";
+
+const branchOnLight = await getImage({ src: branchLight, width: 480, format: "webp" });
+
+const plugin = `return {
+  ["item.ingest.before"] = function(draft)
+    if draft.source_url ~= nil then
+      draft.source_url = string.gsub(draft.source_url, "#.*$", "")
+    end
+    return draft
+  end,
+}`;
+
+const bundled = [
+  ["extractor-web", "Reads saved pages: title, text, summary, and cover image."],
+  ["classifier-system1", "Tags new saves with a model you choose, and learns from your corrections."],
+  ["taxonomy-gardener", "Reviews your library when you ask, and proposes better tags and collections."],
+  ["auth-token", "Requires an access token, for a server that others can reach."],
+];
+
+const mcp = `{
+  "mcpServers": {
+    "mimir": { "command": "mimir", "args": ["mcp"] }
+  }
+}`;
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Mímir: a searchable library for everything you save</title>
+    <meta name="description" content={description} />
+    <meta property="og:title" content="Mímir" />
+    <meta property="og:description" content={description} />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content={Astro.site} />
+    <meta property="og:image" content={new URL("/og.jpg", Astro.site)} />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="Mímir: everything you save, on a server you own" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="canonical" href={Astro.site} />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#090909" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f6f3ee" />
+    <link rel="icon" type="image/svg+xml" href={icon} />
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to content</a>
+
+    <header class="wrap top">
+      <a class="name" href="/"><Icon width={28} height={28} aria-hidden="true" />Mímir</a>
+      <nav aria-label="Main">
+        <a href="#install">Install</a>
+        <a href={`${docs}/architecture.md`}>Docs ↗</a>
+        <a href={repo}>GitHub ↗</a>
+      </nav>
+    </header>
+
+    <main id="main">
+      <section class="wrap hero">
+        <h1>Everything you save, on a server you own</h1>
+        <div class="pitch">
+          <p>
+            Mímir keeps links, notes, snippets, screenshots, and files in one searchable library. Use it from a native
+            desktop app, the command line, or your coding agent.
+          </p>
+          <div class="actions">
+            <a class="button primary" href={releases}>Download ↗</a>
+            <a class="button" href={repo}>View source ↗</a>
+          </div>
+        </div>
+        <Shot
+          dark={browseDark}
+          light={browseLight}
+          alt="The Mímir desktop app: a wall of saved pictures, articles, notes, and code snippets"
+          sizes="(min-width: 1400px) 1352px, 100vw"
+          eager
+        />
+      </section>
+
+      <section class="wrap journey" aria-labelledby="journey">
+        <h2 id="journey">Save a link once, then search the words inside it</h2>
+        <ol>
+          <li>
+            <div>
+              <h3>Save it from anywhere</h3>
+              <p>A command, the desktop app, or an agent. They all talk to the same server.</p>
+            </div>
+            <pre tabindex="0" aria-label="Terminal: save a link"><code><b>mimir item add https://www.sqlite.org/fts5.html --tag database</b>
+<span>Saved 01MAVWVCZ9AH594BEC6ZTX8FKG (https://www.sqlite.org/fts5.html)</span></code></pre>
+          </li>
+          <li>
+            <div>
+              <h3>The server reads the page</h3>
+              <p>
+                It keeps the title and the text. Here, the <a href={`${docs}/plugins.md`}>example plugin from the docs</a>{" "}
+                also adds <code>#long-read</code>.
+              </p>
+            </div>
+            <pre tabindex="0" aria-label="Terminal: inspect the save"><code><b>mimir item show 01MAVWVCZ9AH594BEC6ZTX8FKG</b>
+<span>Kind            article
+Title           SQLite FTS5 Extension
+Tags            #database
+Auto tags       <em>#long-read</em></span></code></pre>
+          </li>
+          <li>
+            <div>
+              <h3>Find it by any word in it</h3>
+              <p>“Trigram” is not in the title or the tags. It is in the page.</p>
+            </div>
+            <pre tabindex="0" aria-label="Terminal: search the library"><code><b>mimir item list "trigram"</b>
+<span>01MAVWVCZ9AH594BEC6ZTX8FKG  article  ready  SQLite FTS5 Extension  #database #long-read</span></code></pre>
+          </li>
+          <li>
+            <div>
+              <h3>Let your agent use it too</h3>
+              <p>
+                The same binary is an MCP server with 19 tools. Agents can search, save, tag, and organize.
+              </p>
+            </div>
+            <Code code={mcp} lang="json" theme="css-variables" />
+          </li>
+        </ol>
+      </section>
+
+      <section class="wrap app" aria-labelledby="app">
+        <Shot
+          dark={detailDark}
+          alt="A saved photograph opened in Mímir, with its title, tags, note, and camera details beside it"
+          sizes="(min-width: 1400px) 894px, 100vw"
+        />
+        <div>
+          <h2 id="app">A desktop app without a browser inside</h2>
+          <p>
+            It draws its own window on Linux, macOS, and Windows, and falls back to the processor when there is no graphics
+            card.
+          </p>
+          <dl>
+            <div><dt><kbd>/</kbd></dt><dd>Search the library</dd></div>
+            <div><dt><kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>N</kbd></dt><dd>Save the clipboard</dd></div>
+            <div><dt><kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>S</kbd></dt><dd>Save a region of the screen<sup>1</sup></dd></div>
+            <div><dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>Step through what you saved</dd></div>
+          </dl>
+          <p class="limit"><sup>1</sup> Linux and macOS. On Windows, paste or drop a screenshot instead.</p>
+        </div>
+      </section>
+
+      <section class="wrap plugins" aria-labelledby="plugins">
+        <h2 id="plugins">Change what happens when you save</h2>
+        <p class="lead">
+          Plugins are small Luau scripts. Each one runs in a sandbox and gets only the permissions it lists. This whole
+          script removes the <code>#fragment</code> from every link before it is stored.
+        </p>
+        <div class="source">
+          <p><code>init.luau</code></p>
+          <Code code={plugin} lang="luau" theme="css-variables" />
+        </div>
+        <div class="bundled">
+          <h3>Included with the server</h3>
+          <ul>
+            {
+              bundled.map(([name, what]) => (
+                <li>
+                  <code>{name}</code>
+                  <span>{what}</span>
+                </li>
+              ))
+            }
+          </ul>
+          <p>AI tagging is off until you turn it on. <a href={`${docs}/plugins.md`}>Write a&nbsp;plugin&nbsp;↗</a></p>
+        </div>
+      </section>
+
+      <section class="wrap install" id="install" aria-labelledby="install-title">
+        <picture class="branch">
+          <source media="(prefers-color-scheme: light)" srcset={branchOnLight.src} />
+          <Image src={branchDark} width={480} format="webp" alt="" />
+        </picture>
+        <h2 id="install-title">Run it on your laptop or your server</h2>
+        <div class="ways">
+          <div>
+            <h3>On this computer</h3>
+            <p>Download the desktop bundle for Linux or Windows and start it. It runs its own local server.</p>
+            <pre tabindex="0"><code>mimir start</code></pre>
+          </div>
+          <div>
+            <h3>On a server</h3>
+            <p>Clone the repository and start the container. Your data stays in a volume.</p>
+            <pre tabindex="0"><code>docker compose up -d</code></pre>
+          </div>
+          <div>
+            <h3>From source</h3>
+            <p>There is no macOS download yet, so build it there. You need Rust and a C/C++ compiler.</p>
+            <pre tabindex="0"><code>cargo install --path crates/mimir-server --locked
+cargo install --path crates/mimir-cli --locked
+cargo install --path crates/mimir-desktop --locked</code></pre>
+          </div>
+        </div>
+        <div class="actions">
+          <a class="button primary" href={releases}>Download ↗</a>
+          <a class="button" href={repo}>View source ↗</a>
+        </div>
+      </section>
+    </main>
+
+    <footer class="wrap">
+      <p>Mímir is open source under the <a href={`${repo}/blob/main/LICENSE`}>MIT license</a>.</p>
+    </footer>
+  </body>
+</html>
+
+<style>
+  .wrap {
+    max-width: 1400px;
+    margin-inline: auto;
+    padding-inline: 24px;
+  }
+
+  .skip {
+    position: absolute;
+    left: 24px;
+    top: -60px;
+    padding: 8px 12px;
+    background: var(--ink);
+    color: var(--bg);
+    border-radius: 8px;
+  }
+
+  .skip:focus {
+    top: 12px;
+  }
+
+  .top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-block: 20px;
+  }
+
+  .top a {
+    text-decoration: none;
+  }
+
+  .name {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 550;
+  }
+
+  .top nav {
+    display: flex;
+    gap: 24px;
+    font-size: 15px;
+    color: var(--soft);
+  }
+
+  .top nav a:hover {
+    color: var(--ink);
+  }
+
+  section {
+    padding-block: 60px;
+  }
+
+  .hero,
+  .app,
+  .plugins {
+    display: grid;
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+    column-gap: 24px;
+  }
+
+  .hero {
+    row-gap: 56px;
+    align-items: end;
+    padding-top: 64px;
+  }
+
+  h1 {
+    grid-column: 1 / 8;
+    font-size: 64px;
+    font-weight: 500;
+    line-height: 1;
+    letter-spacing: -0.055em;
+  }
+
+  .pitch {
+    grid-column: 8 / -1;
+    display: grid;
+    gap: 24px;
+  }
+
+  .pitch p {
+    font-size: 18px;
+    color: var(--soft);
+  }
+
+  .hero :global(.shot) {
+    grid-column: 1 / -1;
+  }
+
+  :global(.shot img) {
+    width: 100%;
+    border-radius: 12px;
+    box-shadow: 0 0 0 1px var(--line);
+  }
+
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+
+  .button {
+    display: inline-flex;
+    align-items: center;
+    height: 40px;
+    padding-inline: 18px;
+    border-radius: 8px;
+    font-weight: 500;
+    font-size: 15px;
+    text-decoration: none;
+    box-shadow: inset 0 0 0 1px var(--line-strong);
+    transition: background-color 150ms;
+  }
+
+  .button:hover {
+    background: var(--hover);
+  }
+
+  .button:active {
+    background: var(--surface);
+  }
+
+  .button.primary {
+    background: var(--ink);
+    color: var(--bg);
+    box-shadow: none;
+  }
+
+  .button.primary:hover {
+    background: color-mix(in srgb, var(--ink) 88%, var(--bg));
+  }
+
+  .journey h2 {
+    max-width: 16em;
+  }
+
+  .journey ol {
+    list-style: none;
+    padding: 0;
+    margin-top: 56px;
+  }
+
+  .journey li {
+    display: grid;
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+    column-gap: 24px;
+  }
+
+  .journey li > div {
+    grid-column: 1 / 5;
+    padding-block: 24px;
+  }
+
+  .journey p,
+  .app p,
+  .plugins p,
+  .ways p {
+    color: var(--soft);
+  }
+
+  .journey li p {
+    margin-top: 4px;
+    max-width: 36ch;
+  }
+
+  .journey li > :global(pre) {
+    grid-column: 5 / -1;
+    padding: 24px 28px;
+    background: var(--surface) !important;
+  }
+
+  .journey li:first-child > :global(pre) {
+    border-radius: 12px 12px 0 0;
+  }
+
+  .journey li:last-child > :global(pre) {
+    border-radius: 0 0 12px 12px;
+  }
+
+  .journey pre b {
+    font-weight: 500;
+  }
+
+  .journey pre b::before {
+    content: "$ ";
+    color: var(--faint);
+  }
+
+  .journey pre span {
+    color: var(--soft);
+  }
+
+  .journey pre em {
+    font-style: normal;
+    color: var(--gold);
+  }
+
+  .app {
+    align-items: center;
+  }
+
+  .app :global(.shot) {
+    grid-column: 1 / 9;
+  }
+
+  .app > div {
+    grid-column: 9 / -1;
+  }
+
+  .app h2 {
+    font-size: 36px;
+    line-height: 1.1;
+    letter-spacing: -0.035em;
+  }
+
+  .app h2 + p {
+    margin-top: 16px;
+  }
+
+  dl {
+    display: grid;
+    gap: 12px;
+    margin-top: 32px;
+  }
+
+  dl > div {
+    display: grid;
+    grid-template-columns: 148px 1fr;
+    align-items: baseline;
+  }
+
+  kbd {
+    display: inline-block;
+    min-width: 24px;
+    padding: 2px 7px;
+    border-radius: 5px;
+    background: var(--surface);
+    font: 500 12px/18px "Geist", sans-serif;
+    text-align: center;
+  }
+
+  sup {
+    font-size: 11px;
+    line-height: 0;
+  }
+
+  .app .limit {
+    margin-top: 24px;
+    font-size: 14px;
+    color: var(--faint);
+  }
+
+  .plugins h2 {
+    grid-column: 1 / 7;
+  }
+
+  .plugins .lead {
+    grid-column: 8 / -1;
+    align-self: end;
+  }
+
+  .source {
+    grid-column: 1 / 8;
+    align-self: start;
+    margin-top: 56px;
+    padding: 20px 28px 28px;
+    border-radius: 12px;
+    background: var(--surface);
+  }
+
+  .source p {
+    margin-bottom: 16px;
+    color: var(--faint);
+  }
+
+  .bundled {
+    grid-column: 8 / -1;
+    margin-top: 56px;
+  }
+
+  .bundled ul {
+    list-style: none;
+    padding: 0;
+    display: grid;
+    gap: 16px;
+    margin-block: 16px 24px;
+  }
+
+  .bundled li {
+    display: grid;
+    gap: 2px;
+  }
+
+  .bundled li span {
+    color: var(--soft);
+  }
+
+  .install {
+    padding-top: 96px;
+  }
+
+  .branch :global(img) {
+    width: 240px;
+  }
+
+  .install h2 {
+    margin-top: 32px;
+  }
+
+  .ways {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 24px;
+    margin-block: 48px 40px;
+  }
+
+  .ways > div {
+    display: grid;
+    align-content: start;
+  }
+
+  .ways p {
+    margin-top: 4px;
+    max-width: 38ch;
+  }
+
+  .ways pre {
+    margin-top: 16px;
+    padding: 12px 16px;
+    border-radius: 8px;
+    background: var(--surface);
+  }
+
+  footer {
+    padding-block: 40px 56px;
+    font-size: 15px;
+    color: var(--faint);
+  }
+
+  @media (max-width: 1000px) {
+    section {
+      padding-block: 40px;
+    }
+
+    .hero {
+      row-gap: 32px;
+      padding-top: 32px;
+    }
+
+    h1,
+    .pitch,
+    .journey li > div,
+    .journey li > :global(pre),
+    .app :global(.shot),
+    .app > div,
+    .plugins h2,
+    .plugins .lead,
+    .source,
+    .bundled {
+      grid-column: 1 / -1;
+    }
+
+    h1 {
+      font-size: clamp(40px, 8vw, 64px);
+    }
+
+    .journey ol {
+      margin-top: 24px;
+    }
+
+    .journey li > div {
+      padding-block: 24px 12px;
+    }
+
+    .journey li > :global(pre) {
+      padding: 16px 20px;
+      border-radius: 12px !important;
+    }
+
+    .app > div {
+      margin-top: 32px;
+    }
+
+    .app h2 {
+      font-size: 32px;
+    }
+
+    .plugins .lead {
+      margin-top: 16px;
+    }
+
+    .source,
+    .bundled {
+      margin-top: 32px;
+    }
+
+    .source {
+      padding-inline: 20px;
+    }
+
+    .ways {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 32px;
+      margin-top: 32px;
+    }
+
+    .install {
+      padding-top: 56px;
+    }
+  }
+
+  @media (max-width: 600px) {
+    .top nav {
+      gap: 16px;
+    }
+
+    .hero :global(.shot img) {
+      aspect-ratio: 1;
+      object-fit: cover;
+      object-position: left top;
+    }
+  }
+</style>
