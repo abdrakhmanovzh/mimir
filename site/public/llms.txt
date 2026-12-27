@@ -1,0 +1,10 @@
+# Mímir
+
+> A searchable library for links, notes, code snippets, screenshots, and files, on your own computer or server. It has a native desktop app, a command line tool, and an MCP server. Open source, written in Rust.
+
+- [Install](https://mimir.iuvenne.workers.dev/install.md): steps for an agent to install Mímir on Linux, Windows, or macOS
+- [Skill](https://raw.githubusercontent.com/abdrakhmanovzh/mimir/main/skills/mimir/SKILL.md): how an agent saves, finds, and organizes items
+- [Commands and search](https://raw.githubusercontent.com/abdrakhmanovzh/mimir/main/skills/mimir/references/cli-and-search.md): every command, search filter, and MCP tool
+- [README](https://raw.githubusercontent.com/abdrakhmanovzh/mimir/main/README.md): overview, self-hosting, and MCP setup
+- [Architecture](https://raw.githubusercontent.com/abdrakhmanovzh/mimir/main/docs/architecture.md): server API, storage, and processing
+- [Plugins](https://raw.githubusercontent.com/abdrakhmanovzh/mimir/main/docs/plugins.md): how to write a Luau plugin

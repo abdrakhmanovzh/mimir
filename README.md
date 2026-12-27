@@ -50,6 +50,14 @@ All content extraction, preview generation, auto-tagging, and taxonomy maintenan
 
 ## Install
 
+### With your coding agent
+
+Paste this into Claude Code, Codex, Cursor, or another agent that can run commands:
+
+```text
+Read https://mimir.iuvenne.workers.dev/install.md and install Mímir on this computer.
+```
+
 ### Prebuilt binaries
 
 Download a release archive from [GitHub Releases](https://github.com/abdrakhmanovzh/mimir/releases):

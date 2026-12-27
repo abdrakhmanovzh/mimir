@@ -8,6 +8,7 @@ import branchDark from "../../../crates/mimir-desktop/assets/branch-dark.png";
 import branchLight from "../../../crates/mimir-desktop/assets/branch-light.png";
 import Icon from "../../../packaging/mimir.svg";
 import icon from "../../../packaging/mimir.svg?url";
+import AgentInstall from "../components/AgentInstall.astro";
 import Shot from "../components/Shot.astro";
 import "../styles/site.css";
 
@@ -83,10 +84,7 @@ const mcp = `{
             Mímir keeps links, notes, snippets, screenshots, and files in one searchable library. Use it from a native
             desktop app, the command line, or your coding agent.
           </p>
-          <div class="actions">
-            <a class="button primary" href={releases}>Download ↗</a>
-            <a class="button" href={repo}>View source ↗</a>
-          </div>
+          <AgentInstall releases={releases} />
         </div>
         <Shot
           dark={browseDark}
@@ -215,10 +213,7 @@ cargo install --path crates/mimir-cli --locked
 cargo install --path crates/mimir-desktop --locked</code></pre>
           </div>
         </div>
-        <div class="actions">
-          <a class="button primary" href={releases}>Download ↗</a>
-          <a class="button" href={repo}>View source ↗</a>
-        </div>
+        <AgentInstall releases={releases} />
       </section>
     </main>
 
@@ -310,7 +305,7 @@ cargo install --path crates/mimir-desktop --locked</code></pre>
     gap: 24px;
   }
 
-  .pitch p {
+  .pitch > p {
     font-size: 18px;
     color: var(--soft);
   }
@@ -323,43 +318,6 @@ cargo install --path crates/mimir-desktop --locked</code></pre>
     width: 100%;
     border-radius: 12px;
     box-shadow: 0 0 0 1px var(--line);
-  }
-
-  .actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 12px;
-  }
-
-  .button {
-    display: inline-flex;
-    align-items: center;
-    height: 40px;
-    padding-inline: 18px;
-    border-radius: 8px;
-    font-weight: 500;
-    font-size: 15px;
-    text-decoration: none;
-    box-shadow: inset 0 0 0 1px var(--line-strong);
-    transition: background-color 150ms;
-  }
-
-  .button:hover {
-    background: var(--hover);
-  }
-
-  .button:active {
-    background: var(--surface);
-  }
-
-  .button.primary {
-    background: var(--ink);
-    color: var(--bg);
-    box-shadow: none;
-  }
-
-  .button.primary:hover {
-    background: color-mix(in srgb, var(--ink) 88%, var(--bg));
   }
 
   .journey h2 {
