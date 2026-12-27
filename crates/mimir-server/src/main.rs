@@ -316,11 +316,15 @@ mod tests {
 
     #[test]
     fn rejects_unknown_flags_and_missing_values() {
-        assert!(parse_args(args(&["--nope"])).is_err());
-        assert!(parse_args(args(&["--bind"])).is_err());
-        assert!(parse_args(args(&["--bind", "not-an-addr"])).is_err());
-        assert!(parse_args(args(&["--emit-sdk"])).is_err());
-        assert!(parse_args(args(&["--check-plugin"])).is_err());
+        for line in [
+            &["--nope"][..],
+            &["--bind"],
+            &["--bind", "not-an-addr"],
+            &["--emit-sdk"],
+            &["--check-plugin"],
+        ] {
+            assert!(parse_args(args(line)).is_err(), "{line:?}");
+        }
     }
 
     #[test]

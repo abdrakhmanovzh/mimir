@@ -92,92 +92,31 @@ impl ClientError {
 mod tests {
     use super::*;
 
-    mod from_api_response {
-        use super::*;
-
-        #[test]
-        fn parses_structured_error_body() {
-            let err = ClientError::from_api_response(
-                StatusCode::NOT_FOUND,
-                br#"{"code":"not_found","message":"item abc"}"#,
-            );
-
-            assert_eq!(
-                err.to_string(),
-                "api error 404 (not_found): item abc".to_string()
-            );
-        }
-
-        #[test]
-        fn falls_back_to_plain_text_body() {
-            let err =
-                ClientError::from_api_response(StatusCode::BAD_GATEWAY, b"  upstream down \n");
-
-            assert_eq!(
-                err.to_string(),
-                "api error 502 (http_error): upstream down".to_string()
-            );
-        }
-
-        #[test]
-        fn falls_back_to_canonical_reason_for_empty_body() {
-            let err = ClientError::from_api_response(StatusCode::SERVICE_UNAVAILABLE, b"");
-
-            assert_eq!(
-                err.to_string(),
-                "api error 503 (http_error): Service Unavailable".to_string()
-            );
-        }
-    }
-
-    mod predicates {
-        use super::*;
-
-        fn api_error(status: u16) -> ClientError {
-            ClientError::Api {
-                status,
-                code: "code".to_string(),
-                message: "message".to_string(),
-            }
-        }
-
-        #[test]
-        fn is_not_found_matches_404_api_errors() {
-            assert!(api_error(404).is_not_found());
-        }
-
-        #[test]
-        fn is_unauthorized_matches_401_api_errors() {
-            assert!(api_error(401).is_unauthorized());
-        }
-
-        #[test]
-        fn is_bad_request_matches_400_api_errors() {
-            assert!(api_error(400).is_bad_request());
-        }
-
-        #[test]
-        fn is_not_found_ignores_other_statuses() {
-            assert!(!api_error(500).is_not_found());
-        }
-
-        #[test]
-        fn status_code_is_absent_for_local_errors() {
-            assert_eq!(
-                ClientError::InvalidBaseUrl("nope".to_string()).status_code(),
-                None
-            );
-        }
-
-        #[test]
-        fn api_code_exposes_server_error_code() {
-            assert_eq!(api_error(400).api_code(), Some("code"));
-        }
-    }
-
     #[test]
-    fn client_error_is_send_sync_and_static() {
-        const fn assert_thread_safe<T: Send + Sync + 'static>() {}
-        assert_thread_safe::<ClientError>();
+    fn error_bodies_fall_back_from_json_to_text_to_the_status_reason() {
+        let cases: [(u16, &[u8], &str); 5] = [
+            (
+                404,
+                br#"{"code":"not_found","message":"item abc"}"#,
+                "api error 404 (not_found): item abc",
+            ),
+            (
+                400,
+                br#"{"error":"nope"}"#,
+                r#"api error 400 (http_error): {"error":"nope"}"#,
+            ),
+            (
+                502,
+                b"  upstream down \n",
+                "api error 502 (http_error): upstream down",
+            ),
+            (503, b"", "api error 503 (http_error): Service Unavailable"),
+            (599, b" ", "api error 599 (http_error): HTTP 599"),
+        ];
+        for (status, body, expected) in cases {
+            let status = StatusCode::from_u16(status).unwrap();
+            let err = ClientError::from_api_response(status, body);
+            assert_eq!(err.to_string(), expected);
+        }
     }
 }

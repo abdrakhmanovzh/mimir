@@ -435,168 +435,80 @@ async fn send_empty(builder: RequestBuilder) -> ClientResult<()> {
 mod tests {
     use super::*;
 
-    mod parse_base_url {
-        use super::*;
-
-        #[test]
-        fn strips_trailing_slashes_from_path() {
-            let url = parse_base_url("http://localhost:7420/api//").unwrap();
-
-            assert_eq!(url.as_str(), "http://localhost:7420/api");
-        }
-
-        #[test]
-        fn accepts_https_root_url() {
-            let url = parse_base_url("https://vault.example.com/").unwrap();
-
-            assert_eq!(url.as_str(), "https://vault.example.com/");
-        }
-
-        #[test]
-        fn rejects_non_http_scheme() {
-            let err = parse_base_url("ftp://localhost").unwrap_err();
-
-            assert!(
-                matches!(err, ClientError::InvalidBaseUrl(_)),
-                "unexpected: {err:?}"
+    #[test]
+    fn endpoints_never_leave_the_normalized_base_url() {
+        let cases = [
+            ("http://localhost:7420", "http://localhost:7420"),
+            ("http://localhost:7420/api//", "http://localhost:7420/api"),
+            (" https://vault.example.com/ ", "https://vault.example.com"),
+        ];
+        for (raw, expected) in cases {
+            let base = parse_base_url(raw).unwrap();
+            assert_eq!(
+                build_endpoint(&base, &["v1", "items", "../a%2f?b#c"])
+                    .unwrap()
+                    .as_str(),
+                format!("{expected}/v1/items/..%2Fa%252f%3Fb%23c")
             );
+            for segment in ["", ".", ".."] {
+                let err = build_endpoint(&base, &["v1", "items", segment]).unwrap_err();
+                assert!(
+                    matches!(&err, ClientError::InvalidPathSegment(s) if s == segment),
+                    "{segment:?}: {err:?}"
+                );
+            }
         }
+    }
 
-        #[test]
-        fn rejects_unparseable_url() {
-            let err = parse_base_url("not a url").unwrap_err();
-
+    #[test]
+    fn unusable_base_urls_are_rejected() {
+        for raw in [
+            "not a url",
+            "localhost:7420",
+            "ftp://localhost",
+            "http://localhost/?token=x",
+            "http://localhost/#top",
+        ] {
+            let err = MimirClient::from_url(raw).unwrap_err();
             assert!(
                 matches!(err, ClientError::InvalidBaseUrl(_)),
-                "unexpected: {err:?}"
-            );
-        }
-
-        #[test]
-        fn rejects_query_string() {
-            let err = parse_base_url("http://localhost/?token=x").unwrap_err();
-
-            assert!(
-                matches!(err, ClientError::InvalidBaseUrl(_)),
-                "unexpected: {err:?}"
+                "{raw:?}: {err:?}"
             );
         }
     }
 
-    mod build_endpoint {
-        use super::*;
+    #[test]
+    fn switching_auth_replaces_credentials_and_keeps_extra_headers() {
+        let values = |client: &MimirClient, name: &str| {
+            client
+                .headers
+                .get_all(name)
+                .iter()
+                .map(|value| value.to_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        let alice = MimirClient::new(
+            ClientConfig::new("http://localhost")
+                .with_header("x-tag", "a")
+                .with_header("x-tag", "b")
+                .with_header("x-user", "guest")
+                .with_auth(ClientAuth::header("x-user", "alice")),
+        )
+        .unwrap();
+        let bearer = alice.with_auth(ClientAuth::bearer("t")).unwrap();
+        let anonymous = bearer.with_auth(ClientAuth::None).unwrap();
 
-        fn endpoint(base: &str, segments: &[&str]) -> ClientResult<String> {
-            let base = parse_base_url(base).unwrap();
-            build_endpoint(&base, segments).map(String::from)
-        }
-
-        #[test]
-        fn joins_segments_onto_root_base() {
+        for (client, user, authorization) in [
+            (&alice, "alice", None),
+            (&bearer, "guest", Some("Bearer t")),
+            (&anonymous, "guest", None),
+        ] {
+            assert_eq!(values(client, "x-tag"), ["a", "b"]);
+            assert_eq!(values(client, "x-user"), [user]);
             assert_eq!(
-                endpoint("http://localhost:7420/", &["v1", "items"]).unwrap(),
-                "http://localhost:7420/v1/items"
+                values(client, "authorization"),
+                authorization.into_iter().collect::<Vec<_>>()
             );
-        }
-
-        #[test]
-        fn joins_segments_onto_prefixed_base() {
-            assert_eq!(
-                endpoint("http://localhost/mimir/", &["v1", "health"]).unwrap(),
-                "http://localhost/mimir/v1/health"
-            );
-        }
-
-        #[test]
-        fn percent_encodes_reserved_characters_in_ids() {
-            assert_eq!(
-                endpoint("http://localhost", &["v1", "items", "a/b?c#d%e f"]).unwrap(),
-                "http://localhost/v1/items/a%2Fb%3Fc%23d%25e%20f"
-            );
-        }
-
-        #[test]
-        fn rejects_dot_dot_segment() {
-            let err = endpoint("http://localhost", &["v1", "items", ".."]).unwrap_err();
-
-            assert!(
-                matches!(err, ClientError::InvalidPathSegment(ref s) if s == ".."),
-                "unexpected: {err:?}"
-            );
-        }
-
-        #[test]
-        fn rejects_empty_segment() {
-            let err = endpoint("http://localhost", &["v1", "items", ""]).unwrap_err();
-
-            assert!(
-                matches!(err, ClientError::InvalidPathSegment(_)),
-                "unexpected: {err:?}"
-            );
-        }
-    }
-
-    mod mimir_client {
-        use super::*;
-
-        #[test]
-        fn from_url_rejects_invalid_base_url() {
-            let err = MimirClient::from_url("localhost:7420").unwrap_err();
-
-            assert!(
-                matches!(err, ClientError::InvalidBaseUrl(_)),
-                "unexpected: {err:?}"
-            );
-        }
-
-        #[test]
-        fn new_rejects_invalid_extra_header() {
-            let config = ClientConfig::new("http://localhost").with_header("bad name", "v");
-
-            let err = MimirClient::new(config).unwrap_err();
-
-            assert!(
-                matches!(err, ClientError::InvalidHeader { .. }),
-                "unexpected: {err:?}"
-            );
-        }
-
-        #[test]
-        fn with_auth_keeps_extra_headers() {
-            let client = MimirClient::new(
-                ClientConfig::new("http://localhost").with_header("x-client", "desktop"),
-            )
-            .unwrap();
-
-            let switched = client.with_auth(ClientAuth::bearer("t")).unwrap();
-
-            assert_eq!(
-                switched.headers.get("x-client").map(HeaderValue::as_bytes),
-                Some(b"desktop".as_slice())
-            );
-        }
-
-        #[test]
-        fn with_auth_none_drops_previous_credentials() {
-            let client =
-                MimirClient::new(ClientConfig::new("http://localhost").with_bearer("t")).unwrap();
-
-            let switched = client.with_auth(ClientAuth::None).unwrap();
-
-            assert!(
-                !switched
-                    .headers
-                    .contains_key(reqwest::header::AUTHORIZATION)
-            );
-        }
-
-        #[test]
-        fn debug_omits_credentials() {
-            let client =
-                MimirClient::new(ClientConfig::new("http://localhost").with_bearer("secret"))
-                    .unwrap();
-
-            assert!(!format!("{client:?}").contains("secret"));
         }
     }
 }

@@ -157,109 +157,54 @@ mod tests {
         }
     }
 
-    mod normalize_tags {
-        use super::*;
-
-        #[test]
-        fn trims_lowercases_skips_blank_and_deduplicates() {
-            let input = vec![
-                " Rust ".into(),
-                String::new(),
-                "   ".into(),
-                "rust".into(),
-                "GPUI".into(),
-            ];
-            assert_eq!(normalize_tags(&input), vec!["rust", "gpui"]);
+    #[test]
+    fn each_field_comes_from_the_highest_priority_plugin_that_succeeded() {
+        let priority = ["broken", "classifier", "extractor"].map(String::from);
+        let broken = enrichment(
+            "broken",
+            Some("ignored"),
+            Some("Broken"),
+            &["bad"],
+            Some("timeout"),
+        );
+        let extractor = enrichment("extractor", Some("webpage"), Some("Extracted"), &[], None);
+        let classifier = enrichment("classifier", Some("Article"), None, &[], None);
+        let cases = [
+            (vec![broken.clone()], ("unknown", None)),
+            (
+                vec![extractor.clone(), broken.clone()],
+                ("webpage", Some("Extracted")),
+            ),
+            (
+                vec![extractor, classifier, broken],
+                ("article", Some("Extracted")),
+            ),
+        ];
+        for (entries, expected) in cases {
+            let resolved = resolve_enrichments(&UserOverrides::default(), &entries, &priority);
+            assert_eq!(
+                (resolved.kind.as_str(), resolved.title.as_deref()),
+                expected
+            );
+            assert!(resolved.tags.is_empty(), "{:?}", resolved.tags);
         }
     }
 
-    mod resolve_enrichments {
-        use super::*;
+    #[test]
+    fn user_tags_come_first_and_removed_tags_hide_only_plugin_tags() {
+        let entries = [
+            enrichment("extractor", None, None, &["Web", "Rust", "News"], None),
+            enrichment("classifier", None, None, &["rust", "systems"], None),
+        ];
+        let user = UserOverrides {
+            tags: &["  Research ", "", "   ", "rust", "RUST"].map(String::from),
+            removed_tags: &["rust", " WEB "].map(String::from),
+            ..UserOverrides::default()
+        };
+        let priority = ["classifier", "extractor"].map(String::from);
 
-        #[test]
-        fn selects_kind_from_highest_priority_plugin() {
-            let entries = vec![
-                enrichment("extractor-web", Some("webpage"), None, &[], None),
-                enrichment("classifier-system1", Some("Article"), None, &[], None),
-            ];
-            let priority = vec!["classifier-system1".into(), "extractor-web".into()];
+        let resolved = resolve_enrichments(&user, &entries, &priority);
 
-            let resolved = resolve_enrichments(&UserOverrides::default(), &entries, &priority);
-
-            assert_eq!(resolved.kind, "article");
-        }
-
-        #[test]
-        fn falls_back_to_lower_priority_plugin_when_field_is_missing() {
-            let entries = vec![
-                enrichment("extractor-web", None, Some("Extracted Title"), &[], None),
-                enrichment("classifier-system1", Some("article"), None, &[], None),
-            ];
-            let priority = vec!["classifier-system1".into(), "extractor-web".into()];
-
-            let resolved = resolve_enrichments(&UserOverrides::default(), &entries, &priority);
-
-            assert_eq!(resolved.title.as_deref(), Some("Extracted Title"));
-        }
-
-        #[test]
-        fn ignores_errored_enrichments() {
-            let entries = vec![enrichment(
-                "broken-plugin",
-                Some("ignored"),
-                Some("Broken"),
-                &["bad"],
-                Some("timeout"),
-            )];
-
-            let resolved = resolve_enrichments(
-                &UserOverrides::default(),
-                &entries,
-                &["broken-plugin".into()],
-            );
-
-            assert_eq!(resolved.kind, "unknown");
-        }
-
-        #[test]
-        fn places_user_tags_before_plugin_tags_without_duplicates() {
-            let entries = vec![
-                enrichment("extractor-web", None, None, &["Web", "Rust"], None),
-                enrichment("classifier-system1", None, None, &["rust", "systems"], None),
-            ];
-            let user_tags = vec!["  Research ".into(), "rust".into()];
-            let priority = vec!["classifier-system1".into(), "extractor-web".into()];
-
-            let user = UserOverrides {
-                tags: &user_tags,
-                ..UserOverrides::default()
-            };
-
-            let resolved = resolve_enrichments(&user, &entries, &priority);
-
-            assert_eq!(resolved.tags, vec!["research", "rust", "systems", "web"]);
-        }
-
-        #[test]
-        fn removed_tags_suppress_plugin_tags_but_never_user_tags() {
-            let entries = vec![enrichment(
-                "classifier-system1",
-                None,
-                None,
-                &["rust", "systems", "web"],
-                None,
-            )];
-            let user_tags = vec!["Rust".into()];
-            let removed_tags = vec!["rust".into(), " WEB ".into()];
-            let user = UserOverrides {
-                tags: &user_tags,
-                removed_tags: &removed_tags,
-                ..UserOverrides::default()
-            };
-
-            let resolved = resolve_enrichments(&user, &entries, &[]);
-
-            assert_eq!(resolved.tags, vec!["rust", "systems"]);
-        }
+        assert_eq!(resolved.tags, ["research", "rust", "systems", "news"]);
     }
 }

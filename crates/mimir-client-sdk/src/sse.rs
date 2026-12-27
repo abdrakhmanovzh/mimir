@@ -209,164 +209,7 @@ impl Stream for EventStream {
 
 #[cfg(test)]
 mod tests {
-    use std::future::Future;
-    use std::task::Waker;
-
-    use mimir_protocol::ItemStatus;
-
     use super::*;
-
-    fn decode_chunks(chunks: &[&[u8]]) -> Vec<SseFrame> {
-        let mut decoder = SseDecoder::default();
-        let mut frames = VecDeque::new();
-        for chunk in chunks {
-            decoder.feed(chunk, &mut frames);
-        }
-        frames.into_iter().collect()
-    }
-
-    fn frame(event: Option<&str>, data: &str) -> SseFrame {
-        SseFrame {
-            event: event.map(str::to_string),
-            data: data.to_string(),
-            id: None,
-        }
-    }
-
-    mod sse_decoder {
-        use super::*;
-
-        #[test]
-        fn decodes_single_lf_terminated_event() {
-            let frames = decode_chunks(&[b"event: item.created\ndata: {\"a\":1}\n\n"]);
-
-            assert_eq!(frames, vec![frame(Some("item.created"), "{\"a\":1}")]);
-        }
-
-        #[test]
-        fn decodes_crlf_terminated_event() {
-            let frames = decode_chunks(&[b"event: ping\r\ndata: hello\r\n\r\n"]);
-
-            assert_eq!(frames, vec![frame(Some("ping"), "hello")]);
-        }
-
-        #[test]
-        fn decodes_bare_cr_terminated_event() {
-            let frames = decode_chunks(&[b"data: hello\r\r"]);
-
-            assert_eq!(frames, vec![frame(None, "hello")]);
-        }
-
-        #[test]
-        fn waits_for_lf_after_trailing_cr_across_chunks() {
-            let frames = decode_chunks(&[b"data: a\r", b"\ndata: b\r", b"\n\r", b"\n"]);
-
-            assert_eq!(frames, vec![frame(None, "a\nb")]);
-        }
-
-        #[test]
-        fn reassembles_lines_split_across_chunks() {
-            let frames = decode_chunks(&[b"eve", b"nt: item.up", b"dated\nda", b"ta: x\n", b"\n"]);
-
-            assert_eq!(frames, vec![frame(Some("item.updated"), "x")]);
-        }
-
-        #[test]
-        fn reassembles_utf8_sequences_split_across_chunks() {
-            let payload = "data: caf\u{e9} \u{1f600}\n\n".as_bytes();
-            let (head, tail) = payload.split_at(10);
-
-            let frames = decode_chunks(&[head, tail]);
-
-            assert_eq!(frames, vec![frame(None, "caf\u{e9} \u{1f600}")]);
-        }
-
-        #[test]
-        fn ignores_comment_keep_alive_lines() {
-            let frames = decode_chunks(&[b":keep-alive\n\n:another\ndata: real\n\n"]);
-
-            assert_eq!(frames, vec![frame(None, "real")]);
-        }
-
-        #[test]
-        fn joins_multi_line_data_with_newlines() {
-            let frames = decode_chunks(&[b"data: first\ndata:second\ndata\n\n"]);
-
-            assert_eq!(frames, vec![frame(None, "first\nsecond\n")]);
-        }
-
-        #[test]
-        fn strips_only_one_leading_space_from_values() {
-            let frames = decode_chunks(&[b"data:  padded\n\n"]);
-
-            assert_eq!(frames, vec![frame(None, " padded")]);
-        }
-
-        #[test]
-        fn skips_blocks_without_data() {
-            let frames = decode_chunks(&[b"event: lonely\n\ndata: next\n\n"]);
-
-            assert_eq!(frames, vec![frame(None, "next")]);
-        }
-
-        #[test]
-        fn discards_incomplete_trailing_event() {
-            let frames = decode_chunks(&[b"data: complete\n\ndata: partial"]);
-
-            assert_eq!(frames, vec![frame(None, "complete")]);
-        }
-
-        #[test]
-        fn strips_leading_byte_order_mark() {
-            let frames = decode_chunks(&["\u{feff}data: x\n\n".as_bytes()]);
-
-            assert_eq!(frames, vec![frame(None, "x")]);
-        }
-
-        #[test]
-        fn carries_last_event_id_onto_frames() {
-            let frames = decode_chunks(&[b"id: 7\ndata: a\n\ndata: b\n\n"]);
-
-            assert_eq!(
-                frames.iter().map(|f| f.id.as_deref()).collect::<Vec<_>>(),
-                vec![Some("7"), Some("7")]
-            );
-        }
-
-        #[test]
-        fn ignores_ids_containing_nul() {
-            let frames = decode_chunks(&[b"id: a\0b\ndata: x\n\n"]);
-
-            assert_eq!(frames, vec![frame(None, "x")]);
-        }
-
-        #[test]
-        fn records_numeric_retry() {
-            let mut decoder = SseDecoder::default();
-            let mut frames = VecDeque::new();
-
-            decoder.feed(b"retry: 2500\n", &mut frames);
-
-            assert_eq!(decoder.retry_ms(), Some(2500));
-        }
-
-        #[test]
-        fn ignores_non_numeric_retry() {
-            let mut decoder = SseDecoder::default();
-            let mut frames = VecDeque::new();
-
-            decoder.feed(b"retry: soon\n", &mut frames);
-
-            assert_eq!(decoder.retry_ms(), None);
-        }
-
-        #[test]
-        fn resets_event_name_between_events() {
-            let frames = decode_chunks(&[b"event: one\ndata: a\n\ndata: b\n\n"]);
-
-            assert_eq!(frames, vec![frame(Some("one"), "a"), frame(None, "b")]);
-        }
-    }
 
     struct ChunkStream(VecDeque<Bytes>);
 
@@ -378,85 +221,83 @@ mod tests {
         }
     }
 
-    fn block_on<F: Future>(future: F) -> F::Output {
-        let mut cx = Context::from_waker(Waker::noop());
-        let mut future = std::pin::pin!(future);
-        loop {
-            if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-                return output;
+    #[test]
+    fn frames_do_not_depend_on_line_endings_or_chunk_boundaries() {
+        type Frame<'a> = (Option<&'a str>, &'a str, Option<&'a str>);
+        let cases: [(&str, &[Frame<'_>]); 12] = [
+            (
+                "event: item.created\ndata: {\"a\":1}\n\n",
+                &[(Some("item.created"), "{\"a\":1}", None)],
+            ),
+            (
+                "event: ping\r\ndata: a\r\ndata: b\r\n\r\n",
+                &[(Some("ping"), "a\nb", None)],
+            ),
+            ("data: hello\r\r", &[(None, "hello", None)]),
+            (
+                "data: caf\u{e9} \u{1f600}\n\n",
+                &[(None, "caf\u{e9} \u{1f600}", None)],
+            ),
+            (
+                ":keep-alive\n\n:another\ndata: real\n\n",
+                &[(None, "real", None)],
+            ),
+            (
+                "data: first\ndata:second\ndata\n\n",
+                &[(None, "first\nsecond\n", None)],
+            ),
+            ("data:  padded\n\n", &[(None, " padded", None)]),
+            ("event: lonely\n\ndata: next\n\n", &[(None, "next", None)]),
+            (
+                "event: one\ndata: a\n\ndata: b\n\ndata: partial",
+                &[(Some("one"), "a", None), (None, "b", None)],
+            ),
+            ("\u{feff}data: x\n\n", &[(None, "x", None)]),
+            (
+                "id: 7\ndata: a\n\ndata: b\n\n",
+                &[(None, "a", Some("7")), (None, "b", Some("7"))],
+            ),
+            ("id: a\0b\ndata: x\n\n", &[(None, "x", None)]),
+        ];
+        for (input, expected) in cases {
+            for size in 1..=input.len() {
+                let mut decoder = SseDecoder::default();
+                let mut frames = VecDeque::new();
+                for chunk in input.as_bytes().chunks(size) {
+                    decoder.feed(chunk, &mut frames);
+                }
+                let frames: Vec<Frame<'_>> = frames
+                    .iter()
+                    .map(|frame| (frame.event.as_deref(), &*frame.data, frame.id.as_deref()))
+                    .collect();
+                assert_eq!(frames, expected, "{input:?} in chunks of {size}");
             }
         }
     }
 
-    fn event_stream(chunks: &[&'static [u8]]) -> EventStream {
-        EventStream::new(ChunkStream(
-            chunks.iter().copied().map(Bytes::from_static).collect(),
-        ))
-    }
+    #[tokio::test]
+    async fn malformed_payloads_do_not_end_the_stream_or_lose_reconnection_state() {
+        let chunks: [&'static [u8]; 2] = [
+            b"retry: 2500\nretry: soon\nid: 42\ndata: {nope\n\n",
+            b"data: {\"type\":\"item_deleted\",\"item_id\":\"x\"}\n\n",
+        ];
+        let mut stream = EventStream::new(ChunkStream(chunks.map(Bytes::from_static).into()));
 
-    mod event_stream {
-        use super::*;
-
-        #[test]
-        fn decodes_server_events_from_chunks() {
-            let mut stream = event_stream(&[
-                b"event: item.created\ndata: {\"type\":\"item_created\",",
-                b"\"item_id\":\"01\",\"status\":\"pending\"}\n\n",
-            ]);
-
-            let event = block_on(stream.next_event()).unwrap().unwrap();
-
-            assert_eq!(
-                event,
-                ServerEvent::ItemCreated {
-                    item_id: "01".to_string(),
-                    status: ItemStatus::Pending,
-                }
-            );
-        }
-
-        #[test]
-        fn returns_none_after_clean_eof() {
-            let mut stream = event_stream(&[b":keep-alive\n\n"]);
-
-            assert!(block_on(stream.next_event()).is_none());
-        }
-
-        #[test]
-        fn yields_decode_error_for_malformed_payload() {
-            let mut stream = event_stream(&[b"event: item.created\ndata: {not json\n\n"]);
-
-            let err = block_on(stream.next_event()).unwrap().unwrap_err();
-
-            assert!(matches!(err, ClientError::Decode(_)), "unexpected: {err:?}");
-        }
-
-        #[test]
-        fn continues_after_malformed_payload() {
-            let mut stream = event_stream(&[
-                b"data: nope\n\n",
-                b"data: {\"type\":\"item_deleted\",\"item_id\":\"x\"}\n\n",
-            ]);
-
-            let _malformed = block_on(stream.next_event());
-            let event = block_on(stream.next_event()).unwrap().unwrap();
-
-            assert_eq!(
-                event,
-                ServerEvent::ItemDeleted {
-                    item_id: "x".to_string()
-                }
-            );
-        }
-
-        #[test]
-        fn exposes_last_event_id() {
-            let mut stream =
-                event_stream(&[b"id: 42\ndata: {\"type\":\"item_deleted\",\"item_id\":\"x\"}\n\n"]);
-
-            let _event = block_on(stream.next_event());
-
-            assert_eq!(stream.last_event_id(), Some("42"));
-        }
+        let malformed = stream.next_event().await.unwrap().unwrap_err();
+        assert!(
+            matches!(malformed, ClientError::Decode(_)),
+            "unexpected: {malformed:?}"
+        );
+        assert_eq!(
+            stream.next_event().await.unwrap().unwrap(),
+            ServerEvent::ItemDeleted {
+                item_id: "x".to_string()
+            }
+        );
+        assert!(stream.next_event().await.is_none());
+        assert_eq!(
+            (stream.last_event_id(), stream.retry_ms()),
+            (Some("42"), Some(2500))
+        );
     }
 }

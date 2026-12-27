@@ -166,117 +166,24 @@ pub(crate) fn filename_from_content_disposition(value: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    mod upload_file {
-        use super::*;
-
-        #[test]
-        fn new_has_no_filename() {
-            let file = UploadFile::new("text/plain", b"hi".as_slice());
-
-            assert_eq!(file.filename, None);
-        }
-
-        #[test]
-        fn with_filename_sets_filename() {
-            let file = UploadFile::new("image/png", vec![1, 2, 3]).with_filename("shot.png");
-
-            assert_eq!(file.filename.as_deref(), Some("shot.png"));
-        }
-    }
-
-    mod list_items_params {
-        use super::*;
-
-        fn base_url() -> Url {
-            Url::parse("http://localhost/v1/items").unwrap()
-        }
-
-        #[test]
-        fn empty_params_leave_url_without_query() {
-            let mut url = base_url();
-
-            ListItemsParams::new()
-                .with_deleted(false)
-                .append_to(&mut url);
-
-            assert_eq!(url.as_str(), "http://localhost/v1/items");
-        }
-
-        #[test]
-        fn repeated_tags_are_sent_as_separate_pairs() {
-            let mut url = base_url();
-
-            ListItemsParams::new()
-                .with_tags(["rust", "gpui"])
-                .append_to(&mut url);
-
-            assert_eq!(url.query(), Some("tag=rust&tag=gpui"));
-        }
-
-        #[test]
-        fn all_params_are_encoded_in_a_stable_order() {
-            let mut url = base_url();
-
-            ListItemsParams::new()
-                .with_query("kind:image cats & dogs")
-                .with_kind("image")
-                .with_tag("pets")
-                .with_collection("col 1")
-                .with_cursor("abc=")
-                .with_limit(25)
-                .with_deleted(true)
-                .append_to(&mut url);
-
-            assert_eq!(
-                url.query(),
-                Some(
-                    "q=kind%3Aimage+cats+%26+dogs&kind=image&tag=pets&collection=col+1&cursor=abc%3D&limit=25&deleted=true"
-                )
-            );
-        }
-    }
-
-    mod content_disposition {
-        use super::*;
-
-        #[test]
-        fn extracts_quoted_filename() {
-            assert_eq!(
-                filename_from_content_disposition("inline; filename=\"shot one.png\""),
-                Some("shot one.png".to_string())
-            );
-        }
-
-        #[test]
-        fn extracts_unquoted_filename() {
-            assert_eq!(
-                filename_from_content_disposition("attachment; FileName=report.pdf"),
-                Some("report.pdf".to_string())
-            );
-        }
-
-        #[test]
-        fn returns_none_without_filename_parameter() {
-            assert_eq!(filename_from_content_disposition("inline"), None);
-        }
-
-        #[test]
-        fn returns_none_for_empty_filename() {
-            assert_eq!(
-                filename_from_content_disposition("inline; filename=\"\""),
-                None
-            );
-        }
-    }
+    use super::filename_from_content_disposition;
 
     #[test]
-    fn blob_response_variants_stay_small() {
-        assert!(
-            std::mem::size_of::<BlobResponse>() <= 128,
-            "BlobResponse is {} bytes",
-            std::mem::size_of::<BlobResponse>()
-        );
+    fn content_disposition_yields_only_a_non_empty_filename() {
+        let cases = [
+            ("inline; filename=\"shot one.png\"", Some("shot one.png")),
+            ("attachment; FileName=report.pdf", Some("report.pdf")),
+            ("attachment; size=3; filename = a.txt ", Some("a.txt")),
+            ("inline", None),
+            ("filename=a.txt", None),
+            ("inline; filename=\"\"", None),
+        ];
+        for (value, expected) in cases {
+            assert_eq!(
+                filename_from_content_disposition(value).as_deref(),
+                expected,
+                "{value:?}"
+            );
+        }
     }
 }

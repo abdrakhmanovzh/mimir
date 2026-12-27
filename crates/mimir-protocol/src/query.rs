@@ -122,107 +122,63 @@ pub fn search_terms(input: &str) -> Vec<&str> {
 mod tests {
     use super::*;
 
-    mod parse_search_query {
-        use super::*;
+    type Case<'a> = (&'a str, &'a [&'a str], Vec<(bool, SearchFilter)>);
 
-        #[test]
-        fn extracts_quoted_phrases_as_single_free_text_term() {
-            let query = parse_search_query(r#"kind:screenshot "gpui bloom" rust"#);
-            assert_eq!(query.text, vec!["gpui bloom", "rust"]);
-        }
-
-        #[test]
-        fn parses_positive_and_negated_filters_with_normalized_case() {
-            let query = parse_search_query(
+    #[test]
+    fn queries_split_into_free_text_and_normalized_filters() {
+        use SearchFilter::{After, Domain, HasBlob, HasNote, Kind, Status, Tag, Untagged};
+        let cases: [Case<'_>; 7] = [
+            (
+                r#"kind:screenshot "gpui bloom" rust"#,
+                &["gpui bloom", "rust"],
+                vec![(false, Kind("screenshot".into()))],
+            ),
+            (
                 "kind:Screenshot tag:Rust -tag:archive domain:GitHub.com has:blob after:2026-01-01",
-            );
-            assert_eq!(
-                query.filters,
+                &[],
                 vec![
-                    FilterTerm {
-                        negated: false,
-                        filter: SearchFilter::Kind("screenshot".into()),
-                    },
-                    FilterTerm {
-                        negated: false,
-                        filter: SearchFilter::Tag("rust".into()),
-                    },
-                    FilterTerm {
-                        negated: true,
-                        filter: SearchFilter::Tag("archive".into()),
-                    },
-                    FilterTerm {
-                        negated: false,
-                        filter: SearchFilter::Domain("github.com".into()),
-                    },
-                    FilterTerm {
-                        negated: false,
-                        filter: SearchFilter::HasBlob,
-                    },
-                    FilterTerm {
-                        negated: false,
-                        filter: SearchFilter::After("2026-01-01".into()),
-                    },
-                ]
-            );
-        }
-
-        #[test]
-        fn parses_status_untagged_and_note_filters_with_negation() {
-            let cases = [
-                (
-                    "status:Failed",
-                    false,
-                    SearchFilter::Status("failed".into()),
-                ),
-                ("-STATUS:ready", true, SearchFilter::Status("ready".into())),
-                (
-                    "status:pending",
-                    false,
-                    SearchFilter::Status("pending".into()),
-                ),
-                (
-                    "status:processing",
-                    false,
-                    SearchFilter::Status("processing".into()),
-                ),
-                ("is:untagged", false, SearchFilter::Untagged),
-                ("-IS:Untagged", true, SearchFilter::Untagged),
-                ("has:note", false, SearchFilter::HasNote),
-                ("-Has:NOTE", true, SearchFilter::HasNote),
-            ];
-            for (input, negated, filter) in cases {
-                let query = parse_search_query(input);
-                assert_eq!(
-                    (query.text, query.filters),
-                    (Vec::<String>::new(), vec![FilterTerm { negated, filter }]),
-                    "{input}"
-                );
-            }
-        }
-
-        #[test]
-        fn keeps_unrecognized_is_and_has_values_as_free_text() {
-            let query = parse_search_query("is:starred has:tags");
-            assert_eq!(
-                (query.text, query.filters),
-                (
-                    vec!["is:starred".to_string(), "has:tags".to_string()],
-                    vec![]
-                )
-            );
-        }
-
-        #[test]
-        fn keeps_unknown_prefixes_as_free_text() {
-            let query = parse_search_query("http://example.com foo:bar");
-            assert_eq!(query.text, vec!["http://example.com", "foo:bar"]);
-        }
-
-        #[test]
-        fn produces_no_filters_for_unknown_prefixes() {
-            let query = parse_search_query("http://example.com foo:bar");
-            assert_eq!(query.filters, []);
+                    (false, Kind("screenshot".into())),
+                    (false, Tag("rust".into())),
+                    (true, Tag("archive".into())),
+                    (false, Domain("github.com".into())),
+                    (false, HasBlob),
+                    (false, After("2026-01-01".into())),
+                ],
+            ),
+            (
+                "status:Failed -STATUS:ready",
+                &[],
+                vec![
+                    (false, Status("failed".into())),
+                    (true, Status("ready".into())),
+                ],
+            ),
+            (
+                "is:untagged -IS:Untagged",
+                &[],
+                vec![(false, Untagged), (true, Untagged)],
+            ),
+            (
+                "has:note -Has:NOTE",
+                &[],
+                vec![(false, HasNote), (true, HasNote)],
+            ),
+            ("is:starred has:tags", &["is:starred", "has:tags"], vec![]),
+            (
+                "http://example.com foo:bar",
+                &["http://example.com", "foo:bar"],
+                vec![],
+            ),
+        ];
+        for (input, text, filters) in cases {
+            let query = parse_search_query(input);
+            let parsed: Vec<_> = query
+                .filters
+                .into_iter()
+                .map(|term| (term.negated, term.filter))
+                .collect();
+            assert_eq!(query.text, text, "{input:?}");
+            assert_eq!(parsed, filters, "{input:?}");
         }
     }
 }

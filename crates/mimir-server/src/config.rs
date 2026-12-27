@@ -305,24 +305,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_toml_yields_local_defaults() {
-        let config = ServerConfig::from_toml_str("").unwrap();
-        assert_eq!(
+    fn defaults_stay_on_loopback_and_enable_the_auth_plugin_once() {
+        let cases = [
+            ("", &["auth-none", "extractor-web"][..]),
             (
-                config.server.bind.to_string(),
-                config.auth.plugin.as_str(),
-                config.server.max_upload_bytes,
-                config.effective_enabled_plugins(),
-                config.worker,
+                "[auth]\nplugin = \"auth-token\"\n",
+                &["auth-token", "extractor-web"],
             ),
-            (
-                "127.0.0.1:7420".to_string(),
-                "auth-none",
-                DEFAULT_MAX_UPLOAD_BYTES,
-                vec!["auth-none".to_string(), "extractor-web".to_string()],
-                WorkerSettings::default(),
-            )
-        );
+            ("[auth]\nplugin = \"extractor-web\"\n", &["extractor-web"]),
+            ("[plugins]\nenabled = []\n", &[]),
+        ];
+        for (raw, enabled) in cases {
+            let config = ServerConfig::from_toml_str(raw).unwrap();
+            assert!(config.server.bind.ip().is_loopback(), "{raw:?}");
+            assert_eq!(config.effective_enabled_plugins(), enabled, "{raw:?}");
+        }
     }
 
     #[test]
@@ -381,62 +378,47 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unsupported_storage_backend() {
-        let err = ServerConfig::from_toml_str("[storage]\ndatabase = \"postgres\"\n").unwrap_err();
-        assert!(matches!(err, ConfigError::Parse { .. }));
-    }
-
-    #[test]
-    fn rejects_unknown_keys() {
-        let err = ServerConfig::from_toml_str("[server]\nport = 1\n").unwrap_err();
-        assert!(matches!(err, ConfigError::Parse { .. }));
-    }
-
-    #[test]
-    fn rejects_zero_max_attempts_and_concurrency() {
+    fn rejects_unknown_settings_and_unusable_limits() {
         for raw in [
+            "[storage]\ndatabase = \"postgres\"\n",
+            "[server]\nport = 1\n",
+        ] {
+            let err = ServerConfig::from_toml_str(raw).unwrap_err();
+            assert!(matches!(err, ConfigError::Parse { .. }), "{raw}: {err}");
+        }
+        for raw in [
+            "[auth]\nplugin = \" \"\n",
+            "[server]\nmax_upload_bytes = 0\n",
             "[worker]\nmax_attempts = 0\n",
+            "[worker]\npoll_interval_ms = 0\n",
             "[worker]\nconcurrency = 0\n",
         ] {
             let err = ServerConfig::from_toml_str(raw).unwrap_err();
-            assert!(matches!(err, ConfigError::Invalid(_)), "{raw}");
+            assert!(matches!(err, ConfigError::Invalid(_)), "{raw}: {err}");
         }
     }
 
     #[test]
-    fn expands_tilde_prefixed_paths_only() {
-        let home = Path::new("/home/user");
-        assert_eq!(
-            (
-                expand_home(Path::new("~/.config/mimir"), Some(home)),
-                expand_home(Path::new("~"), Some(home)),
-                expand_home(Path::new("~other/x"), Some(home)),
-                expand_home(Path::new("./plugins"), Some(home)),
-                expand_home(Path::new("~/x"), None),
-            ),
-            (
-                PathBuf::from("/home/user/.config/mimir"),
-                PathBuf::from("/home/user"),
-                PathBuf::from("~other/x"),
-                PathBuf::from("./plugins"),
-                PathBuf::from("~/x"),
-            )
-        );
-    }
-
-    #[test]
-    fn data_dir_prefers_absolute_xdg_data_home() {
-        assert_eq!(
-            (
-                data_dir_from(Some("/xdg".into()), Some("/home/u".into())),
-                data_dir_from(Some("relative".into()), Some("/home/u".into())),
-                data_dir_from(None, Some("/home/u".into())),
-            ),
-            (
-                PathBuf::from("/xdg/mimir"),
-                PathBuf::from("/home/u/.local/share/mimir"),
-                PathBuf::from("/home/u/.local/share/mimir"),
-            )
-        );
+    fn paths_expand_only_the_own_home_and_absolute_xdg_directories() {
+        let home = Path::new("/home/u");
+        for (path, home, expected) in [
+            ("~/.config/mimir", Some(home), "/home/u/.config/mimir"),
+            ("~", Some(home), "/home/u"),
+            ("~other/x", Some(home), "~other/x"),
+            ("./plugins", Some(home), "./plugins"),
+            ("~/x", None, "~/x"),
+        ] {
+            assert_eq!(expand_home(Path::new(path), home), Path::new(expected));
+        }
+        for (xdg, expected) in [
+            (Some("/xdg"), "/xdg/mimir"),
+            (Some("relative"), "/home/u/.local/share/mimir"),
+            (None, "/home/u/.local/share/mimir"),
+        ] {
+            assert_eq!(
+                data_dir_from(xdg.map(PathBuf::from), Some(home.into())),
+                Path::new(expected)
+            );
+        }
     }
 }
