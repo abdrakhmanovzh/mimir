@@ -11,9 +11,9 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/browse-light.png" />
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/browse-dark.png" />
-    <img src="docs/assets/browse-dark.png" alt="Mímir desktop gallery" width="100%" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/browse-light.webp" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/browse-dark.webp" />
+    <img src="docs/assets/browse-dark.webp" alt="Mímir desktop gallery" width="100%" />
   </picture>
 </p>
 
@@ -37,9 +37,9 @@ All content extraction, preview generation, auto-tagging, and taxonomy maintenan
 - `auth-none` / `auth-token` — pluggable request authentication (`auth-none` for local use, `auth-token` for self-hosted servers).
 
 <details>
-<summary>Detail sheet preview</summary>
+<summary>An opened save</summary>
 <br />
-<img src="docs/assets/detail-dark.png" alt="Mímir detail view" width="100%" />
+<img src="docs/assets/detail-dark.webp" alt="A saved photograph opened in Mímir, with its title, tags and note beside it" width="100%" />
 </details>
 
 ## Install
@@ -210,7 +210,7 @@ cargo run -p mimir-server -- --check-plugin plugins/classifier-system1
 
 - [Architecture](docs/architecture.md) — workspace crates, server API, search syntax, pipeline, CLI/MCP, and desktop architecture.
 - [Plugins](docs/plugins.md) — Luau sandbox, hooks, host primitives, manifest schema, and bundled plugins.
-- [Design System](docs/design-system.md) — palette, typography, concentric radius scale, layout, and keyboard shortcuts.
+- [Design System](docs/design-system.md) — palette, typography, layout, accessibility, and keyboard shortcuts.
 
 ## License
 

@@ -5,12 +5,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use mimir_cli::error::{MimirError, MimirResult};
-use rune::{App, AppHandle, AppSpec, Titlebar, Tx, Waker};
+use rune::{App, AppHandle, AppSpec, GpuBudget, Titlebar, Waker};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-use super::actions::{self, SEARCH};
+use super::actions;
 use super::sample;
 use super::shell;
 use super::state::{Live, Ui};
@@ -51,6 +51,10 @@ fn spec(init: fn() -> Ui) -> AppSpec<Ui> {
         min_size: Some(MIN_SIZE),
         setup: Some(attach_images),
         scenes: sample::SCENES,
+        fonts: &[
+            include_bytes!("../../assets/fonts/Geist.ttf"),
+            include_bytes!("../../assets/fonts/GeistMono.ttf"),
+        ],
         families: (theme::SANS_FAMILIES, theme::MONO_FAMILIES),
         ..AppSpec::new(TITLE, SIZE, init, shell::view)
     }
@@ -61,6 +65,11 @@ fn attach_images(ui: &mut Ui, waker: Waker) {
     let state = ui.recall.clone();
     ui.images.sync(&state);
 }
+
+const IMAGE_BUDGET: GpuBudget = GpuBudget {
+    resident: 384 * 1024 * 1024,
+    volatile: 0,
+};
 
 fn window_error(reason: &str) -> MimirError {
     MimirError::Rejected(format!("failed to open the launcher window: {reason}"))
@@ -80,7 +89,7 @@ fn is_tiling_wm() -> bool {
 }
 
 fn titlebar() -> Titlebar {
-    Titlebar::new(theme::BAR_HEIGHT)
+    Titlebar::new(theme::TOP_BAR)
         .own_frame(true)
         .controls(!is_tiling_wm())
 }
@@ -90,6 +99,7 @@ pub fn preview(arguments: Vec<String>) -> MimirResult<()> {
         .app_id(APP_ID)
         .titlebar(titlebar())
         .args(arguments)
+        .on_key_capture(actions::on_key)
         .try_run()
         .map_err(|reason| window_error(&reason))
 }
@@ -113,6 +123,7 @@ pub fn run(session: LauncherSession) -> MimirResult<()> {
         .app_id(APP_ID)
         .titlebar(titlebar())
         .args(Vec::new())
+        .image_gpu_budget(Some(IMAGE_BUDGET))
         .keep_running()
         .on_key_capture(actions::on_key)
         .on_focus(|ui, is_focused, _| {
@@ -196,7 +207,13 @@ async fn watch_palette(palette: PaletteHandle, app: AppHandle<Ui>) {
     let mut states = palette.subscribe();
     while states.changed().await.is_ok() {
         let state = states.borrow_and_update().clone();
-        app.update(move |ui, _| ui.palette = state);
+        app.update(move |ui, tx| {
+            let is_moved = state.selected != ui.palette.selected;
+            if let Some(entry) = state.entries.get(state.selected).filter(|_| is_moved) {
+                tx.scroll_into_view(format!("command-{}", entry.id));
+            }
+            ui.palette = state;
+        });
     }
 }
 
@@ -336,25 +353,16 @@ impl Desk {
                 }
                 ui.begin_capture(draft.into(), tx);
             });
-            self.present();
+            self.show();
         }
         if let Some(request) = staging.request {
             request.complete(Ok(()));
         }
     }
 
-    fn present(&self) {
+    fn show(&self) {
         self.live.recall.send(RecallCommand::Refresh);
         self.app.open();
-    }
-
-    fn show(&self) {
-        self.present();
-        self.app.update(|ui, tx: &mut Tx| {
-            if ui.capture.is_none() && ui.route == Route::Browse && !tx.text_focused() {
-                tx.focus_when_shown(SEARCH, false);
-            }
-        });
     }
 
     fn hide(&self) {

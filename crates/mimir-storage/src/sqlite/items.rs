@@ -982,8 +982,12 @@ fn build_fts_query(terms: &[String]) -> String {
     terms
         .iter()
         .map(|term| {
-            let escaped = term.replace('"', "\"\"");
-            format!("\"{escaped}\"")
+            let (word, prefix) = match term.strip_suffix('*') {
+                Some(word) if word.ends_with(char::is_alphanumeric) => (word, "*"),
+                _ => (term.as_str(), ""),
+            };
+            let escaped = word.replace('"', "\"\"");
+            format!("\"{escaped}\"{prefix}")
         })
         .collect::<Vec<_>>()
         .join(" AND ")

@@ -8,7 +8,7 @@ macro_rules! glyph {
             body: concat!(
                 r#"<path d=""#,
                 $path,
-                r#"" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="square" stroke-linejoin="miter" stroke-miterlimit="4"/>"#
+                r#"" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#
             ),
         };
     };
@@ -17,61 +17,51 @@ macro_rules! glyph {
 pub static MARK: Icon = Icon {
     name: "mimir-mark",
     view: 24.0,
-    body: r#"<path d="M5 20V4L19 12.5M19 20V4L5 12.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="butt" stroke-linejoin="miter" stroke-miterlimit="4"/>"#,
+    body: r#"<path d="M3.1 21.4C6 18.6 9.2 15.2 11.6 11.6C12.8 9.8 13.9 8 14.8 6.2L15.9 6.8C15 8.7 13.9 10.6 12.6 12.4C10.1 16 7 19.6 4.3 22.4ZM15.20 7.00C13.86 4.37 14.74 2.38 17.72 1.34C18.94 4.25 18.06 6.24 15.20 7.00ZM13.40 9.80C14.50 6.77 16.84 5.82 20.08 7.10C18.64 10.27 16.30 11.22 13.40 9.80ZM12.90 10.20C9.75 9.69 8.45 7.61 9.19 4.26C12.52 5.07 13.82 7.15 12.90 10.20ZM9.60 14.80C11.46 12.11 14.03 11.75 16.93 13.77C14.70 16.51 12.13 16.87 9.60 14.80ZM9.20 15.20C6.02 15.47 4.26 13.77 4.16 10.34C7.59 10.31 9.36 12.01 9.20 15.20Z" fill="currentColor"/>"#,
 };
 
-pub static MARK_GEM: Icon = Icon {
-    name: "mimir-mark-gem",
+pub static MORE: Icon = Icon {
+    name: "mimir-more",
     view: 24.0,
-    body: r#"<path d="M12 13.5L14.4 16.6L12 19.7L9.6 16.6Z" fill="currentColor"/>"#,
+    body: r#"<circle cx="4" cy="12" r="2.3" fill="currentColor"/><circle cx="12" cy="12" r="2.3" fill="currentColor"/><circle cx="20" cy="12" r="2.3" fill="currentColor"/>"#,
 };
 
-glyph!(
-    SUN,
-    "mimir-sun",
-    "M10.3 8.3H13.7L15.7 10.3V13.7L13.7 15.7H10.3L8.3 13.7V10.3ZM12 3V5M12 19V21M3 12H5M19 12H21M5.6 5.6L6.7 6.7M17.3 17.3L18.4 18.4M5.6 18.4L6.7 17.3M17.3 6.7L18.4 5.6"
-);
-glyph!(
-    MOON,
-    "mimir-moon",
-    "M19.5 14.5A7.5 7.5 0 0 1 9.5 4.5A7.5 7.5 0 1 0 19.5 14.5Z"
-);
-glyph!(
-    HALF,
-    "mimir-half",
-    "M9 4H15L20 9V15L15 20H9L4 15V9ZM12 4V20M12 8H18M12 12H19.2M12 16H18"
-);
-glyph!(CHEVRON, "mimir-chevron", "M7.5 10L12 14.5L16.5 10");
 glyph!(
     SEARCH,
     "mimir-search",
-    "M8 4H13L17 8V13L13 17H8L4 13V8ZM15.5 15.5L20 20"
+    "M17.2 10.1A7.1 7.1 0 1 1 3 10.1A7.1 7.1 0 0 1 17.2 10.1ZM15.2 15.2L21 21"
 );
 glyph!(
-    SETTINGS,
-    "mimir-settings",
-    "M12 3L19.8 7.5V16.5L12 21L4.2 16.5V7.5ZM12 8.8L15.2 12L12 15.2L8.8 12Z"
+    SLIDERS,
+    "mimir-sliders",
+    "M2 5H9.4M14.6 5H22M14.6 5A2.6 2.6 0 1 1 9.4 5A2.6 2.6 0 0 1 14.6 5ZM2 12H15.4M20.6 12H22M20.6 12A2.6 2.6 0 1 1 15.4 12A2.6 2.6 0 0 1 20.6 12ZM2 19H6.4M11.6 19H22M11.6 19A2.6 2.6 0 1 1 6.4 19A2.6 2.6 0 0 1 11.6 19Z"
 );
-glyph!(
-    TRASH,
-    "mimir-trash",
-    "M4.5 7H19.5M9.5 7V4H14.5V7M6.5 7L7.5 20H16.5L17.5 7M10.2 11V16M13.8 11V16"
-);
-glyph!(PLUS, "mimir-plus", "M12 5.5V18.5M5.5 12H18.5");
+glyph!(PLUS, "mimir-plus", "M12 3V21M3 12H21");
 glyph!(CLOSE, "mimir-close", "M6.5 6.5L17.5 17.5M17.5 6.5L6.5 17.5");
 glyph!(CHECK, "mimir-check", "M5.5 12.5L10 17L18.5 7.5");
 glyph!(BACK, "mimir-back", "M14.5 5.5L8 12L14.5 18.5");
+glyph!(FORWARD, "mimir-forward", "M9.5 5.5L16 12L9.5 18.5");
+glyph!(
+    ARROW_LEFT,
+    "mimir-arrow-left",
+    "M19.5 12H5M11 5.5L4.5 12L11 18.5"
+);
+glyph!(
+    ARROW_OUT,
+    "mimir-arrow-out",
+    "M6.5 17.5L17 7M8.5 6.5H17.5V15.5"
+);
 glyph!(
     OPEN,
     "mimir-open",
     "M13.5 5H19V10.5M19 5L11 13M9.5 6H5V19H18V14.5"
 );
-glyph!(COPY, "mimir-copy", "M9 9H19V20H9ZM5 15V4H15");
 glyph!(
-    REFRESH,
-    "mimir-refresh",
-    "M19.5 12V15L15 19.5H9L4.5 15V9L9 4.5H15L18 7.5M18.5 3.5V7.5H14.5"
+    EXPAND,
+    "mimir-expand",
+    "M14 4.5H19.5V10M19.5 4.5L13.5 10.5M10 19.5H4.5V14M4.5 19.5L10.5 13.5"
 );
+glyph!(COPY, "mimir-copy", "M9 9H19V20H9ZM5 15V4H15");
 glyph!(
     SAVE,
     "mimir-save",
@@ -81,17 +71,6 @@ glyph!(
     CAMERA,
     "mimir-camera",
     "M4 8V4H8M16 4H20V8M20 16V20H16M8 20H4V16M12 8.8L15.2 12L12 15.2L8.8 12Z"
-);
-glyph!(COMMAND, "mimir-command", "M6 7L11 12L6 17M13 17H19");
-glyph!(
-    PLUG,
-    "mimir-plug",
-    "M9 3V8M15 3V8M6 8H18V12L14 17H10L6 12ZM12 17V21"
-);
-glyph!(
-    LINK,
-    "mimir-link",
-    "M10 14L14 10M11 7.5L13.5 5L19 10.5L16.5 13M13 16.5L10.5 19L5 13.5L7.5 11"
 );
 glyph!(
     ARTICLE,
@@ -160,7 +139,7 @@ pub fn kind_name(kind: &str) -> String {
 pub fn kind_label(kind: &str) -> String {
     match kind {
         "article" => "Articles".to_string(),
-        "bookmark" => "Bookmarks".to_string(),
+        "bookmark" => "Websites".to_string(),
         "file" => "Files".to_string(),
         "image" => "Images".to_string(),
         "note" => "Notes".to_string(),

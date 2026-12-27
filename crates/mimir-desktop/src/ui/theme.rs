@@ -3,22 +3,20 @@ use rune_kit::{Kit, PaletteFocus, PaletteSeed, SwitchLook};
 
 use crate::recall::Tone;
 
-pub const SANS_FAMILIES: &str = "Inter Variable, Adwaita Sans, Noto Sans, Inter, sans-serif";
-pub const MONO_FAMILIES: &str = "Fira Code, Adwaita Mono, monospace";
+pub const SANS_FAMILIES: &str = "Geist, Adwaita Sans, Noto Sans, sans-serif";
+pub const MONO_FAMILIES: &str = "Geist Mono, Adwaita Mono, monospace";
 const MONO: Family = Family::Named(MONO_FAMILIES);
 
 pub const CONTROL_HEIGHT: f32 = 34.0;
 pub const FIELD_HEIGHT: f32 = 38.0;
 pub const COMPACT_HEIGHT: f32 = 28.0;
 pub const GUTTER: f32 = 20.0;
-pub const BAR_PAD_Y: f32 = 16.0;
-pub const BAR_HEIGHT: f32 = CONTROL_HEIGHT + 2.0 * BAR_PAD_Y;
-pub const STRIP_HEIGHT: f32 = COMPACT_HEIGHT;
-pub const SECTION_GAP: f32 = 16.0;
+pub const TOP_BAR: f32 = 56.0;
+pub const PAGE_START: f32 = 40.0;
 pub const PAGE_WIDTH: f32 = 880.0;
-pub const LEDGER_WIDTH: f32 = 212.0;
+pub const LEDGER_WIDTH: f32 = 200.0;
 
-pub const CONTROL_RADIUS: f32 = 9.0;
+pub const CONTROL_RADIUS: f32 = 8.0;
 
 pub const KEY_INSET: f32 = 5.0;
 pub const KEY_RADIUS: f32 = inside(CONTROL_RADIUS, KEY_INSET);
@@ -27,19 +25,16 @@ pub const KEY_HEIGHT: f32 = CONTROL_HEIGHT - 2.0 * KEY_INSET;
 pub const SEGMENT_INSET: f32 = 3.0;
 pub const SEGMENT_RADIUS: f32 = inside(CONTROL_RADIUS, SEGMENT_INSET);
 pub const SEGMENT_HEIGHT: f32 = CONTROL_HEIGHT - 2.0 * SEGMENT_INSET;
-pub const CHIP_BUTTON: f32 = COMPACT_HEIGHT - 2.0 * SEGMENT_INSET;
 
 pub const MENU_INSET: f32 = 5.0;
-pub const CARD_RADIUS: f32 = around(CONTROL_RADIUS, MENU_INSET);
-pub const MENU_RADIUS: f32 = CARD_RADIUS;
+pub const CARD_RADIUS: f32 = 10.0;
+pub const MENU_RADIUS: f32 = CONTROL_RADIUS + MENU_INSET;
 
 pub const THUMB_INSET: f32 = 10.0;
-pub const THUMB_RADIUS: f32 = inside(CARD_RADIUS, THUMB_INSET);
+pub const THUMB_RADIUS: f32 = 6.0;
 pub const THUMB_SIZE: f32 = 44.0;
 
-pub const STAGE_INSET: f32 = 8.0;
-pub const SHEET_RADIUS: f32 = around(CARD_RADIUS, STAGE_INSET);
-pub const SHEET_INSET: f32 = SHEET_RADIUS - CONTROL_RADIUS;
+pub const SHEET_INSET: f32 = 13.0;
 pub const SHEET_BAR: f32 = CONTROL_HEIGHT + 2.0 * SHEET_INSET;
 
 pub const RING_WIDTH: f32 = 2.0;
@@ -47,11 +42,6 @@ pub const RING_WIDTH: f32 = 2.0;
 #[must_use]
 pub const fn inside(outer: f32, inset: f32) -> f32 {
     if outer > inset { outer - inset } else { 0.0 }
-}
-
-#[must_use]
-pub const fn around(inner: f32, inset: f32) -> f32 {
-    inner + inset
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -84,9 +74,9 @@ impl Appearance {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::System => "Appearance: match the system",
-            Self::Dark => "Appearance: dark",
-            Self::Light => "Appearance: light",
+            Self::System => "System",
+            Self::Dark => "Dark",
+            Self::Light => "Light",
         }
     }
 }
@@ -94,18 +84,24 @@ impl Appearance {
 #[derive(Debug, Clone, Copy)]
 pub struct Material {
     pub fill: Color,
-    pub hover: Color,
     pub edge: Color,
     pub ink: Color,
     pub soft: Color,
 }
 
 #[derive(Debug, Clone, Copy)]
+pub struct Syntax {
+    pub keyword: Color,
+    pub value: Color,
+    pub string: Color,
+    pub comment: Color,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct Theme {
     pub bg: Color,
+    pub surface: Color,
     pub raised: Color,
-    pub sunken: Color,
-    pub field: Color,
     pub stage: Color,
     pub ink: Color,
     pub soft: Color,
@@ -121,104 +117,83 @@ pub struct Theme {
     pub success: Color,
     pub scrim: Color,
     pub shadow: Color,
-    pub card: Material,
-    pub note: Material,
     pub code: Material,
+    pub syntax: Syntax,
 }
 
 impl Theme {
     #[must_use]
     pub fn dark() -> Self {
-        let ink = Color::srgb(0x00ed_e8e2);
-        let soft = Color::srgb(0x00b8_b0a7);
+        let ink = Color::srgb(0x00f2_eee8);
+        let soft = Color::srgb(0x00b4_b1ac);
         Self {
-            bg: Color::srgb(0x001f_1b18),
-            raised: Color::srgb(0x002e_2925),
-            sunken: Color::srgb(0x0018_1512),
-            field: Color::srgb(0x001c_1815),
-            stage: Color::srgb(0x0019_1613),
+            bg: Color::srgb(0x0009_0909),
+            surface: Color::srgb(0x0018_1818),
+            raised: Color::srgb(0x0021_2121),
+            stage: Color::srgb(0x0013_1313),
             ink,
             soft,
-            faint: Color::srgb(0x0099_9188),
-            line: Color::srgb(0x003b_3530),
-            line_strong: Color::srgb(0x0050_4840),
-            hover: Color::srgb(0x0035_302b),
-            selected: Color::srgb(0x0040_3932),
-            accent: Color::srgb(0x00df_b981),
-            on_accent: Color::srgb(0x0024_1c12),
+            faint: Color::srgb(0x0093_908b),
+            line: Color::srgb(0x002c_2c2b),
+            line_strong: Color::srgb(0x0043_4341),
+            hover: Color::srgb(0x0026_2626),
+            selected: Color::srgb(0x0032_3231),
+            accent: Color::srgb(0x00e2_c791),
+            on_accent: Color::srgb(0x0018_1409),
             danger: Color::srgb(0x00ea_9084),
-            warning: Color::srgb(0x00e5_a062),
+            warning: Color::srgb(0x00dd_a866),
             success: Color::srgb(0x009f_c191),
-            scrim: Color::srgb(0x000c_0b0a).alpha(0.68),
-            shadow: Color::srgb(0x0005_0404).alpha(0.5),
-            card: Material {
-                fill: Color::srgb(0x002a_2522),
-                hover: Color::srgb(0x0032_2c28),
-                edge: Color::srgb(0x003b_3430),
+            scrim: Color::srgb(0x0004_0404).alpha(0.7),
+            shadow: Color::srgb(0).alpha(0.5),
+            code: Material {
+                fill: Color::srgb(0x0013_1313),
+                edge: Color::srgb(0x002c_2c2b),
                 ink,
                 soft,
             },
-            note: Material {
-                fill: Color::srgb(0x0038_302b),
-                hover: Color::srgb(0x0040_3631),
-                edge: Color::srgb(0x0049_3e38),
-                ink: Color::srgb(0x00f1_eae0),
-                soft: Color::srgb(0x00bd_b1a2),
-            },
-            code: Material {
-                fill: Color::srgb(0x0017_1411),
-                hover: Color::srgb(0x001c_1815),
-                edge: Color::srgb(0x003b_3430),
-                ink: Color::srgb(0x00e4_ded6),
-                soft: Color::srgb(0x00a9_a197),
+            syntax: Syntax {
+                keyword: Color::srgb(0x00cf_b3e6),
+                value: Color::srgb(0x00e2_b04a),
+                string: Color::srgb(0x00a9_c791),
+                comment: Color::srgb(0x008b_8883),
             },
         }
     }
 
     #[must_use]
     pub fn light() -> Self {
-        let ink = Color::srgb(0x002b_2723);
-        let soft = Color::srgb(0x005e_574f);
+        let ink = Color::srgb(0x0017_1614);
+        let soft = Color::srgb(0x0053_504b);
         Self {
-            bg: Color::srgb(0x00ec_e9e5),
-            raised: Color::srgb(0x00fb_faf8),
-            sunken: Color::srgb(0x00e3_dfda),
-            field: Color::srgb(0x00f3_f1ee),
-            stage: Color::srgb(0x00e8_e4df),
+            bg: Color::srgb(0x00f6_f3ee),
+            surface: Color::srgb(0x00e9_e6e1),
+            raised: Color::srgb(0x00fc_faf6),
+            stage: Color::srgb(0x00e3_dfd9),
             ink,
             soft,
-            faint: Color::srgb(0x0071_6a61),
-            line: Color::srgb(0x00dc_d7d1),
-            line_strong: Color::srgb(0x00c6_c0b8),
-            hover: Color::srgb(0x00e4_e0da),
-            selected: Color::srgb(0x00d7_d1c9),
-            accent: Color::srgb(0x008f_5c1f),
-            on_accent: Color::srgb(0x00ff_fdfa),
+            faint: Color::srgb(0x0066_625c),
+            line: Color::srgb(0x00d9_d5ce),
+            line_strong: Color::srgb(0x00bd_b8b0),
+            hover: Color::srgb(0x00e1_ddd6),
+            selected: Color::srgb(0x00da_d5cd),
+            accent: Color::srgb(0x0085_5b28),
+            on_accent: Color::srgb(0x00ff_fdf9),
             danger: Color::srgb(0x00a5_392b),
-            warning: Color::srgb(0x009b_550f),
+            warning: Color::srgb(0x0093_540f),
             success: Color::srgb(0x0049_6e3c),
-            scrim: Color::srgb(0x002b_2723).alpha(0.34),
-            shadow: Color::srgb(0x002b_2723).alpha(0.18),
-            card: Material {
-                fill: Color::srgb(0x00fa_f9f7),
-                hover: Color::srgb(0x00ff_ffff),
-                edge: Color::srgb(0x00dc_d7d1),
+            scrim: Color::srgb(0x0024_211d).alpha(0.36),
+            shadow: Color::srgb(0x0024_211d).alpha(0.16),
+            code: Material {
+                fill: Color::srgb(0x00e3_dfd9),
+                edge: Color::srgb(0x00d9_d5ce),
                 ink,
                 soft,
             },
-            note: Material {
-                fill: Color::srgb(0x00f6_efe3),
-                hover: Color::srgb(0x00fa_f4ea),
-                edge: Color::srgb(0x00e2_d8c8),
-                ink,
-                soft: Color::srgb(0x0067_5d50),
-            },
-            code: Material {
-                fill: Color::srgb(0x00e1_ddd7),
-                hover: Color::srgb(0x00e6_e2dd),
-                edge: Color::srgb(0x00d0_cac2),
-                ink,
-                soft: Color::srgb(0x0057_5048),
+            syntax: Syntax {
+                keyword: Color::srgb(0x0073_1f8f),
+                value: Color::srgb(0x0096_5a08),
+                string: Color::srgb(0x003d_6a32),
+                comment: Color::srgb(0x0069_655e),
             },
         }
     }
@@ -229,17 +204,17 @@ impl Theme {
             PaletteSeed {
                 bg: self.bg,
                 fg: self.ink,
-                accent: self.accent,
+                accent: self.ink,
             },
             PaletteFocus::Accent,
         );
-        let (knob, knob_on) = if self.is_dark() {
-            (self.soft, self.on_accent)
+        let knob = if self.is_dark() {
+            self.soft
         } else {
-            (self.raised, self.raised)
+            self.raised
         };
         kit.c.knob = knob;
-        kit.c.knob_on = knob_on;
+        kit.c.knob_on = self.bg;
         kit.metrics.switch_look = Some(SwitchLook::flat(&kit));
         kit
     }
@@ -259,36 +234,23 @@ impl Theme {
     }
 
     #[must_use]
-    pub const fn lifted(&self) -> Color {
-        if self.is_dark() {
-            self.selected
-        } else {
-            self.raised
-        }
-    }
-
-    const fn is_dark(&self) -> bool {
+    pub const fn is_dark(&self) -> bool {
         self.ink.r > self.bg.r
-    }
-
-    #[must_use]
-    pub fn tint(&self) -> Color {
-        self.accent.alpha(0.14)
     }
 }
 
 #[must_use]
 pub const fn title(size: f32) -> TextStyle {
-    TextStyle::new(size, 600.0)
+    TextStyle::new(size, 550.0)
         .lh(size * 1.38)
         .tracking(-0.011 * size)
 }
 
 #[must_use]
 pub const fn display(size: f32) -> TextStyle {
-    TextStyle::new(size, 640.0)
-        .lh(size * 1.22)
-        .tracking(-0.015 * size)
+    TextStyle::new(size, 500.0)
+        .lh(size * 1.24)
+        .tracking(-0.014 * size)
 }
 
 #[must_use]
@@ -300,7 +262,7 @@ pub const fn note(size: f32) -> TextStyle {
 
 #[must_use]
 pub const fn prose() -> TextStyle {
-    TextStyle::new(16.0, 400.0).lh(27.0).tracking(-0.12)
+    TextStyle::new(15.0, 400.0).lh(25.0).tracking(-0.1)
 }
 
 #[must_use]
@@ -308,13 +270,6 @@ pub const fn ui(size: f32, weight: f32) -> TextStyle {
     TextStyle::new(size, weight)
         .lh(size * 1.45)
         .tracking(-0.004 * size)
-}
-
-#[must_use]
-pub const fn wordmark(size: f32) -> TextStyle {
-    TextStyle::new(size, 650.0)
-        .lh(size * 1.2)
-        .tracking(-0.018 * size)
 }
 
 #[must_use]

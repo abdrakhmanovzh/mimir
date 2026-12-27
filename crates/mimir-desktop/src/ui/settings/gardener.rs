@@ -4,7 +4,7 @@ use mimir_cli::error::MimirResult;
 use mimir_cli::garden::draft::GardenerDraft;
 use mimir_cli::garden::{
     ApplyReport, GARDENER_PRESETS, GardenProposal, GardenSelection, GardenTarget, GardenerPreset,
-    NOTHING_TO_SUGGEST, Suggestion, apply_proposal, counted, matching_gardener_preset,
+    Suggestion, apply_proposal, counted, matching_gardener_preset,
 };
 use mimir_cli::plugin_settings::{
     CLASSIFIER_PLUGIN, GARDENER_PLUGIN, SavedClassifier, SavedGardener, SettingsChange,
@@ -13,19 +13,19 @@ use mimir_cli::plugin_settings::{
 };
 use mimir_platform::GardenerSettings;
 use mimir_protocol::{PluginInfo, UpdatePluginRequest};
-use rune::{El, TextEdit, col, row, spacer, text};
+use rune::{El, TextEdit, col, row, text};
 use rune_kit::Switch;
 
-use super::classifier::{key_fields, save_bar};
-use super::{page_heading, part, plugins_gate, waiting};
+use super::classifier::{AiForm, key_fields};
+use super::{blurb, heading, part, plugins_gate};
 use crate::recall::{ConnectionStatus, RecallHandle, Tone};
 use crate::route::{Route, SettingsSection};
 use crate::ui::icons;
 use crate::ui::state::{Looks, Ui};
-use crate::ui::theme::{self, KEY_RADIUS, RING_WIDTH, SHEET_INSET};
+use crate::ui::theme::{self, KEY_RADIUS, RING_WIDTH};
 use crate::ui::widgets::{
-    Emphasis, banner, button, glyph, labeled, panel, pressable, segment, segments, shelf, spinner,
-    surfaced, text_field, toggle_row,
+    Emphasis, Word, actions, banner, button, glyph, group, labeled, listed, pressable, segment,
+    segments, settings_word, shelf, text_field, toggle_row,
 };
 
 pub struct GardenerForm {
@@ -85,8 +85,12 @@ impl GardenerForm {
         self.problem = None;
     }
 
+    pub fn is_changed(&self) -> bool {
+        self.draft() != GardenerDraft::from(&self.saved)
+    }
+
     fn is_ready_to_run(&self) -> bool {
-        self.saved.settings.enabled && self.draft() == GardenerDraft::from(&self.saved)
+        self.saved.settings.enabled && !self.is_changed()
     }
 
     fn change(&self, runs: bool) -> Result<SettingsChange<GardenerSettings>, String> {
@@ -114,28 +118,34 @@ pub enum Garden {
     Ready(Box<Review>),
 }
 
-struct DeskGarden(RecallHandle);
+struct DeskGarden {
+    recall: RecallHandle,
+    classifier: Option<PluginInfo>,
+}
 
 impl GardenTarget for DeskGarden {
     async fn taxonomy(&mut self) -> MimirResult<SavedClassifier> {
-        let plugins = self.0.fetch_plugins().await?;
+        let plugins = self.recall.fetch_plugins().await?;
         find_plugin(&plugins, CLASSIFIER_PLUGIN)
             .map(classifier_settings)
             .ok_or_else(|| missing_plugin(CLASSIFIER_PLUGIN))
     }
 
     async fn update_classifier(&mut self, request: UpdatePluginRequest) -> MimirResult<PluginInfo> {
-        self.0
+        let updated = self
+            .recall
             .update_plugin(CLASSIFIER_PLUGIN.to_string(), request)
-            .await
+            .await?;
+        self.classifier = Some(updated.clone());
+        Ok(updated)
     }
 
     async fn create_collections(&mut self, names: Vec<String>) -> MimirResult<usize> {
-        self.0.garden_apply_collections(names).await
+        self.recall.garden_apply_collections(names).await
     }
 
     async fn reprocess(&mut self, item_ids: Vec<String>) -> MimirResult<usize> {
-        self.0.reprocess_items(item_ids).await
+        self.recall.reprocess_items(item_ids).await
     }
 }
 
@@ -183,6 +193,20 @@ impl Ui {
                 ),
             },
         });
+    }
+
+    pub fn confirm_gardener(&mut self) {
+        let is_changed = self
+            .settings
+            .gardener
+            .as_ref()
+            .is_some_and(GardenerForm::is_changed);
+        match &self.settings.garden {
+            Garden::Ready(review) if !is_changed && !review.proposal.is_empty() => {
+                self.apply_garden(true);
+            }
+            _ => self.save_gardener(true),
+        }
     }
 
     pub fn start_garden_review(&mut self) {
@@ -249,13 +273,21 @@ impl Ui {
         }
         review.is_applying = true;
         review.problem = None;
-        let mut target = DeskGarden(live.recall.clone());
-        let applied = async move { apply_proposal(&accepted, reprocesses, &mut target).await };
+        let recall = live.recall.clone();
+        let applied = async move {
+            let mut target = DeskGarden {
+                recall,
+                classifier: None,
+            };
+            let report = apply_proposal(&accepted, reprocesses, &mut target).await?;
+            Ok::<_, mimir_cli::error::MimirError>((report, target.classifier))
+        };
         live.then(applied, |ui, applied, _| match applied {
-            Ok(report) => {
+            Ok((report, classifier)) => {
                 ui.settings.garden = Garden::Idle;
-                ui.settings.classifier = None;
-                ui.ensure_forms();
+                if let Some(plugin) = classifier {
+                    ui.settings.classifier = Some(AiForm::new(classifier_settings(&plugin)));
+                }
                 let (tone, message) = applied_message(&report);
                 ui.notify(tone, message);
             }
@@ -395,7 +427,7 @@ fn suggestion_row(l: &Looks, entry: &Entry<'_>, is_chosen: bool, index: usize) -
             text(entry.reason)
                 .font(theme::ui(13.0, 400.0).lh(19.5))
                 .color(t.soft)
-                .wrap(),
+                .wrap_anywhere(),
         );
     }
     for (name, detail) in &entry.details {
@@ -416,22 +448,20 @@ fn suggestion_row(l: &Looks, entry: &Entry<'_>, is_chosen: bool, index: usize) -
                     text(*detail)
                         .font(theme::ui(12.5, 400.0))
                         .color(t.soft)
-                        .wrap()
+                        .wrap_anywhere()
                         .grow(1.0)
                         .shrink(),
                 ),
         );
     }
-    surfaced(pressable(row(), entry.name), &t.card)
+    listed(l, pressable(row(), entry.name))
+        .role("checkbox")
+        .checked(is_chosen)
         .key(format!("suggestion-{index}"))
-        .w_full()
-        .px(18.0)
         .py(16.0)
         .gap(14.0)
         .items_start()
-        .hover_fill(t.card.hover)
-        .hover_border(t.line_strong)
-        .focus_ring(RING_WIDTH, 0.0, t.ring())
+        .focus_ring(RING_WIDTH, 4.0, t.ring())
         .child(mark)
         .child(body)
         .on_press(move |ui: &mut Ui| ui.toggle_suggestion(suggestion))
@@ -442,82 +472,45 @@ fn review_heading(l: &Looks, title: Option<&str>, detail: String) -> El {
     col()
         .w_full()
         .gap(4.0)
-        .pt(if title.is_some() { SHEET_INSET } else { 0.0 })
         .children(title.map(|title| text(title).font(theme::title(15.0)).color(t.ink)))
         .child(
             text(detail)
                 .font(theme::ui(14.0, 400.0).lh(21.0))
                 .color(t.soft)
-                .wrap(),
+                .wrap_anywhere(),
         )
 }
 
-fn run_button(l: &Looks, name: &str) -> El {
-    button(l, "garden-run", name, Emphasis::Primary).on_press(|ui: &mut Ui| ui.save_gardener(true))
-}
-
-fn ready(l: &Looks, review: &Review) -> Vec<El> {
-    let t = &l.theme;
+fn ready(l: &Looks, review: &Review) -> El {
     let proposal = &review.proposal;
-    let summary = format!(
-        "{} read {}, {} of them untagged. Choose what to keep.",
-        proposal.model,
-        counted(proposal.analyzed_count, "item"),
-        proposal.untagged_count,
-    );
-    let mut parts = vec![review_heading(l, Some("Suggestions"), summary)];
-    if let Some(problem) = &review.problem {
-        parts.push(banner(l, t.danger, problem));
-    }
+    let read = counted(proposal.analyzed_count, "item");
     if proposal.is_empty() {
-        parts.push(banner(l, t.success, NOTHING_TO_SUGGEST));
-        parts.push(
-            row()
-                .w_full()
-                .child(spacer())
-                .child(run_button(l, "Run again")),
+        let detail = format!(
+            "{} read {read}. Your tags already fit them.",
+            proposal.model
         );
-        return parts;
+        return review_heading(l, Some("Nothing to suggest"), detail);
     }
-    parts.push(shelf(entries(proposal).iter().enumerate().map(
-        |(index, entry)| {
+    let summary = format!(
+        "{} read {read}, {} of them untagged. Choose what to keep.",
+        proposal.model, proposal.untagged_count,
+    );
+    let rows = entries(proposal)
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
             let is_chosen = review.selection.contains(entry.suggestion);
             suggestion_row(l, entry, is_chosen, index)
-        },
-    )));
-    let mut actions = row().w_full().gap(8.0).center_y();
-    if review.is_applying {
-        actions = actions
-            .child(spinner(l, 13.0))
-            .child(text("Applying…").font(theme::ui(12.5, 450.0)).color(t.soft));
-    }
-    parts.push(
-        actions
-            .child(spacer())
-            .child(
-                button(l, "garden-rerun", "Run again", Emphasis::Ghost)
-                    .on_press(|ui: &mut Ui| ui.start_garden_review()),
-            )
-            .child(
-                button(l, "garden-apply", "Apply", Emphasis::Quiet)
-                    .on_press(|ui: &mut Ui| ui.apply_garden(false)),
-            )
-            .child(
-                button(
-                    l,
-                    "garden-apply-all",
-                    "Apply and reprocess",
-                    Emphasis::Primary,
-                )
-                .on_press(|ui: &mut Ui| ui.apply_garden(true)),
-            ),
-    );
-    parts
+        })
+        .collect::<Vec<_>>();
+    col()
+        .w_full()
+        .gap(20.0)
+        .child(review_heading(l, None, summary))
+        .child(shelf(rows))
 }
 
 fn review(ui: &Ui, l: &Looks, form: &GardenerForm) -> El {
-    let t = &l.theme;
-    let mut card = col().w_full().gap(16.0);
     match &ui.settings.garden {
         Garden::Idle => {
             let settings = &form.saved.settings;
@@ -533,47 +526,24 @@ fn review(ui: &Ui, l: &Looks, form: &GardenerForm) -> El {
             } else {
                 "The gardener is off. Running it turns it on with the settings below.".to_string()
             };
-            card = card.child(panel(
+            review_heading(l, None, detail)
+        }
+        Garden::Analyzing => review_heading(
+            l,
+            None,
+            "This can take a minute with slower models.".to_string(),
+        ),
+        Garden::Failed(reason) => col()
+            .w_full()
+            .gap(16.0)
+            .child(review_heading(
                 l,
-                [row()
-                    .w_full()
-                    .pl(4.0)
-                    .gap(20.0)
-                    .center_y()
-                    .child(review_heading(l, None, detail).shrink())
-                    .child(run_button(l, "Run gardener"))],
-            ));
-        }
-        Garden::Analyzing => {
-            card = card.child(
-                col()
-                    .w_full()
-                    .child(review_heading(
-                        l,
-                        Some("Reading your library…"),
-                        "This can take a minute with slower models.".to_string(),
-                    ))
-                    .child(waiting(l, "Working")),
-            );
-        }
-        Garden::Failed(reason) => {
-            card = card
-                .child(review_heading(
-                    l,
-                    Some("The review failed"),
-                    "Check the model and API key below, then try again.".to_string(),
-                ))
-                .child(banner(l, t.danger, reason))
-                .child(
-                    row()
-                        .w_full()
-                        .child(spacer())
-                        .child(run_button(l, "Try again")),
-                );
-        }
-        Garden::Ready(review) => card = card.children(ready(l, review)),
+                Some("The review failed"),
+                "Check the model and API key below, then try again.".to_string(),
+            ))
+            .child(banner(l, l.theme.danger, reason)),
+        Garden::Ready(review) => ready(l, review),
     }
-    card
 }
 
 fn provider_picker(l: &Looks, form: &GardenerForm) -> El {
@@ -597,7 +567,7 @@ fn provider_picker(l: &Looks, form: &GardenerForm) -> El {
             })
         })
         .collect::<Vec<_>>();
-    labeled(l, "Provider", None, segments(l, presets))
+    labeled(l, "Provider", None, segments(l, "Provider", presets))
 }
 
 fn enabled_switch(l: &Looks, form: &GardenerForm) -> El {
@@ -615,7 +585,7 @@ fn enabled_switch(l: &Looks, form: &GardenerForm) -> El {
             })
             .build(&l.kit),
         "Enable the gardener",
-        "It only suggests. Nothing changes until you apply it.",
+        "Running a review also turns this on.",
     )
 }
 
@@ -624,22 +594,18 @@ pub fn view(ui: &Ui, l: &Looks) -> El {
     let mut page = col()
         .w_full()
         .gap(24.0)
-        .child(page_heading(l, SettingsSection::Gardener));
+        .child(heading([blurb(l, SettingsSection::Gardener)]));
     let Some(form) = &ui.settings.gardener else {
         return page.child(plugins_gate(ui, l, GARDENER_PLUGIN));
     };
     page = page.child(part(
         l,
         "Review",
-        Some("Nothing changes until you apply it."),
+        Some("Nothing changes on its own."),
         [review(ui, l, form)],
     ));
-    let mut model = Vec::new();
-    if let Some(problem) = &form.problem {
-        model.push(banner(l, l.theme.danger, problem));
-    }
     let summary = SavedKey::from(&form.saved).summary();
-    model.extend([
+    let model = [
         enabled_switch(l, form),
         provider_picker(l, form),
         labeled(
@@ -648,7 +614,7 @@ pub fn view(ui: &Ui, l: &Looks) -> El {
             None,
             text_field(
                 l,
-                "gardener-base-url",
+                ("gardener-base-url", "Base URL"),
                 &form.base_url,
                 "https://…/v1",
                 |ui| form_of(ui).map(|form| &mut form.base_url),
@@ -661,17 +627,25 @@ pub fn view(ui: &Ui, l: &Looks) -> El {
                 l,
                 "Model",
                 None,
-                text_field(l, "gardener-model", &form.model, "model name", |ui| {
-                    form_of(ui).map(|form| &mut form.model)
-                }),
+                text_field(
+                    l,
+                    ("gardener-model", "Model"),
+                    &form.model,
+                    "model name",
+                    |ui| form_of(ui).map(|form| &mut form.model),
+                ),
             )))
             .child(col().grow(1.0).shrink().min_w(0.0).child(labeled(
                 l,
                 "Items to read",
                 None,
-                text_field(l, "gardener-max-items", &form.max_items, "50", |ui| {
-                    form_of(ui).map(|form| &mut form.max_items)
-                }),
+                text_field(
+                    l,
+                    ("gardener-max-items", "Items to read"),
+                    &form.max_items,
+                    "50",
+                    |ui| form_of(ui).map(|form| &mut form.max_items),
+                ),
             ))),
         key_fields(
             l,
@@ -690,21 +664,74 @@ pub fn view(ui: &Ui, l: &Looks) -> El {
                 |ui| form_of(ui).map(|form| &mut form.api_key_env),
             ),
         ),
-    ]);
+    ];
     page.child(part(
         l,
         "Model",
         Some("The model that reads your library."),
-        [panel(l, model)],
+        [group(model)],
     ))
-    .child(save_bar(
+}
+
+fn review_actions(l: &Looks, review: &Review) -> El {
+    let suggestions = review.proposal.suggestions();
+    let chosen = suggestions
+        .iter()
+        .filter(|suggestion| review.selection.contains(**suggestion))
+        .count();
+    let count = format!("{chosen} of {} chosen", suggestions.len());
+    let word = match &review.problem {
+        _ if review.is_applying => Word::Busy("Applying…"),
+        Some(problem) => Word::Said(l.theme.danger, problem),
+        None => Word::Noted(&count),
+    };
+    actions(
         l,
-        form.is_saving,
+        word,
         [
-            button(l, "gardener-save", "Save", Emphasis::Quiet)
-                .on_press(|ui: &mut Ui| ui.save_gardener(false)),
-            button(l, "gardener-save-run", "Save and run", Emphasis::Primary)
-                .on_press(|ui: &mut Ui| ui.save_gardener(true)),
+            button(l, "garden-rerun", "Run again", Emphasis::Ghost)
+                .on_press(|ui: &mut Ui| ui.start_garden_review()),
+            button(l, "garden-apply", "Apply", Emphasis::Quiet)
+                .on_press(|ui: &mut Ui| ui.apply_garden(false)),
+            button(
+                l,
+                "garden-apply-all",
+                "Apply and reprocess",
+                Emphasis::Primary,
+            )
+            .on_press(|ui: &mut Ui| ui.apply_garden(true)),
         ],
+    )
+}
+
+pub fn footer(ui: &Ui, l: &Looks) -> Option<El> {
+    let form = ui.settings.gardener.as_ref()?;
+    let word = settings_word(l, form.is_saving, form.problem.as_ref(), form.is_changed());
+    if form.is_changed() {
+        return Some(actions(
+            l,
+            word,
+            [
+                button(l, "gardener-save", "Save", Emphasis::Quiet)
+                    .on_press(|ui: &mut Ui| ui.save_gardener(false)),
+                button(l, "gardener-save-run", "Save and run", Emphasis::Primary)
+                    .on_press(|ui: &mut Ui| ui.save_gardener(true)),
+            ],
+        ));
+    }
+    let name = match &ui.settings.garden {
+        Garden::Analyzing => return Some(actions(l, Word::Busy("Reading your library…"), [])),
+        Garden::Ready(review) if !review.proposal.is_empty() => {
+            return Some(review_actions(l, review));
+        }
+        Garden::Ready(_) => "Run again",
+        Garden::Failed(_) => "Try again",
+        Garden::Idle => "Run gardener",
+    };
+    Some(actions(
+        l,
+        word,
+        [button(l, "garden-run", name, Emphasis::Primary)
+            .on_press(|ui: &mut Ui| ui.save_gardener(true))],
     ))
 }

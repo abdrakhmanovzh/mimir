@@ -1,25 +1,41 @@
 use std::path::PathBuf;
 
 use mimir_cli::presentation::byte_size;
-use rune::{El, SurfaceFit, TextEdit, Tx, col, el, row, spacer, text};
+use mimir_client_sdk::UploadFile;
+use rune::{Cursor, El, Image, SurfaceFit, TextEdit, TextStyle, Tx, col, el, row, text};
 
 use super::icons;
 use super::state::{Looks, Ui};
-use super::theme::{self, CONTROL_RADIUS, SHEET_BAR, SHEET_INSET, SHEET_RADIUS};
+use super::theme::{self, CARD_RADIUS, MENU_RADIUS};
 use super::widgets::{
-    Emphasis, banner, boxed, button, glyph, icon_button, input, keycap, labeled, prose_input,
-    spinner,
+    Emphasis, Word, actions, button, fitted_scroller, glyph, input, pixels, problem_word,
+    prose_area, prose_input,
 };
 use crate::capture::{CaptureDraft, CaptureSeed};
 use crate::recall::Tone;
+
+const TEXT: &str = "capture-text";
+const NOTE: &str = "capture-note";
+pub const TAGS: &str = "capture-tags";
+const WIDTH: f32 = 640.0;
+const INSET: f32 = 20.0;
+const FOOTER_PAD: f32 = 12.0;
+const TEXT_HEIGHT: f32 = 148.0;
+const LABEL_WIDTH: f32 = 72.0;
+const LINE_FONT: TextStyle = theme::ui(14.0, 400.0).lh(20.0);
+const LINE_PAD: f32 = 13.0;
+const LINE_HEIGHT: f32 = 46.0;
+const NOTE_HEIGHT: f32 = 126.0;
 
 pub struct CaptureForm {
     pub draft: CaptureDraft,
     pub text: TextEdit,
     pub note: TextEdit,
     pub tags: TextEdit,
+    original: [String; 3],
     pub is_saving: bool,
     pub problem: Option<String>,
+    is_leaving: bool,
 }
 
 impl CaptureForm {
@@ -29,35 +45,48 @@ impl CaptureForm {
             CaptureDraft::Text(text) => text.clone(),
             CaptureDraft::Files { .. } => String::new(),
         };
+        let original = [text.clone(), seed.note.clone(), seed.tags.clone()];
         Self {
             draft: seed.draft,
             text: TextEdit::new(text),
             note: TextEdit::new(seed.note),
             tags: TextEdit::new(seed.tags),
+            original,
             is_saving: false,
             problem: None,
+            is_leaving: false,
         }
     }
 
-    const fn is_text(&self) -> bool {
-        matches!(self.draft, CaptureDraft::Text(_))
+    fn is_edited(&self) -> bool {
+        [&self.text, &self.note, &self.tags]
+            .iter()
+            .zip(&self.original)
+            .any(|(edit, original)| edit.text != *original)
+    }
+
+    const fn starts_in_text(&self) -> bool {
+        matches!(self.draft, CaptureDraft::Text(_)) && self.original[0].is_empty()
     }
 }
 
 impl Ui {
     pub fn begin_capture(&mut self, seed: CaptureSeed, tx: &mut Tx) {
+        if let Some(open) = &mut self.capture
+            && (open.is_saving || open.is_edited())
+        {
+            open.problem = Some("Save or discard this before saving something else".to_string());
+            return;
+        }
         let form = CaptureForm::new(seed);
         let preview = match &form.draft {
             CaptureDraft::Files { preview, .. } => preview.as_ref(),
             CaptureDraft::Text(_) => None,
         };
         self.images.set_draft(preview);
-        let first = if form.is_text() && form.text.text.is_empty() {
-            "capture-text"
-        } else {
-            "capture-note"
-        };
+        let first = if form.starts_in_text() { TEXT } else { NOTE };
         self.lightbox = None;
+        self.menu = None;
         self.capture = Some(form);
         tx.focus_when_shown(first, false);
     }
@@ -83,6 +112,15 @@ impl Ui {
         self.images.set_draft(None);
     }
 
+    pub fn leave_capture(&mut self) {
+        match &mut self.capture {
+            Some(form) if form.is_edited() && !form.is_saving && !form.is_leaving => {
+                form.is_leaving = true;
+            }
+            _ => self.close_capture(),
+        }
+    }
+
     pub fn save_capture(&mut self) {
         let Some(form) = &mut self.capture else {
             return;
@@ -102,15 +140,18 @@ impl Ui {
             return;
         };
         form.is_saving = true;
+        form.is_leaving = false;
         form.problem = None;
         live.then(live.recall.capture(capture), |ui, saved, _| match saved {
             Ok(()) => {
-                ui.close_capture();
+                if ui.capture.as_ref().is_some_and(|form| form.is_saving) {
+                    ui.close_capture();
+                }
                 ui.notify(Tone::Success, "Saved");
             }
             Err(err) => {
                 let problem = format!("Capture was not saved: {err}");
-                match &mut ui.capture {
+                match ui.capture.as_mut().filter(|form| form.is_saving) {
                     Some(form) => {
                         form.is_saving = false;
                         form.problem = Some(problem);
@@ -129,191 +170,193 @@ fn edit_of(ui: &mut Ui, pick: fn(&mut CaptureForm) -> &mut TextEdit) -> Option<&
 fn clear_problem(ui: &mut Ui, _: &mut Tx) {
     if let Some(form) = &mut ui.capture {
         form.problem = None;
+        form.is_leaving = false;
     }
 }
 
-fn subject(ui: &Ui, l: &Looks, form: &CaptureForm) -> El {
+fn picture(ui: &Ui, image: &Image) -> El {
+    let room = (WIDTH - 2.0 * INSET, (ui.window.get().1 * 0.34).max(150.0));
+    let (wide, tall) = image
+        .size()
+        .filter(|[wide, tall]| *wide > 0 && *tall > 0)
+        .map_or(room, |[wide, tall]| (pixels(wide), pixels(tall)));
+    let scale = (room.0 / wide).min(room.1 / tall).min(1.0);
+    row().w_full().justify_center().child(
+        el().size((wide * scale).round(), (tall * scale).round())
+            .shrink_by(0.0)
+            .clip_rounded(CARD_RADIUS)
+            .child(
+                el().w_full()
+                    .h_full()
+                    .pixels_fit(image.pixels(), SurfaceFit::Fill),
+            ),
+    )
+}
+
+fn file_row(l: &Looks, file: &UploadFile) -> El {
     let t = &l.theme;
+    let name = file.filename.clone().unwrap_or_else(|| "untitled".into());
+    row()
+        .w_full()
+        .gap(10.0)
+        .center_y()
+        .child(glyph(&icons::FILE, 16.0, t.soft))
+        .child(
+            text(name)
+                .font(theme::ui(13.5, 500.0))
+                .color(t.ink)
+                .truncate()
+                .grow(1.0)
+                .shrink(),
+        )
+        .child(
+            text(file.mime_type.clone())
+                .font(theme::meta())
+                .color(t.faint)
+                .truncate()
+                .shrink_by(2.0),
+        )
+        .child(
+            text(byte_size(file.bytes.len()))
+                .font(theme::meta())
+                .color(t.soft),
+        )
+}
+
+fn subject(ui: &Ui, l: &Looks, form: &CaptureForm) -> El {
     match &form.draft {
         CaptureDraft::Text(_) => {
-            let paper = t.note;
             let field = prose_input(
                 l,
-                "capture-text",
+                TEXT,
                 &form.text,
                 "Paste a link, or write a thought down",
-                paper.soft,
+                l.theme.faint,
             )
+            .label("Text or link")
             .font(theme::note(15.0))
-            .color(paper.ink)
-            .caret(paper.ink, paper.ink.alpha(0.2))
+            .px(INSET)
+            .py(INSET - 4.0)
             .return_inserts_newline(true)
             .on_edit_opt(|ui: &mut Ui| edit_of(ui, |form| &mut form.text))
             .on_input_change(clear_problem);
-            row()
+            let field = if form.starts_in_text() {
+                field.autofocus()
+            } else {
+                field
+            };
+            let most = (ui.window.get().1 * 0.5).clamp(TEXT_HEIGHT, 420.0);
+            prose_area(l, "capture-text-scroll", (TEXT_HEIGHT, most), INSET, field)
+        }
+        CaptureDraft::Files { files, .. } => fitted_scroller(
+            l,
+            "capture-scroll",
+            col()
                 .w_full()
-                .min_h(148.0)
-                .max_h(300.0)
-                .px(14.0)
-                .py(12.0)
-                .items_start()
-                .radius(CONTROL_RADIUS)
-                .fill(paper.fill)
-                .border(1.0, paper.edge)
-                .focus_border(t.ring())
-                .child(field)
-        }
-        CaptureDraft::Files { files, .. } => {
-            let mut shelf = col().w_full().gap(12.0);
-            if let Some(image) = ui.images.draft() {
-                shelf = shelf.child(
-                    el().w_full()
-                        .h(250.0)
-                        .radius(CONTROL_RADIUS)
-                        .fill(t.stage)
-                        .clip_rounded(CONTROL_RADIUS)
-                        .padding(16.0)
-                        .child(
-                            el().w_full()
-                                .h_full()
-                                .pixels_fit(image.pixels(), SurfaceFit::Fit),
-                        ),
-                );
-            }
-            for file in files {
-                let name = file.filename.clone().unwrap_or_else(|| "untitled".into());
-                shelf = shelf.child(
-                    row()
-                        .w_full()
-                        .px(4.0)
-                        .gap(10.0)
-                        .center_y()
-                        .child(glyph(&icons::FILE, 16.0, t.soft))
-                        .child(
-                            text(name)
-                                .font(theme::ui(13.5, 550.0))
-                                .color(t.ink)
-                                .truncate()
-                                .grow(1.0)
-                                .shrink(),
-                        )
-                        .child(
-                            text(file.mime_type.clone())
-                                .font(theme::meta())
-                                .color(t.faint)
-                                .truncate()
-                                .shrink_by(2.0),
-                        )
-                        .child(
-                            text(byte_size(file.bytes.len()))
-                                .font(theme::meta())
-                                .color(t.soft),
-                        ),
-                );
-            }
-            shelf
-        }
+                .padding(INSET)
+                .gap(14.0)
+                .children(ui.images.draft().map(|image| picture(ui, image)))
+                .children(files.iter().map(|file| file_row(l, file))),
+        ),
     }
+}
+
+fn line(l: &Looks, name: &str, key: &'static str, field: El) -> El {
+    let t = &l.theme;
+    row()
+        .w_full()
+        .shrink_by(0.0)
+        .items_start()
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.line)
+        .child(
+            col()
+                .w(LABEL_WIDTH)
+                .h(LINE_HEIGHT)
+                .shrink_by(0.0)
+                .pl(INSET)
+                .pt(LINE_PAD)
+                .cursor(Cursor::Text)
+                .child(text(name.to_string()).font(LINE_FONT).color(t.soft))
+                .on_press(move |_: &mut Ui, tx: &mut Tx| tx.focus(key, false)),
+        )
+        .child(field)
 }
 
 #[must_use]
 pub fn view(ui: &Ui, l: &Looks, form: &CaptureForm) -> El {
     let t = &l.theme;
-    let heading = row()
-        .w_full()
-        .h(SHEET_BAR)
-        .pl(SHEET_RADIUS)
-        .pr(SHEET_INSET)
-        .center_y()
-        .gap(10.0)
-        .child(
-            text("Save to your library")
-                .font(theme::display(18.0))
-                .color(t.ink),
-        )
-        .child(spacer())
-        .child(
-            icon_button(l, "capture-close", &icons::CLOSE, "Discard (Esc)")
-                .on_press(|ui: &mut Ui| ui.close_capture()),
-        );
-    let paper = t.note;
-    let note = row()
-        .w_full()
-        .min_h(68.0)
-        .px(14.0)
-        .py(12.0)
-        .items_start()
-        .radius(CONTROL_RADIUS)
-        .fill(paper.fill)
-        .border(1.0, paper.edge)
-        .focus_border(t.ring())
-        .child(
-            prose_input(
-                l,
-                "capture-note",
-                &form.note,
-                "Why it matters, in a line or two",
-                paper.soft,
-            )
-            .font(theme::note(14.5))
-            .color(paper.ink)
-            .caret(paper.ink, paper.ink.alpha(0.2))
-            .return_inserts_newline(true)
-            .on_edit_opt(|ui: &mut Ui| edit_of(ui, |form| &mut form.note))
-            .on_input_change(clear_problem),
-        );
-    let tags = boxed(
-        l,
-        input(l, "capture-tags", &form.tags, "design, reading, travel")
-            .on_edit_opt(|ui: &mut Ui| edit_of(ui, |form| &mut form.tags))
-            .on_input_change(clear_problem)
-            .on_submit(|ui: &mut Ui, _| ui.save_capture()),
-    );
-    let mut footer = row()
-        .w_full()
-        .center_y()
-        .gap(8.0)
-        .pt(4.0)
-        .pl(SHEET_RADIUS - SHEET_INSET);
-    if form.is_saving {
-        footer = footer
-            .child(spinner(l, 13.0))
-            .child(text("Saving…").font(theme::ui(13.0, 400.0)).color(t.soft));
+    let note = prose_input(l, NOTE, &form.note, "Why it matters", t.faint)
+        .label("Note")
+        .font(LINE_FONT)
+        .py(LINE_PAD)
+        .pr(INSET)
+        .return_inserts_newline(true)
+        .on_edit_opt(|ui: &mut Ui| edit_of(ui, |form| &mut form.note))
+        .on_input_change(clear_problem);
+    let note = if form.starts_in_text() {
+        note
     } else {
-        footer = footer
-            .child(keycap(l, "Ctrl Enter"))
-            .child(text("to save").font(theme::ui(12.5, 400.0)).color(t.faint));
-    }
-    footer = footer
-        .child(spacer())
-        .child(
+        note.autofocus()
+    };
+    let note = prose_area(
+        l,
+        "capture-note-scroll",
+        (LINE_HEIGHT, NOTE_HEIGHT),
+        LINE_PAD,
+        note,
+    );
+    let tags = input(l, TAGS, &form.tags, "design, reading, travel")
+        .label("Tags, separated by commas")
+        .font(LINE_FONT)
+        .py(LINE_PAD)
+        .pr(INSET)
+        .on_edit_opt(|ui: &mut Ui| edit_of(ui, |form| &mut form.tags))
+        .on_input_change(clear_problem)
+        .on_submit(|ui: &mut Ui, _| ui.save_capture());
+    let word = if form.is_leaving {
+        Word::Said(t.warning, "Press Esc again to discard this")
+    } else {
+        match problem_word(l, form.is_saving, form.problem.as_ref()) {
+            Word::Silent => Word::Hint("Ctrl Enter", "to save"),
+            word => word,
+        }
+    };
+    let footer = actions(
+        l,
+        word,
+        [
             button(l, "capture-cancel", "Cancel", Emphasis::Ghost)
                 .on_press(|ui: &mut Ui| ui.close_capture()),
-        )
-        .child(
             button(l, "capture-save", "Save", Emphasis::Primary)
                 .default_button()
                 .on_press(|ui: &mut Ui| ui.save_capture()),
-        );
-    let card = col()
+        ],
+    );
+    col()
         .key("capture")
-        .w(600.0)
+        .w(WIDTH)
         .max_w_frac(0.92)
         .max_h_frac(0.92)
-        .radius(SHEET_RADIUS)
-        .fill(t.raised)
-        .border(1.0, t.line_strong)
+        .radius(MENU_RADIUS)
+        .fill(t.surface)
         .shadow(32.0, 90.0, t.shadow)
-        .modal_tx(true, |ui: &mut Ui, _| ui.close_capture())
-        .child(heading);
-    let mut body = col().w_full().px(SHEET_INSET).pb(SHEET_INSET).gap(16.0);
-    if let Some(problem) = &form.problem {
-        body = body.child(banner(l, t.danger, problem));
-    }
-    card.child(
-        body.child(subject(ui, l, form))
-            .child(labeled(l, "Note", Some("optional"), note))
-            .child(labeled(l, "Tags", Some("comma separated"), tags))
-            .child(footer),
-    )
+        .modal_tx(!form.is_edited(), |ui: &mut Ui, _| ui.leave_capture())
+        .child(subject(ui, l, form))
+        .child(line(
+            l,
+            "Note",
+            NOTE,
+            col().grow(1.0).shrink().min_w(0.0).child(note),
+        ))
+        .child(line(l, "Tags", TAGS, tags))
+        .child(
+            row()
+                .w_full()
+                .shrink_by(0.0)
+                .pl(INSET)
+                .pr(FOOTER_PAD)
+                .py(FOOTER_PAD)
+                .border_sides([1.0, 0.0, 0.0, 0.0], t.line)
+                .child(footer),
+        )
 }

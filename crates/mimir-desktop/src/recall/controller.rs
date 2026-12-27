@@ -10,7 +10,7 @@ use mimir_platform::{Clipboard, open_url};
 use mimir_plugin_rt::{HookName, PluginPreview};
 use mimir_protocol::{
     CollectionSummary, EmptyTrashResponse, ItemDetail, ItemSummary, Page, PluginInfo, ServerEvent,
-    UpdateItemRequest, VaultFacets,
+    UpdateItemRequest, VaultFacets, search_terms,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinError, JoinSet};
@@ -35,7 +35,8 @@ use mimir_cli::vault::{deleted_items, purge_item};
 const PAGE_SIZE: u32 = 50;
 const PREFETCH_DISTANCE: usize = 10;
 const NOT_IN_TRASH: &str = "This item is no longer in the trash";
-const SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(60);
+const KEPT_THUMBNAILS: usize = 100;
 const THUMBNAIL_CONCURRENCY: usize = 6;
 
 pub struct RecallDriver {
@@ -549,19 +550,21 @@ impl Controller {
             self.thumbnails_requested.remove(&blob_id);
         }
         let current: HashSet<&str> = wanted.iter().map(|(_, blob)| blob.as_str()).collect();
-        self.thumbnails_requested
-            .retain(|blob| current.contains(blob.as_str()));
         self.state.send_if_modified(|state| {
-            let stale = state
-                .thumbnails
-                .keys()
-                .any(|blob| !current.contains(blob.as_str()));
-            if stale {
+            let is_over = state.thumbnails.len() > KEPT_THUMBNAILS
+                && state
+                    .thumbnails
+                    .keys()
+                    .any(|blob| !current.contains(blob.as_str()));
+            if is_over {
                 Arc::make_mut(&mut state.thumbnails)
                     .retain(|blob, _| current.contains(blob.as_str()));
             }
-            stale
+            is_over
         });
+        let loaded = Arc::clone(&self.state.borrow().thumbnails);
+        self.thumbnails_requested
+            .retain(|blob| current.contains(blob.as_str()) || loaded.contains_key(blob));
         for (item_id, blob_id) in wanted {
             if self.thumbnails_requested.insert(blob_id.clone()) {
                 self.thumbnail_queue.push_back((item_id, blob_id));
@@ -1295,13 +1298,27 @@ fn respond<T>(reply: Reply<T>, outcome: MimirResult<T>) {
     }
 }
 
+fn as_typed(query: &str) -> String {
+    let is_word = search_terms(query).last().is_some_and(|term| {
+        !term.starts_with('-')
+            && !term.contains([':', '"'])
+            && query.ends_with(term)
+            && term.ends_with(char::is_alphanumeric)
+    });
+    if is_word {
+        format!("{query}*")
+    } else {
+        query.to_string()
+    }
+}
+
 fn page_params(state: &RecallState) -> ListItemsParams {
     let mut params = ListItemsParams::new().with_limit(PAGE_SIZE);
     if let Some(collection) = &state.active_collection {
         params = params.with_collection(collection);
     }
     let query = effective_query(
-        &state.query,
+        &as_typed(&state.query),
         state.active_kind.as_deref(),
         state.active_tag.as_deref(),
     );

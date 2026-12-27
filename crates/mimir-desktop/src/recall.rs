@@ -115,7 +115,8 @@ pub struct RecallState {
 }
 
 impl RecallState {
-    fn is_showing_current_results(&self) -> bool {
+    #[must_use]
+    pub fn is_showing_current_results(&self) -> bool {
         self.results_query.as_ref() == Some(&self.query)
             && self.results_collection == self.active_collection
             && self.results_kind == self.active_kind

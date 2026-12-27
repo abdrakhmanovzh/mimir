@@ -1,600 +1,672 @@
-use chrono::{Datelike, Local, TimeZone};
+use chrono::{Local, TimeZone};
 use mimir_cli::presentation::{self, byte_size, single_line};
-use mimir_plugin_rt::{PluginPreview, PreviewBlock, PreviewTone};
-use mimir_protocol::{BlobSummary, ItemDetail, ItemSummary};
-use rune::{Color, El, SurfaceFit, Tx, col, el, row, spacer, text};
+use mimir_protocol::{ItemDetail, ItemSummary};
+use rune::{ChromeInsets, Color, El, Icon, Image, Span, SurfaceFit, Tx, col, el, rich, row, text};
 
-use super::actions::{NOTE, TAG, TITLE};
+use super::actions::{NOTE, TITLE};
+use super::content::{self, Citation};
 use super::icons::{self, kind_name};
-use super::state::{Looks, Ui};
-use super::theme::{
-    self, CARD_RADIUS, CHIP_BUTTON, COMPACT_HEIGHT, CONTROL_HEIGHT, CONTROL_RADIUS, MENU_INSET,
-    RING_WIDTH, SEGMENT_INSET, SEGMENT_RADIUS, SHEET_BAR, SHEET_INSET, SHEET_RADIUS, STAGE_INSET,
-};
+use super::masonry::TOP;
+use super::state::{Looks, Menu, Ui};
+use super::theme::{self, CARD_RADIUS, GUTTER, RING_WIDTH, TOP_BAR};
 use super::widgets::{
-    Emphasis, banner, button, chip, dot, glyph, icon_button, input, panel, pixels, pressable,
-    prose_input, rule, scroller, shelf, spinner, status, surfaced,
+    Emphasis, banner, button, glyph, pixels, pressable, prose_input, scroller, spinner, status,
 };
-use crate::files::{attached, file_name};
+use super::{highlight, shell};
+use crate::files::{attached, file_name, preview_blob_id};
 use crate::recall::{Loadable, RecallCommand};
 
-const SHEET_MARGIN: f32 = 40.0;
-const READING_WIDTH: f32 = 600.0;
-const PICTURE_SHEET: f32 = 1240.0;
-const TEXT_SHEET: f32 = 820.0;
-const CODE_PAD: f32 = 16.0;
-const TITLE_ALONE: f32 = 30.0;
-const TITLE_BESIDE: f32 = 23.0;
+mod blocks;
+mod lightbox;
 
-fn light_ink() -> Color {
-    Color::srgb(0x00f1_ece6)
-}
+pub use lightbox::{image as lightbox_image, lightbox};
 
-fn saved_on(created_at: i64) -> String {
-    let Some(moment) = Local.timestamp_millis_opt(created_at).single() else {
-        return String::new();
-    };
-    let pattern = if moment.year() == Local::now().year() {
-        "Saved %-d %B at %H:%M"
-    } else {
-        "Saved %-d %B %Y at %H:%M"
-    };
-    moment.format(pattern).to_string()
-}
+const READING_INSET: f32 = 56.0;
+const RAIL_GAP: f32 = 32.0;
+const SPLIT_FROM: f32 = 820.0;
+const NOTE_WIDTH: f32 = 700.0;
+const CODE_WIDTH: f32 = 860.0;
+const CODE_PAD: f32 = 20.0;
+const CODE_SIZE: f32 = 13.0;
+const TITLE_ALONE: f32 = 24.0;
+const TITLE_BESIDE: f32 = 19.0;
+const LONGEST_NOTE_TITLE: usize = 90;
+const SMALL_PICTURE: f32 = 400.0;
+const MOST_ENLARGED: f32 = 2.0;
 
-fn header(ui: &Ui, l: &Looks, item: &ItemSummary) -> El {
-    let t = &l.theme;
-    let kind = item.resolved_kind.as_str();
-    let mut meta = row()
-        .gap(10.0)
-        .center_y()
-        .shrink()
-        .min_w(0.0)
-        .child(glyph(icons::kind(kind), 14.0, t.soft))
-        .child(
-            text(kind_name(kind))
-                .font(theme::ui(13.0, 550.0))
-                .color(t.ink),
+fn header(ui: &Ui, l: &Looks, item: &ItemSummary, insets: ChromeInsets) -> El {
+    let ink = l.theme.ink;
+    let current = ui.recall.selected.unwrap_or(0);
+    let is_last = current + 1 >= ui.recall.items.len() && ui.recall.next_cursor.is_none();
+    let step = |key: &str, source: &'static Icon, name: &str, is_end: bool, forward: bool| {
+        let color = if is_end { l.theme.line_strong } else { ink };
+        shell::tool(l, key, glyph(source, 18.0, color), name).on_press(
+            move |ui: &mut Ui, tx: &mut Tx| {
+                ui.step_focus(forward, tx);
+            },
         )
-        .child(
-            text(saved_on(item.created_at))
-                .font(theme::ui(13.0, 400.0))
-                .color(t.faint)
-                .truncate()
-                .shrink()
-                .pl(4.0),
-        );
-    if let Some(label) = presentation::status_label(item.status) {
-        let color = if label == "failed" {
-            t.danger
-        } else {
-            t.warning
-        };
-        meta = meta.child(status(l, label, color).pl(6.0));
-    }
-    let mut bar = row()
-        .w_full()
-        .h(SHEET_BAR)
-        .pl(SHEET_RADIUS)
-        .pr(SHEET_INSET)
-        .gap(2.0)
-        .center_y()
-        .child(meta)
-        .child(spacer());
-    if ui.is_saving() {
-        bar = bar.child(spinner(l, 12.0)).child(
-            text("Saving")
-                .font(theme::ui(12.0, 450.0))
-                .color(t.faint)
-                .pr(10.0),
-        );
-    }
+    };
+    let left = [
+        shell::tool(
+            l,
+            "focus-back",
+            glyph(&icons::ARROW_LEFT, 19.0, ink),
+            "Back (Esc)",
+        )
+        .on_press(|ui: &mut Ui, tx: &mut Tx| ui.close_focus(tx)),
+        step(
+            "focus-previous",
+            &icons::BACK,
+            "Previous (←)",
+            current == 0,
+            false,
+        ),
+        step("focus-next", &icons::FORWARD, "Next (→)", is_last, true),
+    ];
+    let branch = shell::branch(ui, l);
     if ui.recall.pending_delete.as_deref() == Some(item.id.as_str()) {
-        bar = bar
-            .child(
-                text("Move this to Trash?")
-                    .font(theme::ui(12.5, 500.0))
-                    .color(t.soft)
-                    .pr(8.0),
-            )
-            .child(
-                button(l, "delete-cancel", "Cancel", Emphasis::Ghost)
-                    .on_press(|ui: &mut Ui| ui.send(RecallCommand::CancelDelete)),
-            )
-            .child(
-                button(l, "delete-confirm", "Move to Trash", Emphasis::Danger)
-                    .on_press(|ui: &mut Ui| ui.send(RecallCommand::Delete)),
-            );
-    } else {
-        if presentation::present(item.source_url.as_deref()).is_some() {
-            bar = bar.child(
-                icon_button(l, "item-open", &icons::OPEN, "Open the source (Ctrl+O)")
-                    .on_press(|ui: &mut Ui| ui.send(RecallCommand::OpenUrl)),
-            );
-        }
-        bar = bar
-            .child(
-                icon_button(l, "item-copy", &icons::COPY, "Copy (Ctrl+C)")
-                    .on_press(|ui: &mut Ui| ui.send(RecallCommand::Copy)),
-            )
-            .child(
-                icon_button(l, "item-reprocess", &icons::REFRESH, "Reprocess (Ctrl+R)")
-                    .on_press(|ui: &mut Ui| ui.send(RecallCommand::Reprocess)),
-            )
-            .child(
-                icon_button(l, "item-delete", &icons::TRASH, "Move to Trash (Ctrl+D)")
-                    .on_press(|ui: &mut Ui| ui.send(RecallCommand::Delete)),
-            );
+        let right = [
+            button(l, "delete-cancel", "Cancel", Emphasis::Ghost)
+                .on_press(|ui: &mut Ui| ui.send(RecallCommand::CancelDelete)),
+            button(l, "delete-confirm", "Move to Trash", Emphasis::Danger)
+                .on_press(|ui: &mut Ui| ui.send(RecallCommand::Delete)),
+        ];
+        return shell::bar("focus-header", insets, left, branch, right);
     }
-    bar.child(
-        icon_button(l, "sheet-close", &icons::CLOSE, "Close (Esc)")
-            .ml(14.0)
-            .on_press(|ui: &mut Ui| ui.close_sheet()),
+    let copy = shell::tool(
+        l,
+        "item-copy",
+        glyph(&icons::COPY, 18.0, ink),
+        "Copy (Ctrl+C)",
     )
+    .on_press(|ui: &mut Ui| ui.send(RecallCommand::Copy));
+    let more = shell::tool(l, "item-menu", glyph(&icons::MORE, 18.0, ink), "More")
+        .on_press(shell::menu_toggle(Menu::Item));
+    let open = if presentation::present(item.source_url.as_deref()).is_some() {
+        let name = format!("Open {} (Enter)", Citation::new(item).source);
+        shell::tool(l, "item-open", glyph(&icons::OPEN, 18.0, ink), &name)
+            .on_press(|ui: &mut Ui| ui.send(RecallCommand::OpenUrl))
+    } else if content::is_picture(item) {
+        shell::tool(
+            l,
+            "item-enlarge",
+            glyph(&icons::EXPAND, 17.0, ink),
+            "Enlarge (Enter)",
+        )
+        .on_press(|ui: &mut Ui| ui.open_lightbox())
+    } else {
+        return shell::bar("focus-header", insets, left, branch, [copy, more]);
+    };
+    shell::bar("focus-header", insets, left, branch, [open, copy, more])
 }
 
-fn stage(ui: &Ui, l: &Looks) -> El {
+fn enlargeable(element: El, image: &Image) -> El {
+    pressable(element, "Enlarge the picture")
+        .key("preview")
+        .cursor(rune::Cursor::ZoomIn)
+        .pixels_fit(image.pixels(), SurfaceFit::Fit)
+        .help("Click to enlarge")
+        .on_press(|ui: &mut Ui| ui.open_lightbox())
+}
+
+fn stage(ui: &Ui, l: &Looks, item: &ItemSummary) -> El {
     let t = &l.theme;
     let base = col()
         .key("stage")
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .h_full()
-        .padding(28.0)
+        .label(single_line(&presentation::title(item)))
         .center()
-        .radius(CARD_RADIUS)
-        .fill(t.stage);
-    match &ui.recall.preview {
-        Loadable::Empty | Loadable::Loading => base.child(spinner(l, 18.0)),
-        Loadable::Failed(problem) => base.child(
-            text(single_line(problem))
-                .font(theme::ui(12.5, 400.0))
-                .color(t.faint)
-                .wrap()
-                .max_w(360.0),
-        ),
-        Loadable::Ready(_) => match ui.images.preview() {
-            Some(image) if image.error().is_none() => base.child(
-                pressable(el(), "Enlarge the picture")
-                    .key("preview")
-                    .w_full()
-                    .h_full()
-                    .cursor(rune::Cursor::ZoomIn)
-                    .pixels_fit(image.pixels(), SurfaceFit::Fit)
-                    .help("Click to enlarge")
-                    .on_press(|ui: &mut Ui| ui.lightbox = Some(false)),
-            ),
-            Some(image) => base.child(
-                text(
-                    image
-                        .error()
-                        .map_or_else(|| "Image failed to decode".to_string(), ToString::to_string),
-                )
-                .font(theme::ui(12.5, 400.0))
-                .color(t.faint)
-                .wrap()
-                .max_w(360.0),
-            ),
-            None => base.child(spinner(l, 18.0)),
-        },
-    }
-}
-
-fn tag_chip(l: &Looks, name: &str, is_auto: bool) -> El {
-    let t = &l.theme;
-    let removed = name.to_string();
-    let mut tag = row()
-        .key(format!("tag-{name}"))
-        .h(COMPACT_HEIGHT)
-        .pl(10.0)
-        .pr(SEGMENT_INSET)
-        .center_y()
-        .radius(CONTROL_RADIUS);
-    tag = if is_auto {
-        tag.border(1.0, t.line_strong)
-    } else {
-        tag.fill(t.selected)
+        .shrink_by(0.0)
+        .clip_rounded(CARD_RADIUS);
+    let problem = |message: &str| {
+        text(single_line(message))
+            .font(theme::ui(12.5, 400.0))
+            .color(t.faint)
+            .wrap_anywhere()
+            .max_w(360.0)
     };
-    tag = tag.child(
-        text(name.to_string())
-            .font(theme::ui(13.0, if is_auto { 450.0 } else { 500.0 }))
-            .color(if is_auto { t.soft } else { t.ink })
-            .pr(4.0),
-    );
-    let small =
-        |key: String, name: String, source: &'static rune::Icon, wash: Color, lit: Color| {
-            pressable(row(), &name)
-                .key(key)
-                .size(CHIP_BUTTON, CHIP_BUTTON)
-                .center()
-                .radius(SEGMENT_RADIUS)
-                .hover_fill(wash)
-                .hover_group()
-                .help(name)
-                .child(glyph(source, 11.0, t.faint).group_color(lit))
-        };
-    if is_auto {
-        let accepted = name.to_string();
-        tag = tag.child(
-            small(
-                format!("tag-accept-{name}"),
-                "Keep this suggested tag".to_string(),
-                &icons::CHECK,
-                t.tint(),
-                t.accent,
-            )
-            .on_press(move |ui: &mut Ui| ui.accept_tag(&accepted)),
-        );
+    let is_loaded = ui.recall.selected_detail().is_some();
+    if is_loaded && let Loadable::Failed(message) = &ui.recall.preview {
+        return base.child(problem(message));
     }
-    tag.child(
-        small(
-            format!("tag-remove-{name}"),
-            format!("Remove {name}"),
-            &icons::CLOSE,
-            t.hover,
-            t.ink,
-        )
-        .on_press(move |ui: &mut Ui| ui.remove_tag(&removed)),
-    )
+    let full = ui
+        .images
+        .preview()
+        .filter(|_| is_loaded && ui.recall.preview.ready().is_some());
+    let small = ui
+        .images
+        .thumbnail(item)
+        .filter(|image| image.error().is_none());
+    let base = match &small {
+        Some(image) => base.pixels_fit(image.pixels(), SurfaceFit::Fit),
+        None => base,
+    };
+    match full {
+        Some(image) => base.child(match image.error() {
+            Some(error) => problem(&error.to_string()),
+            None => enlargeable(el().w_full().h_full(), image),
+        }),
+        None if small.is_none() => base.child(spinner(l, 18.0)),
+        None => base,
+    }
 }
 
-fn tags(ui: &Ui, l: &Looks, item: &ItemSummary) -> El {
-    let t = &l.theme;
-    let mut line = row().w_full().gap(6.0).flex_wrap().center_y();
-    for tag in presentation::tags(item) {
-        line = line.child(tag_chip(l, tag.name, tag.is_auto));
+fn hero_thumbnail(ui: &Ui, l: &Looks, item: &ItemSummary, width: f32) -> Option<El> {
+    item.preview_blob_id.as_ref()?;
+    let is_loaded = ui.recall.selected_detail().is_some();
+    let image = ui
+        .images
+        .preview()
+        .filter(|_| is_loaded)
+        .cloned()
+        .or_else(|| ui.images.thumbnail(item))
+        .filter(|image| image.error().is_none())?;
+    let width = content::preview_size(item).map_or(width, |(wide, _)| width.min(wide));
+    let ratio = image
+        .size()
+        .filter(|[_, tall]| *tall > 0)
+        .map_or(1.6, |[wide, tall]| pixels(wide) / pixels(tall));
+    let frame = el()
+        .size(width, (width / ratio).clamp(80.0, width))
+        .radius(CARD_RADIUS)
+        .clip_rounded(CARD_RADIUS)
+        .fill(l.theme.stage);
+    Some(enlargeable(frame, &image))
+}
+
+fn commit_on_blur(ui: &mut Ui, is_focused: bool, _: &mut Tx) {
+    if !is_focused {
+        ui.commit_edits();
     }
-    line.child(
-        row()
-            .h(COMPACT_HEIGHT)
-            .w(124.0)
-            .px(8.0)
-            .gap(6.0)
-            .center_y()
-            .radius(CONTROL_RADIUS)
-            .hover_fill(t.hover)
-            .focus_border(t.ring())
-            .border(1.0, Color::TRANSPARENT)
-            .child(glyph(&icons::PLUS, 12.0, t.faint))
-            .child(
-                input(l, TAG, &ui.reading.tag, "Add tag")
-                    .font(theme::ui(13.0, 400.0))
-                    .on_edit(|ui: &mut Ui| &mut ui.reading.tag)
-                    .on_submit(|ui: &mut Ui, _| ui.add_typed_tags())
+}
+
+struct Page<'a> {
+    ui: &'a Ui,
+    l: &'a Looks,
+    item: &'a ItemSummary,
+    detail: Option<&'a ItemDetail>,
+    is_current: bool,
+}
+
+impl Page<'_> {
+    fn item_title(&self) -> String {
+        let citation = Citation::new(self.item);
+        citation.title.unwrap_or(citation.source)
+    }
+
+    fn is_untitled(&self) -> bool {
+        content::is_picture(self.item) && content::is_file_name(&self.item_title())
+    }
+
+    fn title(&self, size: f32) -> El {
+        let title = self.item_title();
+        if self.is_untitled() {
+            return self.titled("Add a title", size, self.l.theme.faint);
+        }
+        self.titled(&title, size, self.l.theme.ink)
+    }
+
+    fn titled(&self, shown: &str, size: f32, color: Color) -> El {
+        if !self.is_current {
+            return text(shown.to_string())
+                .font(theme::display(size))
+                .color(color)
+                .wrap_anywhere();
+        }
+        row().w_full().child(
+            prose_input(self.l, TITLE, &self.ui.reading.title, shown, color)
+                .label("Title")
+                .font(theme::display(size))
+                .on_edit(|ui: &mut Ui| &mut ui.reading.title)
+                .on_focus_change(commit_on_blur),
+        )
+    }
+
+    fn source(&self) -> Option<El> {
+        let t = &self.l.theme;
+        let url = presentation::present(self.item.source_url.as_deref())?;
+        let address = url.split(['?', '#']).next().unwrap_or(url);
+        let address = address
+            .split_once("://")
+            .map_or(address, |(_, address)| address);
+        let address = address
+            .strip_prefix("www.")
+            .unwrap_or(address)
+            .trim_end_matches('/');
+        Some(
+            pressable(row(), &format!("Open {address}"))
+                .key("source-link")
+                .h(24.0)
+                .my(-2.0)
+                .max_w_frac(1.0)
+                .self_start()
+                .hover_group()
+                .focus_ring(RING_WIDTH, 2.0, t.ring())
+                .child(
+                    text(single_line(address))
+                        .font(theme::ui(13.5, 400.0))
+                        .color(t.faint)
+                        .group_color(t.ink)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(glyph(&icons::ARROW_OUT, 11.0, t.faint).group_color(t.ink))
+                .gap(5.0)
+                .center_y()
+                .on_press(|ui: &mut Ui| ui.send(RecallCommand::OpenUrl)),
+        )
+    }
+
+    fn summary(&self, size: f32) -> Option<El> {
+        presentation::summary(self.item).map(|words| {
+            text(words.to_string())
+                .font(theme::note(size))
+                .color(self.l.theme.soft)
+                .wrap_anywhere()
+        })
+    }
+
+    fn lead(&self) -> Option<El> {
+        let words = presentation::summary(self.item)?;
+        let (size, line) = match words.chars().count() {
+            0..=420 => (16.0, 26.0),
+            _ => (15.0, 24.0),
+        };
+        Some(
+            text(words.to_string())
+                .font(theme::note(size).lh(line))
+                .color(self.l.theme.ink)
+                .wrap_anywhere(),
+        )
+    }
+
+    fn body(&self) -> Option<String> {
+        if let Some(detail) = self.detail {
+            return presentation::body(detail);
+        }
+        let mut body = presentation::present(self.item.raw_text.as_deref())?.to_string();
+        presentation::clamp_text(&mut body);
+        Some(body)
+    }
+
+    fn prose(&self) -> Option<El> {
+        let color = self.l.theme.ink;
+        self.body()
+            .map(|body| text(body).font(theme::prose()).color(color).wrap_anywhere())
+    }
+
+    fn problems(&self) -> Vec<El> {
+        let t = &self.l.theme;
+        let mut shown: Vec<El> = self
+            .detail
+            .map_or_default(presentation::enrichment_errors)
+            .iter()
+            .map(|problem| banner(self.l, t.warning, problem))
+            .collect();
+        if let Loadable::Failed(problem) = &self.ui.recall.detail {
+            shown.push(banner(self.l, t.danger, problem));
+        }
+        shown
+    }
+
+    fn tags(&self) -> Option<El> {
+        self.is_current
+            .then(|| blocks::tags(self.ui, self.l, self.item))
+    }
+
+    fn note(&self) -> Option<El> {
+        let reading = &self.ui.reading;
+        (self.is_current && (reading.is_adding_note || !reading.note.text.is_empty())).then(|| {
+            row()
+                .key("my-note")
+                .w_full()
+                .pl(16.0)
+                .py(2.0)
+                .border_sides([0.0, 0.0, 0.0, 2.0], self.l.theme.line_strong)
+                .child(
+                    prose_input(
+                        self.l,
+                        NOTE,
+                        &reading.note,
+                        "Add a note",
+                        self.l.theme.faint,
+                    )
+                    .label("My note")
+                    .font(theme::note(14.0))
+                    .return_inserts_newline(true)
+                    .on_edit(|ui: &mut Ui| &mut ui.reading.note)
                     .on_focus_change(|ui: &mut Ui, is_focused, _| {
                         if !is_focused {
-                            ui.add_typed_tags();
+                            ui.reading.is_adding_note = false;
+                            ui.commit_edits();
                         }
                     }),
-            ),
-    )
-}
-
-fn file_row(l: &Looks, blob: &BlobSummary) -> El {
-    let t = &l.theme;
-    let (opened, saved) = (blob.clone(), blob.clone());
-    let size = usize::try_from(blob.byte_size).unwrap_or(usize::MAX);
-    surfaced(row(), &t.card)
-        .key(format!("file-{}", blob.id))
-        .w_full()
-        .padding(MENU_INSET)
-        .gap(4.0)
-        .center_y()
-        .child(
-            row()
-                .size(CONTROL_HEIGHT, CONTROL_HEIGHT)
-                .center()
-                .child(glyph(&icons::FILE, 17.0, t.soft)),
-        )
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .child(
-                    text(file_name(blob))
-                        .font(theme::ui(13.5, 550.0))
-                        .color(t.ink)
-                        .truncate(),
                 )
-                .child(
-                    row()
-                        .gap(14.0)
-                        .child(text(byte_size(size)).font(theme::meta()).color(t.soft))
-                        .child(
-                            text(blob.mime_type.clone())
-                                .font(theme::meta())
-                                .color(t.faint)
-                                .truncate()
-                                .shrink(),
-                        ),
-                ),
-        )
-        .child(
-            icon_button(l, &format!("file-open-{}", blob.id), &icons::OPEN, "Open")
-                .on_press(move |ui: &mut Ui| ui.open_blob(&opened)),
-        )
-        .child(
-            icon_button(
-                l,
-                &format!("file-save-{}", blob.id),
-                &icons::SAVE,
-                "Save a copy",
-            )
-            .on_press(move |_: &mut Ui, tx: &mut Tx| Ui::save_blob(&saved, tx)),
-        )
-}
-
-fn plugin_block(l: &Looks, block: &PreviewBlock) -> El {
-    let t = &l.theme;
-    match block {
-        PreviewBlock::Heading { text: heading } => text(heading.clone())
-            .font(theme::title(15.0))
-            .color(t.ink)
-            .wrap(),
-        PreviewBlock::Text { text: body } => text(body.clone())
-            .font(theme::ui(13.5, 400.0).lh(21.0))
-            .color(t.soft)
-            .wrap(),
-        PreviewBlock::Code {
-            language,
-            text: code,
-        } => {
-            let slab = t.code;
-            let mut block = surfaced(col(), &slab)
-                .w_full()
-                .padding(CODE_PAD)
-                .gap(8.0)
-                .radius(CONTROL_RADIUS);
-            if let Some(language) = language {
-                block = block.child(text(language.clone()).font(theme::meta()).color(slab.soft));
-            }
-            block.child(
-                text(code.clone())
-                    .font(theme::mono(12.0))
-                    .color(slab.ink)
-                    .wrap(),
-            )
-        }
-        PreviewBlock::KeyValue { pairs } => {
-            let mut table = col().w_full().px(4.0).pb(4.0).gap(7.0);
-            for pair in pairs {
-                table = table.child(
-                    row()
-                        .w_full()
-                        .gap(14.0)
-                        .child(
-                            text(pair.key.clone())
-                                .font(theme::ui(13.0, 400.0))
-                                .color(t.faint)
-                                .w(104.0)
-                                .truncate(),
-                        )
-                        .child(
-                            text(pair.value.clone())
-                                .font(theme::ui(13.0, 400.0))
-                                .color(t.ink)
-                                .wrap()
-                                .grow(1.0)
-                                .shrink(),
-                        ),
-                );
-            }
-            table
-        }
-        PreviewBlock::Divider | PreviewBlock::Badge { .. } => rule(l),
+        })
     }
-}
 
-fn plugin_blocks(l: &Looks, preview: &PluginPreview) -> El {
-    let t = &l.theme;
-    let mut panel = panel(l, []).gap(12.0).child(
+    fn files(&self) -> Option<El> {
+        let files = attached(self.detail?);
+        let title = self.item_title();
+        (!files.is_empty()).then(|| {
+            col().w_full().gap(8.0).children(
+                files
+                    .into_iter()
+                    .map(|blob| blocks::file_row(self.l, blob, file_name(blob) == title)),
+            )
+        })
+    }
+
+    fn details(&self) -> El {
+        let t = &self.l.theme;
+        let mut facts = vec![kind_name(&self.item.resolved_kind)];
+        if let Some(saved) = Local.timestamp_millis_opt(self.item.created_at).single() {
+            facts.push(saved.format("%-d %b %Y, %H:%M").to_string());
+        }
+        if content::has_picture_page(self.item) {
+            facts.extend(picture_facts(self.ui));
+        }
+        if self.ui.is_saving() {
+            facts.push("Saving…".to_string());
+        }
+        text(facts.join("  ·  "))
+            .key("details")
+            .font(theme::ui(12.5, 400.0))
+            .color(t.faint)
+            .wrap_anywhere()
+    }
+
+    fn progress(&self) -> Option<El> {
+        let t = &self.l.theme;
+        let label = presentation::status_label(self.item.status)?;
+        self.problems().is_empty().then(|| {
+            let color = if label == "failed" {
+                t.danger
+            } else {
+                t.warning
+            };
+            status(self.l, label, color)
+        })
+    }
+
+    fn plugins(&self) -> Option<El> {
+        self.detail?;
+        let preview = self.ui.recall.custom_preview.as_ref()?;
+        Some(blocks::plugin_blocks(self.l, preview))
+    }
+
+    fn code_heading(&self, body: Option<&str>) -> El {
+        let title = self.item_title();
+        let is_repeated = body
+            .and_then(|body| body.lines().find(|line| !line.trim().is_empty()))
+            .is_some_and(|line| single_line(line) == title);
+        if is_repeated {
+            return self.titled("Add a title", TITLE_BESIDE, self.l.theme.faint);
+        }
+        self.heading(TITLE_ALONE)
+    }
+
+    fn code(&self, body: String) -> El {
+        let t = &self.l.theme;
+        let mut start = 0;
+        let mut spans = Vec::new();
+        for line in body.split_inclusive('\n') {
+            spans.extend(
+                highlight::tokens(line.trim_end())
+                    .into_iter()
+                    .map(|(range, token)| {
+                        Span::new(start + range.start, start + range.end)
+                            .color(token.color(&t.syntax))
+                    }),
+            );
+            start += line.len();
+        }
+        row()
+            .key("focus-code")
+            .w_full()
+            .padding(CODE_PAD)
+            .radius(CARD_RADIUS)
+            .fill(t.surface)
+            .child(
+                rich(body, spans)
+                    .font(theme::mono(CODE_SIZE))
+                    .color(t.ink)
+                    .wrap_anywhere()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+            )
+    }
+
+    fn note_heading(&self) -> (El, Option<String>) {
+        let ink = self.l.theme.ink;
+        let title = single_line(&presentation::title(self.item));
+        let body = self.body();
+        let rest = body.as_deref().and_then(|body| {
+            let (first, rest) = body.split_once('\n').unwrap_or((body, ""));
+            (single_line(first) == title).then(|| rest.trim_start_matches('\n').to_string())
+        });
+        let is_untitled = presentation::present(self.item.user_title.as_deref()).is_none();
+        match rest {
+            Some(_) if is_untitled && title.chars().count() > LONGEST_NOTE_TITLE => (
+                self.titled("Add a title", TITLE_BESIDE, self.l.theme.faint),
+                body,
+            ),
+            Some(rest) => (
+                self.titled(&title, TITLE_ALONE, ink),
+                (!rest.trim().is_empty()).then_some(rest),
+            ),
+            None => (self.titled(&title, TITLE_ALONE, ink), body),
+        }
+    }
+
+    fn heading(&self, size: f32) -> El {
+        col()
+            .w_full()
+            .gap(6.0)
+            .child(self.title(size))
+            .children(self.source())
+            .children(self.progress().map(|line| line.mt(4.0)))
+    }
+
+    fn picture_rail(&self) -> El {
+        col()
+            .w_full()
+            .gap(18.0)
+            .child(self.heading(TITLE_BESIDE))
+            .children(self.problems())
+            .children(self.summary(14.0))
+            .children(self.tags())
+            .children(self.note())
+            .children(self.prose())
+            .children(self.files())
+            .children(self.plugins())
+            .child(self.details())
+    }
+
+    fn note_page(&self) -> El {
+        let (title, body) = self.note_heading();
+        let ink = self.l.theme.ink;
+        page(NOTE_WIDTH)
+            .child(title)
+            .children(self.problems())
+            .children(body.map(|body| {
+                text(body)
+                    .font(theme::note(16.0).lh(26.0))
+                    .color(ink)
+                    .wrap_anywhere()
+            }))
+            .children(self.summary(15.0))
+            .children(self.tags())
+            .children(self.note())
+            .children(self.files())
+            .children(self.plugins())
+            .child(self.details())
+    }
+
+    fn code_page(&self) -> El {
+        let body = self.body();
+        page(CODE_WIDTH)
+            .child(self.code_heading(body.as_deref()))
+            .children(self.problems())
+            .children(body.map(|body| self.code(body)))
+            .children(self.summary(15.0))
+            .children(self.tags())
+            .children(self.note())
+            .children(self.files())
+            .children(self.plugins())
+            .child(self.details())
+    }
+
+    fn link_page(&self, width: f32) -> El {
+        let hero = NOTE_WIDTH.min(width - 2.0 * READING_INSET);
+        page(NOTE_WIDTH)
+            .children(hero_thumbnail(self.ui, self.l, self.item, hero))
+            .child(self.heading(TITLE_ALONE))
+            .children(self.problems())
+            .children(self.lead())
+            .children(self.tags())
+            .children(self.note())
+            .children(self.prose())
+            .children(self.files())
+            .children(self.plugins())
+            .child(self.details())
+    }
+
+    fn file_page(&self) -> El {
+        page(NOTE_WIDTH)
+            .child(self.heading(TITLE_ALONE))
+            .children(self.problems())
+            .children(self.files())
+            .children(hero_thumbnail(self.ui, self.l, self.item, 320.0))
+            .children(self.summary(15.0))
+            .children(self.prose())
+            .children(self.tags())
+            .children(self.note())
+            .children(self.plugins())
+            .child(self.details())
+    }
+
+    fn view(&self, width: f32, height: f32) -> El {
+        if content::has_picture_page(self.item) {
+            return self.picture_view(width, height);
+        }
+        let shown = if content::is_note(self.item) {
+            self.note_page()
+        } else if content::is_code(self.item) {
+            self.code_page()
+        } else if presentation::present(self.item.source_url.as_deref()).is_some() {
+            self.link_page(width)
+        } else {
+            self.file_page()
+        };
+        scroller(
+            self.l,
+            "focus-scroll",
+            col()
+                .w_full()
+                .px(READING_INSET)
+                .pt((height * 0.07).max(24.0))
+                .pb(48.0)
+                .items_center()
+                .child(shown),
+        )
+    }
+
+    fn picture_view(&self, width: f32, height: f32) -> El {
+        let stage = stage(self.ui, self.l, self.item);
+        let size = content::preview_size(self.item).or_else(|| {
+            let [wide, tall] = self.ui.images.thumbnail(self.item)?.size()?;
+            (wide > 0 && tall > 0).then(|| (pixels(wide), pixels(tall)))
+        });
+        let ratio = size.map_or(1.6, |(wide, tall)| wide / tall);
+        let most = size
+            .filter(|(wide, tall)| wide.max(*tall) < SMALL_PICTURE)
+            .map_or(f32::INFINITY, |(wide, _)| wide * MOST_ENLARGED);
+        let fitted = |room: f32, tall: f32| {
+            let wide = room.min(tall * ratio).min(most).max(1.0);
+            (wide.round(), (wide / ratio).round())
+        };
+        if width < SPLIT_FROM {
+            let (wide, tall) = fitted(width - 2.0 * GUTTER, height * 0.55);
+            return scroller(
+                self.l,
+                "focus-scroll",
+                col()
+                    .w_full()
+                    .px(GUTTER)
+                    .pt(TOP)
+                    .pb(36.0)
+                    .gap(22.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_center()
+                            .child(stage.size(wide, tall)),
+                    )
+                    .child(self.picture_rail()),
+            );
+        }
+        let room = height - TOP_BAR;
+        let rail = (width * 0.28).clamp(300.0, 400.0);
+        let (wide, tall) = fitted(width - rail - GUTTER - RAIL_GAP, room - TOP - GUTTER);
         row()
             .w_full()
-            .px(4.0)
-            .gap(8.0)
-            .center_y()
-            .child(glyph(&icons::PLUG, 13.0, t.soft))
+            .grow(1.0)
+            .min_h(0.0)
             .child(
-                text(
-                    preview
-                        .preview
-                        .title
-                        .clone()
-                        .unwrap_or_else(|| preview.plugin_id.clone()),
-                )
-                .font(theme::ui(13.5, 600.0))
-                .color(t.ink),
+                col()
+                    .size(width - rail - RAIL_GAP, room)
+                    .pl(GUTTER)
+                    .pt(TOP)
+                    .items_center()
+                    .child(stage.size(wide, tall)),
             )
-            .child(spacer())
             .child(
-                text(format!("from {}", preview.plugin_id))
-                    .font(theme::meta())
-                    .color(t.faint),
-            ),
-    );
-    let mut badges: Vec<El> = Vec::new();
-    let flush = |panel: El, badges: &mut Vec<El>| {
-        if badges.is_empty() {
-            panel
-        } else {
-            panel.child(
-                row()
-                    .w_full()
-                    .gap(6.0)
-                    .flex_wrap()
-                    .center_y()
-                    .children(badges.drain(..)),
+                col().w(rail + RAIL_GAP).h_full().min_h(0.0).child(scroller(
+                    self.l,
+                    "focus-scroll",
+                    col()
+                        .w_full()
+                        .pl(RAIL_GAP)
+                        .pr(GUTTER)
+                        .pt(TOP)
+                        .pb(28.0)
+                        .child(self.picture_rail()),
+                )),
             )
-        }
-    };
-    for block in &preview.preview.blocks {
-        if let PreviewBlock::Badge { label, tone } = block {
-            let shown = match tone.unwrap_or(PreviewTone::Neutral) {
-                PreviewTone::Neutral | PreviewTone::Accent => chip(l, label),
-                PreviewTone::Success => chip(l, label).child(dot(5.0, t.success).ml(6.0)),
-                PreviewTone::Warning => chip(l, label).child(dot(5.0, t.warning).ml(6.0)),
-                PreviewTone::Danger => chip(l, label).child(dot(5.0, t.danger).ml(6.0)),
-            };
-            badges.push(shown);
-            continue;
-        }
-        panel = flush(panel, &mut badges);
-        panel = panel.child(plugin_block(l, block));
     }
-    flush(panel, &mut badges)
 }
 
-fn title_field(ui: &Ui, l: &Looks, item: &ItemSummary, size: f32) -> El {
-    let commit = |ui: &mut Ui, is_focused: bool, _: &mut Tx| {
-        if !is_focused {
-            ui.commit_edits();
-        }
-    };
-    prose_input(
-        l,
-        TITLE,
-        &ui.reading.title,
-        &single_line(&presentation::title(item)),
-        l.theme.ink,
-    )
-    .font(theme::display(size))
-    .on_edit(|ui: &mut Ui| &mut ui.reading.title)
-    .on_focus_change(commit)
+fn page(width: f32) -> El {
+    col().w_full().max_w(width).gap(20.0)
 }
 
-fn note_field(ui: &Ui, l: &Looks) -> El {
-    let t = &l.theme;
-    let paper = t.note;
-    let commit = |ui: &mut Ui, is_focused: bool, _: &mut Tx| {
-        if !is_focused {
-            ui.commit_edits();
-        }
+fn picture_facts(ui: &Ui) -> Vec<String> {
+    let Some(blob) = ui.recall.selected_detail().and_then(|detail| {
+        let shown = preview_blob_id(detail)?;
+        detail.blobs.iter().find(|blob| blob.id == shown)
+    }) else {
+        return Vec::new();
     };
-    row()
-        .w_full()
-        .min_h(76.0)
-        .px(14.0)
-        .py(12.0)
-        .items_start()
-        .radius(CONTROL_RADIUS)
-        .fill(paper.fill)
-        .border(1.0, paper.edge)
-        .focus_border(t.ring())
-        .child(
-            prose_input(l, NOTE, &ui.reading.note, "Add a note", paper.soft)
-                .font(theme::note(14.5))
-                .color(paper.ink)
-                .caret(paper.ink, paper.ink.alpha(0.2))
-                .return_inserts_newline(true)
-                .on_edit(|ui: &mut Ui| &mut ui.reading.note)
-                .on_focus_change(commit),
+    let size = blob
+        .width
+        .zip(blob.height)
+        .or_else(|| ui.images.preview()?.size().map(|[wide, tall]| (wide, tall)));
+    let bytes = usize::try_from(blob.byte_size).unwrap_or(usize::MAX);
+    size.map(|(wide, tall)| format!("{wide} × {tall}"))
+        .into_iter()
+        .chain(
+            blob.mime_type
+                .split_once('/')
+                .map(|(_, format)| format.to_uppercase()),
         )
-}
-
-fn source(l: &Looks, item: &ItemSummary) -> Option<El> {
-    let t = &l.theme;
-    let url = presentation::present(item.source_url.as_deref())?;
-    Some(
-        pressable(row(), "Open the source")
-            .key("source-link")
-            .gap(8.0)
-            .center_y()
-            .max_w_frac(1.0)
-            .hover_group()
-            .child(glyph(&icons::LINK, 13.0, t.faint).group_color(t.ink))
-            .child(
-                text(single_line(url))
-                    .font(theme::ui(13.0, 400.0))
-                    .color(t.soft)
-                    .group_color(t.ink)
-                    .truncate()
-                    .shrink(),
-            )
-            .on_press(|ui: &mut Ui| ui.send(RecallCommand::OpenUrl)),
-    )
-}
-
-fn summary(l: &Looks, words: &str, size: f32) -> El {
-    text(words.to_string())
-        .font(theme::note(size))
-        .color(l.theme.soft)
-        .wrap()
-}
-
-fn detail_body(ui: &Ui, l: &Looks, detail: &ItemDetail) -> Vec<El> {
-    let t = &l.theme;
-    let mut parts = Vec::new();
-    for problem in presentation::enrichment_errors(detail) {
-        parts.push(banner(l, t.warning, &problem));
-    }
-    if let Some(body) = presentation::body(detail) {
-        let is_code = matches!(detail.summary.resolved_kind.as_str(), "snippet" | "code");
-        parts.push(if is_code {
-            surfaced(row(), &t.code).w_full().padding(CODE_PAD).child(
-                text(body)
-                    .font(theme::mono(12.5))
-                    .color(t.code.ink)
-                    .wrap()
-                    .grow(1.0)
-                    .shrink(),
-            )
-        } else {
-            text(body).font(theme::prose()).color(t.ink).wrap()
-        });
-    }
-    let files = attached(detail);
-    if !files.is_empty() {
-        parts.push(shelf(files.into_iter().map(|blob| file_row(l, blob))));
-    }
-    if let Some(preview) = &ui.recall.custom_preview {
-        parts.push(plugin_blocks(l, preview));
-    }
-    parts
-}
-
-fn details(ui: &Ui, l: &Looks, selected: &ItemSummary, item: &ItemSummary, title: f32) -> El {
-    let t = &l.theme;
-    let is_current = ui.reading.item_id() == Some(selected.id.as_str());
-    let mut page = col().w_full().gap(24.0);
-    let mut heading = col().w_full().gap(10.0);
-    heading = if is_current {
-        heading.child(row().w_full().child(title_field(ui, l, item, title)))
-    } else {
-        heading.child(
-            text(single_line(&presentation::title(item)))
-                .font(theme::display(title))
-                .color(t.ink)
-                .wrap(),
-        )
-    };
-    page = page.child(heading.children(source(l, item)));
-    if let Some(words) = presentation::summary(item) {
-        page = page.child(summary(
-            l,
-            words,
-            if title > TITLE_BESIDE { 17.0 } else { 15.0 },
-        ));
-    }
-    if is_current {
-        page = page.child(tags(ui, l, item)).child(note_field(ui, l));
-    }
-    match &ui.recall.detail {
-        Loadable::Ready(detail) if detail.summary.id == selected.id => {
-            page = page.children(detail_body(ui, l, detail));
-        }
-        Loadable::Failed(problem) => page = page.child(banner(l, t.danger, problem)),
-        _ => {
-            page = page.child(row().w_full().py(20.0).center().child(spinner(l, 16.0)));
-        }
-    }
-    page
+        .chain([byte_size(bytes)])
+        .collect()
 }
 
 #[must_use]
-pub fn sheet(ui: &Ui, l: &Looks, size: (f32, f32)) -> Option<El> {
-    let t = &l.theme;
+pub fn view(ui: &Ui, l: &Looks, size: (f32, f32), insets: ChromeInsets) -> Option<El> {
     let selected = ui.recall.selected_item()?;
     let is_current = ui.reading.item_id() == Some(selected.id.as_str());
     let item = ui
@@ -603,166 +675,18 @@ pub fn sheet(ui: &Ui, l: &Looks, size: (f32, f32)) -> Option<El> {
         .as_ref()
         .filter(|_| is_current)
         .unwrap_or(selected);
-    let (width, height) = size;
-    let has_picture = item.preview_blob_id.is_some();
-    let room = (width - 2.0 * SHEET_MARGIN).max(320.0);
-    let sheet_width = room.min(if has_picture {
-        PICTURE_SHEET
-    } else {
-        TEXT_SHEET
-    });
-    let sheet_height = (height - 2.0 * SHEET_MARGIN + 8.0).max(320.0);
-    let body = if has_picture && sheet_width >= 760.0 {
-        let panel = (sheet_width * 0.36).clamp(340.0, 430.0);
-        row()
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .pl(STAGE_INSET)
-            .pb(STAGE_INSET)
-            .child(stage(ui, l))
-            .child(col().w(panel).h_full().min_h(0.0).child(scroller(
-                l,
-                "sheet-scroll",
-                col().w_full().px(28.0).pt(16.0).pb(40.0).child(details(
-                    ui,
-                    l,
-                    selected,
-                    item,
-                    TITLE_BESIDE,
-                )),
-            )))
-    } else {
-        let mut column = col().w_full().max_w(READING_WIDTH);
-        if has_picture {
-            column = column.child(stage(ui, l).w_full().h(320.0).mb(28.0));
-        }
-        col().w_full().grow(1.0).min_h(0.0).child(scroller(
-            l,
-            "sheet-scroll",
-            col()
-                .w_full()
-                .px(48.0)
-                .pt(28.0)
-                .pb(64.0)
-                .items_center()
-                .child(column.child(details(ui, l, selected, item, TITLE_ALONE))),
-        ))
+    let page = Page {
+        ui,
+        l,
+        item,
+        detail: ui.recall.selected_detail().map(AsRef::as_ref),
+        is_current,
     };
-    let panel = col()
-        .key("sheet")
-        .w(sheet_width)
-        .h(sheet_height)
-        .radius(SHEET_RADIUS)
-        .fill(t.raised)
-        .border(1.0, t.line_strong)
-        .shadow(32.0, 90.0, t.shadow)
-        .clip_rounded(SHEET_RADIUS)
-        .modal_tx(true, |ui: &mut Ui, _| ui.close_sheet())
-        .child(header(ui, l, item))
-        .child(body);
     Some(
         col()
-            .key("sheet-scrim")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .size(width, height)
-            .center()
-            .fill(t.scrim)
-            .child(panel),
-    )
-}
-
-fn dark_button(key: &str, name: &str) -> El {
-    pressable(row(), name)
-        .key(key)
-        .h(CONTROL_HEIGHT)
-        .px(14.0)
-        .center()
-        .radius(CONTROL_RADIUS)
-        .fill(light_ink().alpha(0.09))
-        .hover_fill(light_ink().alpha(0.16))
-        .focus_ring(RING_WIDTH, 1.0, light_ink())
-        .child(
-            text(name)
-                .font(theme::ui(13.0, 550.0))
-                .color(light_ink().alpha(0.88)),
-        )
-}
-
-#[must_use]
-pub fn lightbox(ui: &Ui, _l: &Looks, is_zoomed: bool, size: (f32, f32)) -> Option<El> {
-    let image = ui.images.preview()?;
-    let stage = if let (true, Some([wide, tall])) = (is_zoomed, image.size()) {
-        el().key("lightbox-scroll")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll_xy()
-            .child(
-                el().size(pixels(wide), pixels(tall))
-                    .pixels_fit(image.pixels(), SurfaceFit::Fit),
-            )
-    } else {
-        el().w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .pixels_fit(image.pixels(), SurfaceFit::Fit)
-    };
-    let title = ui
-        .recall
-        .selected_item()
-        .map_or_default(|item| single_line(&presentation::title(item)));
-    let bar = row()
-        .w_full()
-        .h(SHEET_BAR)
-        .pl(SHEET_RADIUS)
-        .pr(SHEET_INSET)
-        .gap(8.0)
-        .center_y()
-        .child(
-            text(title)
-                .font(theme::title(14.5))
-                .color(light_ink())
-                .truncate()
-                .grow(1.0)
-                .shrink(),
-        )
-        .children(image.size().map(|[wide, tall]| {
-            text(format!("{wide} × {tall}"))
-                .font(theme::ui(12.5, 400.0))
-                .color(light_ink().alpha(0.55))
-                .pr(6.0)
-        }))
-        .child(
-            dark_button(
-                "lightbox-zoom",
-                if is_zoomed { "Fit" } else { "Actual size" },
-            )
-            .on_press(|ui: &mut Ui| {
-                ui.lightbox = ui.lightbox.map(|is_zoomed| !is_zoomed);
-            }),
-        )
-        .child(dark_button("lightbox-close", "Close").on_press(|ui: &mut Ui| ui.lightbox = None));
-    Some(
-        col()
-            .key("lightbox")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .key("focus-view")
             .size(size.0, size.1)
-            .fill(Color::srgb(0x0011_0f0e).alpha(0.98))
-            .modal_tx(false, |ui: &mut Ui, _| ui.lightbox = None)
-            .child(bar)
-            .child(
-                pressable(col(), "Toggle the zoom")
-                    .key("lightbox-stage")
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .px(32.0)
-                    .pb(32.0)
-                    .child(stage)
-                    .on_press(|ui: &mut Ui| {
-                        ui.lightbox = ui.lightbox.map(|is_zoomed| !is_zoomed);
-                    }),
-            ),
+            .child(header(ui, l, item, insets))
+            .child(page.view(size.0, size.1)),
     )
 }

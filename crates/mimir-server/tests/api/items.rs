@@ -466,6 +466,11 @@ async fn search_filters_by_free_text_kind_and_tags() {
     let kind: Page<ItemSummary> = app.get("/v1/items?kind=Unknown&q=goroutine").await.json();
     let negated: Page<ItemSummary> = app.get("/v1/items?q=-tag%3Arust").await.json();
 
+    let started: Page<ItemSummary> = app.get("/v1/items?q=shader%20blo*").await.json();
+    let unfinished: Page<ItemSummary> = app.get("/v1/items?q=blo").await.json();
+    assert_eq!(ids(&started), [rust["id"].as_str().unwrap()]);
+    assert_eq!(unfinished.items.len(), 0);
+
     let mut text_ids = ids(&text);
     text_ids.sort();
     let mut expected_text = vec![

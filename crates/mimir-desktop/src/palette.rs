@@ -48,6 +48,7 @@ pub struct PaletteEntry {
     pub id: String,
     pub title: String,
     pub subtitle: Option<String>,
+    pub shortcut: Option<&'static str>,
     pub plugin_id: Option<String>,
     pub action: PaletteAction,
 }
@@ -58,9 +59,20 @@ impl PaletteEntry {
             id: id.to_string(),
             title: title.to_string(),
             subtitle: None,
+            shortcut: None,
             plugin_id: None,
             action,
         }
+    }
+
+    fn about(mut self, subtitle: &str) -> Self {
+        self.subtitle = Some(subtitle.to_string());
+        self
+    }
+
+    const fn on(mut self, shortcut: &'static str) -> Self {
+        self.shortcut = Some(shortcut);
+        self
     }
 
     fn matches(&self, needle: &str) -> bool {
@@ -78,55 +90,53 @@ impl From<PluginCommand> for PaletteEntry {
             id: format!("{plugin_id}/{}", command.id),
             title: headline(&command.title),
             subtitle: command.subtitle.as_deref().map(headline),
+            shortcut: None,
             plugin_id: Some(plugin_id),
             action: PaletteAction::Plugin(command.action),
         }
     }
 }
 
-fn builtins() -> [PaletteEntry; 9] {
+#[must_use]
+pub fn builtins() -> [PaletteEntry; 9] {
+    let settings = |section| PaletteAction::Navigate(Route::Settings(section));
     [
         PaletteEntry::builtin(
             "capture-clipboard",
-            "Capture Clipboard",
+            "Capture the clipboard",
             PaletteAction::Window(WindowCommand::Capture),
-        ),
+        )
+        .on("Ctrl+Shift+N"),
         PaletteEntry::builtin(
             "capture-screenshot",
-            "Capture Screenshot",
+            "Capture a region",
             PaletteAction::Window(WindowCommand::CaptureScreenshot),
-        ),
-        PaletteEntry::builtin(
-            "profiles",
-            "Profiles",
-            PaletteAction::Navigate(Route::Settings(SettingsSection::Profiles)),
-        ),
+        )
+        .about("Screenshot")
+        .on("Ctrl+Shift+S"),
         PaletteEntry::builtin(
             "ai-settings",
-            "AI Classifier Settings",
-            PaletteAction::Navigate(Route::Settings(SettingsSection::Classifier)),
-        ),
-        PaletteEntry::builtin(
-            "taxonomy-gardener",
-            "Taxonomy Gardener",
-            PaletteAction::OpenGardener,
-        ),
-        PaletteEntry::builtin(
-            "plugins",
-            "Plugins",
-            PaletteAction::Navigate(Route::Settings(SettingsSection::Plugins)),
-        ),
+            "Auto-tagging",
+            settings(SettingsSection::Classifier),
+        )
+        .about("AI classifier settings")
+        .on("Ctrl+,"),
+        PaletteEntry::builtin("profiles", "Profiles", settings(SettingsSection::Profiles))
+            .about("Switch or edit")
+            .on("Ctrl+Shift+P"),
+        PaletteEntry::builtin("taxonomy-gardener", "Gardener", PaletteAction::OpenGardener)
+            .about("Tidy up tags and collections")
+            .on("Ctrl+Shift+G"),
+        PaletteEntry::builtin("plugins", "Plugins", settings(SettingsSection::Plugins)),
         PaletteEntry::builtin("trash", "Trash", PaletteAction::Navigate(Route::Trash)),
         PaletteEntry::builtin(
             "refresh-vault",
-            "Refresh Vault",
+            "Refresh",
             PaletteAction::Recall(RecallCommand::Refresh),
-        ),
-        PaletteEntry::builtin(
-            "quit",
-            "Quit Mimir",
-            PaletteAction::Window(WindowCommand::Quit),
-        ),
+        )
+        .about("Load the library again"),
+        PaletteEntry::builtin("quit", "Quit", PaletteAction::Window(WindowCommand::Quit))
+            .on("Ctrl+Q"),
     ]
 }
 

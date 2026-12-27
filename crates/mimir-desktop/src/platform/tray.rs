@@ -3,7 +3,7 @@ use rune::{SvgRasterOptions, Tray, TrayError, TrayEvent, TrayIcon, TrayItem, Tra
 use tokio::sync::mpsc;
 
 use super::{APP_ID, APP_NAME};
-use crate::ui::icons::{MARK, MARK_GEM};
+use crate::ui::icons::MARK;
 
 const TOOLTIP: &str = "Mimir — Personal Capture Vault";
 const APP_ICON: &str = include_str!("../../../../packaging/mimir.svg");
@@ -38,8 +38,8 @@ impl TrayCommand {
     const fn label(self) -> &'static str {
         match self {
             Self::Toggle => "Open Mimir",
-            Self::Capture => "Capture Clipboard",
-            Self::CaptureScreenshot => "Capture Screenshot",
+            Self::Capture => "Capture the clipboard",
+            Self::CaptureScreenshot => "Capture a region",
             Self::Quit => "Quit",
         }
     }
@@ -110,8 +110,8 @@ fn menu() -> Vec<TrayItem> {
 fn icon(is_template: bool) -> PlatformResult<TrayIcon> {
     let svg = if is_template {
         format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">{}{}</svg>"#,
-            MARK.body, MARK_GEM.body
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">{}</svg>"#,
+            MARK.body
         )
     } else {
         APP_ICON.into()

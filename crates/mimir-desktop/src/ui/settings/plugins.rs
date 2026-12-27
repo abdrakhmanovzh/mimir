@@ -1,13 +1,15 @@
-use mimir_cli::garden::{CLASSIFIER_PLUGIN, GARDENER_PLUGIN};
-use mimir_cli::plugin_settings::find_plugin;
+use mimir_cli::plugin_settings::{
+    CLASSIFIER_PLUGIN, GARDENER_PLUGIN, classifier_settings, find_plugin, gardener_settings,
+};
 use mimir_cli::vault::config_value;
 use mimir_protocol::{PluginConfigFieldType, PluginInfo, UpdatePluginRequest};
 use rune::{El, TextEdit, Tx, col, row, text};
 use rune_kit::Switch;
 use serde_json::{Map, Value};
 
-use super::classifier::save_bar;
-use super::{page_heading, part, waiting};
+use super::classifier::AiForm;
+use super::gardener::GardenerForm;
+use super::{blurb, field_row, form_heading, heading, part, waiting};
 use crate::plugins::ClientPluginStatus;
 use crate::recall::{Loadable, RecallCommand, Tone};
 use crate::route::{Route, SettingsSection};
@@ -15,8 +17,8 @@ use crate::ui::icons;
 use crate::ui::state::{Looks, Ui};
 use crate::ui::theme;
 use crate::ui::widgets::{
-    Emphasis, banner, boxed, button, icon_button, input, labeled, link, panel, segment, segments,
-    shelf, status, surfaced, toggle_row,
+    Emphasis, actions, banner, boxed, button, group, icon_button, input, link, listed,
+    problem_word, shelf, status,
 };
 
 pub const SAVED_SECRET: &str = "Saved (leave blank to keep)";
@@ -31,6 +33,7 @@ enum Control {
 
 struct ConfigField {
     key: String,
+    name: String,
     field_type: PluginConfigFieldType,
     is_secret: bool,
     original: Option<Value>,
@@ -69,6 +72,7 @@ impl PluginForm {
                 };
                 ConfigField {
                     key: key.clone(),
+                    name: readable(key),
                     field_type: spec.field_type,
                     is_secret: spec.secret,
                     original: original.cloned(),
@@ -100,7 +104,7 @@ impl PluginForm {
                     original: field.original.as_ref(),
                 }
                 .value(&edit.text)
-                .map_err(|expected| format!("{} needs {expected}", field.key))?,
+                .map_err(|expected| format!("{} needs {expected}", field.name))?,
             };
             if let Some(value) = value {
                 config.insert(field.key.clone(), value);
@@ -111,6 +115,28 @@ impl PluginForm {
             config: Some(config),
         })
     }
+}
+
+fn readable(key: &str) -> String {
+    let words: Vec<String> = key
+        .split(['_', '-', '.'])
+        .filter(|word| !word.is_empty())
+        .enumerate()
+        .map(|(index, word)| match word {
+            "ai" | "api" | "id" | "ocr" | "url" => word.to_ascii_uppercase(),
+            _ if index == 0 => {
+                let (first, rest) = word.split_at(word.chars().next().map_or(0, char::len_utf8));
+                first.to_uppercase() + rest
+            }
+            _ => word.to_string(),
+        })
+        .collect();
+    words.join(" ")
+}
+
+fn has_settings(plugin: &PluginInfo) -> bool {
+    !plugin.config_schema.is_empty()
+        || [CLASSIFIER_PLUGIN, GARDENER_PLUGIN].contains(&plugin.id.as_str())
 }
 
 fn initial_text(field_type: PluginConfigFieldType, value: Option<&Value>) -> String {
@@ -181,8 +207,15 @@ impl Ui {
                 } else {
                     "Disabled"
                 };
-                ui.settings.forget_server();
-                ui.ensure_forms();
+                match plugin.id.as_str() {
+                    CLASSIFIER_PLUGIN => {
+                        ui.settings.classifier = Some(AiForm::new(classifier_settings(&plugin)));
+                    }
+                    GARDENER_PLUGIN => {
+                        ui.settings.gardener = Some(GardenerForm::new(gardener_settings(&plugin)));
+                    }
+                    _ => {}
+                }
                 ui.notify(Tone::Success, format!("{change} {}", plugin.name));
             }
             Err(err) => ui.notify(Tone::Error, err.to_string()),
@@ -264,13 +297,28 @@ fn field_of(ui: &mut Ui, index: usize) -> Option<&mut ConfigField> {
     ui.settings.plugin_form.as_mut()?.fields.get_mut(index)
 }
 
+fn forget_secret(ui: &mut Ui, index: usize, forgetting: bool) {
+    if let Some(ConfigField {
+        control: Control::Text { edit, forgets },
+        ..
+    }) = field_of(ui, index)
+        && forgets.is_some()
+    {
+        *forgets = Some(forgetting);
+        if forgetting {
+            edit.clear();
+        }
+    }
+    ui.settings.touch();
+}
+
 fn field_view(l: &Looks, index: usize, field: &ConfigField) -> El {
-    match &field.control {
-        Control::Toggle(on) => toggle_row(
-            l,
+    let key = format!("plugin-field-{index}");
+    let control = match &field.control {
+        Control::Toggle(on) => row().child(
             Switch::new(*on)
-                .key(format!("plugin-field-{index}"))
-                .label(field.key.clone())
+                .key(key)
+                .label(field.name.clone())
                 .hide_label()
                 .on_toggle(move |ui: &mut Ui| {
                     if let Some(ConfigField {
@@ -283,106 +331,60 @@ fn field_view(l: &Looks, index: usize, field: &ConfigField) -> El {
                     ui.settings.touch();
                 })
                 .build(&l.kit),
-            &field.key,
-            if *on { "On" } else { "Off" },
         ),
         Control::Text { edit, forgets } => {
             let hint = match (field.is_secret, forgets) {
-                (true, Some(_)) => SAVED_SECRET,
+                (true, Some(true)) => "Removed when you save",
+                (true, Some(false)) => SAVED_SECRET,
                 (true, None) => "Not set",
                 (false, _) => placeholder(field.field_type),
             };
-            let field_input = boxed(
-                l,
-                input(l, &format!("plugin-field-{index}"), edit, hint)
-                    .on_edit_opt(move |ui: &mut Ui| match field_of(ui, index) {
-                        Some(ConfigField {
-                            control: Control::Text { edit, .. },
-                            ..
-                        }) => Some(edit),
-                        _ => None,
-                    })
-                    .on_input_change(|ui: &mut Ui, _| ui.settings.touch()),
-            );
-            let mut block = col().w_full().gap(8.0).child(field_input);
-            if let Some(forgets) = forgets {
-                let options = [(false, "Keep"), (true, "Clear")].map(|(choice, name)| {
-                    segment(
-                        l,
-                        &format!("plugin-forget-{index}-{name}"),
-                        name,
-                        *forgets == choice,
-                    )
-                    .on_press(move |ui: &mut Ui| {
-                        if let Some(ConfigField {
-                            control: Control::Text { forgets, .. },
-                            ..
-                        }) = field_of(ui, index)
-                        {
-                            *forgets = Some(choice);
-                        }
-                        ui.settings.touch();
-                    })
-                });
-                block = block.child(segments(l, options));
-            }
-            let hint = field.is_secret.then_some("secret");
-            labeled(l, &field.key, hint, block)
+            let field_input = input(l, &key, edit, hint)
+                .label(field.name.clone())
+                .on_edit_opt(move |ui: &mut Ui| match field_of(ui, index) {
+                    Some(ConfigField {
+                        control: Control::Text { edit, .. },
+                        ..
+                    }) => Some(edit),
+                    _ => None,
+                })
+                .on_input_change(move |ui: &mut Ui, _| forget_secret(ui, index, false));
+            boxed(l, field_input).children(forgets.map(|forgets| {
+                let name = if forgets { "Keep" } else { "Remove" };
+                link(l, &format!("plugin-forget-{index}"), name)
+                    .mr(4.0)
+                    .on_press(move |ui: &mut Ui| forget_secret(ui, index, !forgets))
+            }))
         }
-    }
+    };
+    field_row(l, &field.name, None, control)
 }
 
 fn form_view(l: &Looks, form: &PluginForm) -> El {
     let t = &l.theme;
-    let mut page = col().w_full().gap(20.0).child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(
-                icon_button(l, "plugin-back", &icons::BACK, "Back to plugins")
-                    .on_press(|ui: &mut Ui| ui.leave_plugin_form()),
-            )
-            .child(
-                col()
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .gap(2.0)
-                    .child(
-                        text(form.name.clone())
-                            .font(theme::display(20.0))
-                            .color(t.ink),
-                    )
-                    .child(
-                        text(form.plugin_id.clone())
-                            .font(theme::meta())
-                            .color(t.faint),
-                    ),
-            ),
-    );
-    if let Some(problem) = &form.problem {
-        page = page.child(banner(l, t.danger, problem));
-    }
-    if form.fields.is_empty() {
-        page = page.child(
-            text("This plugin has nothing to configure.")
-                .font(theme::ui(14.0, 400.0))
-                .color(t.soft),
-        );
-    }
-    if !form.fields.is_empty() {
-        page = page.child(panel(
-            l,
-            form.fields
-                .iter()
-                .enumerate()
-                .map(|(index, field)| field_view(l, index, field)),
-        ));
-    }
-    page.child(save_bar(
+    let back = icon_button(l, "plugin-back", &icons::BACK, "Back to plugins")
+        .on_press(|ui: &mut Ui| ui.leave_plugin_form());
+    let id = text(form.plugin_id.clone())
+        .font(theme::meta())
+        .color(t.faint)
+        .truncate()
+        .shrink();
+    let page = col().w_full().gap(24.0).child(heading(
+        form_heading(l, back, &form.name).into_iter().chain([id]),
+    ));
+    page.child(group(
+        form.fields
+            .iter()
+            .enumerate()
+            .map(|(index, field)| field_view(l, index, field)),
+    ))
+}
+
+pub fn footer(ui: &Ui, l: &Looks) -> Option<El> {
+    let form = ui.settings.plugin_form.as_ref()?;
+    Some(actions(
         l,
-        form.is_saving,
+        problem_word(l, form.is_saving, form.problem.as_ref()),
         [
             button(l, "plugin-cancel", "Cancel", Emphasis::Ghost)
                 .on_press(|ui: &mut Ui| ui.leave_plugin_form()),
@@ -392,49 +394,46 @@ fn form_view(l: &Looks, form: &PluginForm) -> El {
     ))
 }
 
-fn facts(l: &Looks, hooks: &[String], permissions: &[String]) -> Option<El> {
-    let t = &l.theme;
-    if hooks.is_empty() && permissions.is_empty() {
-        return None;
+fn access(permission: &str) -> &str {
+    match permission {
+        "items.read" => "reads your items",
+        "items.write" => "changes your items",
+        "items.enrich" => "adds details to items",
+        "blobs.read" => "opens saved files",
+        "blobs.write" => "saves files",
+        "network" => "uses the internet",
+        "network.local" => "uses your local network",
+        "ui.commands" => "adds commands",
+        "ui.preview" => "adds to item pages",
+        "auth.provide" => "handles sign-in",
+        "env.read" => "reads environment variables",
+        "kv" => "keeps its own data",
+        other => other,
     }
-    let fact = |name: &str, values: &[String]| {
-        row()
-            .gap(6.0)
-            .items_baseline()
-            .child(
-                text(name.to_string())
-                    .font(theme::ui(12.5, 550.0))
-                    .color(t.soft),
-            )
-            .child(
-                text(values.join(", "))
-                    .font(theme::ui(12.5, 400.0))
-                    .color(t.faint)
-                    .wrap()
-                    .shrink(),
-            )
-    };
-    let mut line = col().w_full().gap(3.0);
-    if !hooks.is_empty() {
-        line = line.child(fact("Runs on", hooks));
-    }
-    if !permissions.is_empty() {
-        line = line.child(fact("May use", permissions));
-    }
-    Some(line)
 }
 
-fn plugin_row(
-    l: &Looks,
-    name: &str,
-    (id, version): (&str, &str),
-    facts: Option<El>,
-    controls: El,
-) -> El {
+fn facts(l: &Looks, permissions: &[String]) -> Option<El> {
+    let mut words: Vec<&str> = permissions.iter().map(|name| access(name)).collect();
+    words.dedup();
+    let mut sentence = words.join(", ");
+    let first = sentence.get_mut(..1)?;
+    first.make_ascii_uppercase();
+    Some(
+        text(sentence)
+            .font(theme::ui(13.0, 400.0))
+            .color(l.theme.faint)
+            .wrap_anywhere(),
+    )
+}
+
+fn details(id: &str, version: &str, hooks: &[String]) -> String {
+    let hooks = hooks.join(", ");
+    format!("{id} {version}  {hooks}")
+}
+
+fn plugin_row(l: &Looks, name: &str, details: String, facts: Option<El>, controls: El) -> El {
     let t = &l.theme;
-    surfaced(row(), &t.card)
-        .w_full()
-        .px(18.0)
+    listed(l, row())
         .py(16.0)
         .gap(16.0)
         .center_y()
@@ -445,28 +444,11 @@ fn plugin_row(
                 .min_w(0.0)
                 .gap(6.0)
                 .child(
-                    row()
-                        .gap(12.0)
-                        .items_baseline()
-                        .child(
-                            text(name.to_string())
-                                .font(theme::title(14.5))
-                                .color(t.ink)
-                                .truncate()
-                                .shrink(),
-                        )
-                        .child(
-                            text(id.to_string())
-                                .font(theme::meta())
-                                .color(t.faint)
-                                .truncate()
-                                .shrink_by(2.0),
-                        )
-                        .child(
-                            text(format!("version {version}"))
-                                .font(theme::meta())
-                                .color(t.faint),
-                        ),
+                    text(name.to_string())
+                        .font(theme::title(14.5))
+                        .color(t.ink)
+                        .truncate()
+                        .help(details),
                 )
                 .children(facts),
         )
@@ -480,10 +462,10 @@ fn server_plugin(l: &Looks, plugin: &PluginInfo) -> El {
     let controls = row()
         .gap(10.0)
         .center_y()
-        .child(
+        .children(has_settings(plugin).then(|| {
             link(l, &format!("plugin-configure-{id}"), "Configure")
-                .on_press(move |ui: &mut Ui, tx: &mut Tx| ui.configure_plugin(&id, tx)),
-        )
+                .on_press(move |ui: &mut Ui, tx: &mut Tx| ui.configure_plugin(&id, tx))
+        }))
         .child(
             Switch::new(plugin.enabled)
                 .key(format!("plugin-enabled-{toggled}"))
@@ -495,8 +477,8 @@ fn server_plugin(l: &Looks, plugin: &PluginInfo) -> El {
     plugin_row(
         l,
         &plugin.name,
-        (&plugin.id, &plugin.version),
-        facts(l, &plugin.hooks, &plugin.permissions),
+        details(&plugin.id, &plugin.version, &plugin.hooks),
+        facts(l, &plugin.permissions),
         controls,
     )
     .key(format!("plugin-{}", plugin.id))
@@ -509,7 +491,7 @@ fn client_plugin(l: &Looks, plugin: &ClientPluginStatus) -> El {
         (None, true) => ("Running", t.success),
         (None, false) => ("Off", t.faint),
     };
-    let mut facts = facts(l, &plugin.hooks, &plugin.permissions);
+    let mut facts = facts(l, &plugin.permissions);
     if let Some(error) = &plugin.error {
         facts = Some(
             col()
@@ -522,7 +504,7 @@ fn client_plugin(l: &Looks, plugin: &ClientPluginStatus) -> El {
     plugin_row(
         l,
         &plugin.name,
-        (&plugin.id, &plugin.version),
+        details(&plugin.id, &plugin.version, &plugin.hooks),
         facts,
         status(l, state, color),
     )
@@ -554,7 +536,7 @@ fn list(ui: &Ui, l: &Looks) -> El {
     col()
         .w_full()
         .gap(24.0)
-        .child(page_heading(l, SettingsSection::Plugins))
+        .child(heading([blurb(l, SettingsSection::Plugins)]))
         .child(part(
             l,
             "On the server",

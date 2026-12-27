@@ -1,3 +1,4 @@
+use mimir_cli::garden::counted;
 use mimir_cli::presentation::{self, single_line};
 use mimir_protocol::ItemSummary;
 use rune::{El, SurfaceFit, col, row, spacer, text};
@@ -5,10 +6,10 @@ use rune::{El, SurfaceFit, col, row, spacer, text};
 use super::icons::{self, kind_name};
 use super::state::{Looks, Ui};
 use super::theme::{
-    self, COMPACT_HEIGHT, GUTTER, PAGE_WIDTH, SECTION_GAP, THUMB_INSET, THUMB_RADIUS, THUMB_SIZE,
+    self, COMPACT_HEIGHT, PAGE_START, PAGE_WIDTH, THUMB_INSET, THUMB_RADIUS, THUMB_SIZE, TOP_BAR,
 };
 use super::widgets::{
-    Emphasis, banner, button, empty, glyph, link, scroller, shelf, spinner, surfaced,
+    Emphasis, LINK_INSET, banner, button, glyph, link, listed, message, scroller, shelf, spinner,
 };
 use crate::recall::{Loadable, RecallCommand};
 
@@ -18,7 +19,7 @@ fn thumbnail(ui: &Ui, l: &Looks, item: &ItemSummary) -> El {
         .size(THUMB_SIZE, THUMB_SIZE)
         .center()
         .radius(THUMB_RADIUS)
-        .fill(t.sunken)
+        .fill(t.stage)
         .clip_rounded(THUMB_RADIUS);
     match ui.images.thumbnail(item) {
         Some(image) if image.error().is_none() => {
@@ -33,11 +34,10 @@ fn item_row(ui: &Ui, l: &Looks, item: &ItemSummary) -> El {
     let is_doomed = ui.recall.trash.pending_purge.as_deref() == Some(item.id.as_str());
     let (restored, purged) = (item.id.clone(), item.id.clone());
     let source = presentation::domain(item).unwrap_or_else(|| kind_name(&item.resolved_kind));
-    let mut line = surfaced(row(), &t.card)
+    let mut controls = row().gap(4.0).center_y();
+    let line = listed(l, row())
         .key(format!("trash-{}", item.id))
-        .w_full()
-        .padding(THUMB_INSET)
-        .pr(18.0)
+        .py(THUMB_INSET)
         .gap(14.0)
         .center_y()
         .child(thumbnail(ui, l, item))
@@ -56,13 +56,7 @@ fn item_row(ui: &Ui, l: &Looks, item: &ItemSummary) -> El {
                 .child(text(source).font(theme::meta()).color(t.faint).truncate()),
         );
     if is_doomed {
-        line = line
-            .child(
-                text("Delete forever?")
-                    .font(theme::ui(12.5, 500.0))
-                    .color(t.soft)
-                    .pr(4.0),
-            )
+        controls = controls
             .child(
                 button(
                     l,
@@ -84,25 +78,32 @@ fn item_row(ui: &Ui, l: &Looks, item: &ItemSummary) -> El {
                 .on_press(move |ui: &mut Ui| ui.send(RecallCommand::Purge(purged.clone()))),
             );
     } else {
-        line = line
+        controls = controls
             .child(
                 link(l, &format!("restore-{}", item.id), "Restore")
                     .on_press(move |ui: &mut Ui| ui.send(RecallCommand::Restore(restored.clone()))),
             )
             .child(
                 link(l, &format!("purge-{}", item.id), "Delete")
+                    .mr(-LINK_INSET)
                     .on_press(move |ui: &mut Ui| ui.send(RecallCommand::Purge(purged.clone()))),
             );
     }
-    line
+    line.child(controls)
 }
 
 #[must_use]
 pub fn view(ui: &Ui, l: &Looks) -> El {
     let t = &l.theme;
     let trash = &ui.recall.trash;
-    let count = trash.items.ready().map_or(0, |items| items.len());
-    let noun = if count == 1 { "item" } else { "items" };
+    let count = trash.items.ready().map(|items| items.len());
+    if count == Some(0) {
+        return col().w_full().grow(1.0).center().pb(TOP_BAR).child(message(
+            l,
+            "Trash is empty",
+            Some("Deleted items wait here until you empty the trash."),
+        ));
+    }
     let mut heading = row().w_full().gap(10.0).center_y().child(
         col()
             .grow(1.0)
@@ -113,21 +114,21 @@ pub fn view(ui: &Ui, l: &Looks) -> El {
                 row()
                     .gap(12.0)
                     .items_baseline()
-                    .child(text("Trash").font(theme::display(28.0)).color(t.ink))
-                    .child(
-                        text(format!("{count} {noun}"))
+                    .child(text("Trash").font(theme::display(22.0)).color(t.ink))
+                    .children(count.map(|count| {
+                        text(counted(count, "item"))
                             .font(theme::ui(14.0, 400.0))
-                            .color(t.faint),
-                    ),
+                            .color(t.faint)
+                    })),
             )
             .child(
                 text("Restore anything you still need. Emptying the trash deletes for good.")
-                    .font(theme::note(14.5))
+                    .font(theme::note(14.0))
                     .color(t.soft)
-                    .wrap(),
+                    .wrap_anywhere(),
             ),
     );
-    if count > 0 {
+    if let Some(count) = count {
         heading = if trash.pending_empty {
             heading
                 .child(
@@ -156,14 +157,6 @@ pub fn view(ui: &Ui, l: &Looks) -> El {
             page = page.child(row().w_full().py(30.0).center().child(spinner(l, 16.0)));
         }
         Loadable::Failed(problem) => page = page.child(banner(l, t.danger, problem)),
-        Loadable::Ready(items) if items.is_empty() => {
-            page = page.child(empty(
-                l,
-                &icons::TRASH,
-                "Trash is empty",
-                "Deleted items wait here until you empty the trash.",
-            ));
-        }
         Loadable::Ready(items) => {
             page = page.child(shelf(items.iter().map(|item| item_row(ui, l, item))));
         }
@@ -173,10 +166,11 @@ pub fn view(ui: &Ui, l: &Looks) -> El {
         "trash-scroll",
         col()
             .w_full()
-            .px(GUTTER)
-            .pt(SECTION_GAP)
-            .pb(72.0)
             .items_center()
+            .pl(PAGE_START)
+            .pr(PAGE_START)
+            .pt(PAGE_START - 8.0)
+            .pb(72.0)
             .child(page)
             .child(spacer()),
     ))

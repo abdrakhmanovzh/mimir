@@ -1,11 +1,12 @@
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use mimir_cli::edit::{self, Details};
 use mimir_cli::profile::ProfileSummary;
-use mimir_protocol::{ItemDetail, ItemSummary, UpdateItemRequest};
+use mimir_protocol::{ItemSummary, UpdateItemRequest};
 use rune::{AppHandle, Image, ImageCache, TextEdit, Tx, Waker};
 use rune_kit::Kit;
 use tokio::runtime::Handle;
@@ -14,6 +15,7 @@ use tokio::sync::watch;
 use super::capture::CaptureForm;
 use super::settings::Settings;
 use super::theme::{Appearance, Theme};
+use super::wall::Browsing;
 use crate::palette::{PaletteHandle, PaletteState};
 use crate::picture::Picture;
 use crate::plugins::ClientPluginStatus;
@@ -47,6 +49,8 @@ impl Live {
     }
 }
 
+const SLOW_SEARCH: std::time::Duration = std::time::Duration::from_millis(600);
+
 pub struct Looks {
     pub theme: Theme,
     pub kit: Kit,
@@ -61,20 +65,34 @@ impl Looks {
     }
 }
 
+const DARK_BRANCH: &[u8] = include_bytes!("../../assets/branch-dark.png");
+const LIGHT_BRANCH: &[u8] = include_bytes!("../../assets/branch-light.png");
+const KEPT_THUMBNAILS: usize = 160;
+
 type Loaded = (Arc<Picture>, Image);
+
+struct Thumbnail {
+    loaded: Loaded,
+    used: u64,
+}
 
 #[derive(Default)]
 pub struct Images {
     cache: Option<ImageCache>,
-    thumbs: HashMap<String, Loaded>,
+    pictures: Arc<HashMap<String, Arc<Picture>>>,
+    thumbs: RefCell<HashMap<String, Thumbnail>>,
+    uses: Cell<u64>,
     preview: Option<Loaded>,
     draft: Option<Loaded>,
+    branches: Option<[Image; 2]>,
 }
 
 impl Images {
     pub fn attach(&mut self, waker: Waker) {
         if self.cache.is_none() {
-            self.cache = Some(ImageCache::new(waker));
+            let cache = ImageCache::new(waker);
+            self.branches = Some([DARK_BRANCH, LIGHT_BRANCH].map(|bytes| cache.load(bytes)));
+            self.cache = Some(cache);
         }
     }
 
@@ -90,15 +108,7 @@ impl Images {
     }
 
     pub fn sync(&mut self, state: &RecallState) {
-        let mut thumbs = std::mem::take(&mut self.thumbs);
-        thumbs.retain(|blob_id, _| state.thumbnails.contains_key(blob_id));
-        for (blob_id, picture) in state.thumbnails.iter() {
-            let current = thumbs.remove(blob_id);
-            if let Some(loaded) = self.load(current, Some(picture)) {
-                thumbs.insert(blob_id.clone(), loaded);
-            }
-        }
-        self.thumbs = thumbs;
+        self.pictures = Arc::clone(&state.thumbnails);
         let current = self.preview.take();
         self.preview = self.load(current, state.preview.ready());
     }
@@ -109,12 +119,17 @@ impl Images {
     }
 
     pub fn wait(&self) {
-        let loaded = self
-            .thumbs
+        for blob_id in self.pictures.keys() {
+            self.loaded_thumbnail(blob_id);
+        }
+        let thumbs = self.thumbs.borrow();
+        let loaded = thumbs
             .values()
+            .map(|thumb| &thumb.loaded)
             .chain(self.preview.iter())
             .chain(self.draft.iter());
-        for (_, image) in loaded {
+        let images = loaded.map(|(_, image)| image);
+        for image in images.chain(self.branches.iter().flatten()) {
             if let Err(err) = image.wait() {
                 tracing::debug!(error = ?err, "image failed to decode");
             }
@@ -122,9 +137,35 @@ impl Images {
     }
 
     #[must_use]
-    pub fn thumbnail(&self, item: &ItemSummary) -> Option<&Image> {
-        let blob_id = item.preview_blob_id.as_ref()?;
-        self.thumbs.get(blob_id).map(|(_, image)| image)
+    pub fn thumbnail(&self, item: &ItemSummary) -> Option<Image> {
+        self.loaded_thumbnail(item.preview_blob_id.as_ref()?)
+    }
+
+    fn loaded_thumbnail(&self, blob_id: &str) -> Option<Image> {
+        let picture = self.pictures.get(blob_id)?;
+        let used = self.uses.get() + 1;
+        self.uses.set(used);
+        let mut thumbs = self.thumbs.borrow_mut();
+        let current = thumbs.remove(blob_id).map(|thumb| thumb.loaded);
+        if thumbs.len() >= KEPT_THUMBNAILS
+            && let Some(oldest) = thumbs
+                .iter()
+                .min_by_key(|(_, thumb)| thumb.used)
+                .map(|(id, _)| id.clone())
+        {
+            thumbs.remove(&oldest);
+        }
+        let loaded = self.load(current, Some(picture))?;
+        let image = loaded.1.clone();
+        thumbs.insert(blob_id.to_string(), Thumbnail { loaded, used });
+        Some(image)
+    }
+
+    #[must_use]
+    pub fn branch(&self, is_dark: bool) -> Option<&Image> {
+        self.branches
+            .as_ref()
+            .map(|[dark, light]| if is_dark { dark } else { light })
     }
 
     #[must_use]
@@ -140,8 +181,9 @@ impl Images {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Menu {
-    Tags,
-    Collections,
+    Filters,
+    App,
+    Item,
 }
 
 pub type ItemUpdate = (String, UpdateItemRequest);
@@ -153,6 +195,7 @@ pub struct Reading {
     pub title: TextEdit,
     pub note: TextEdit,
     pub tag: TextEdit,
+    pub is_adding_note: bool,
 }
 
 impl Reading {
@@ -161,12 +204,9 @@ impl Reading {
         self.item.as_ref().map(|item| item.id.as_str())
     }
 
-    pub fn show(&mut self, detail: Option<&ItemDetail>) {
-        let Some(detail) = detail else {
-            return;
-        };
-        let is_same = self.item_id() == Some(detail.summary.id.as_str());
-        let shown = Details::from(&detail.summary);
+    pub fn show(&mut self, item: &ItemSummary) {
+        let is_same = self.item_id() == Some(item.id.as_str());
+        let shown = Details::from(item);
         let is_clean = self.title.text == self.base.title && self.note.text == self.base.note;
         if !is_same || is_clean {
             self.title.replace_text(shown.title.clone());
@@ -175,8 +215,9 @@ impl Reading {
         }
         if !is_same {
             self.tag.clear();
+            self.is_adding_note = false;
         }
-        self.item = Some(detail.summary.clone());
+        self.item = Some(item.clone());
     }
 
     pub fn forget(&mut self) {
@@ -223,7 +264,7 @@ pub struct Ui {
     pub client_plugins: Vec<ClientPluginStatus>,
     pub route: Route,
     pub search: TextEdit,
-    pub sheet_open: bool,
+    pub focus_open: bool,
     pub lightbox: Option<bool>,
     pub reading: Reading,
     pub capture: Option<CaptureForm>,
@@ -235,10 +276,14 @@ pub struct Ui {
     pub dark: Looks,
     pub light: Looks,
     pub is_dropping: bool,
+    pub is_search_slow: bool,
+    pub search_wait: u64,
+
     pub menu: Option<Menu>,
     pub serial: u64,
-    pub window_width: AtomicU32,
-    pub nav_y: Option<f32>,
+    pub window: Cell<(f32, f32)>,
+    pub browsing: RefCell<Browsing>,
+    pub opened: Option<String>,
 }
 
 impl Ui {
@@ -257,7 +302,7 @@ impl Ui {
             client_plugins,
             route: Route::Browse,
             search: TextEdit::new(""),
-            sheet_open: false,
+            focus_open: false,
             lightbox: None,
             reading: Reading::default(),
             capture: None,
@@ -269,16 +314,15 @@ impl Ui {
             dark: Looks::new(&Theme::dark()),
             light: Looks::new(&Theme::light()),
             is_dropping: false,
+            is_search_slow: false,
+            search_wait: 0,
+
             menu: None,
             serial: 0,
-            window_width: AtomicU32::new(1280.0_f32.to_bits()),
-            nav_y: None,
+            window: Cell::new((1280.0, 820.0)),
+            browsing: RefCell::default(),
+            opened: None,
         }
-    }
-
-    #[must_use]
-    pub fn wall_width(&self) -> f32 {
-        f32::from_bits(self.window_width.load(Ordering::Relaxed))
     }
 
     #[must_use]
@@ -299,6 +343,23 @@ impl Ui {
     pub fn request(&self, command: WindowCommand) {
         if let Some(live) = &self.live {
             live.requests.send(command);
+        }
+    }
+
+    pub fn watch_search(&mut self) {
+        self.serial += 1;
+        self.search_wait = self.serial;
+        self.is_search_slow = false;
+        let id = self.serial;
+        if let Some(live) = &self.live {
+            live.then(
+                async { tokio::time::sleep(SLOW_SEARCH).await },
+                move |ui, (), _| {
+                    if ui.search_wait == id {
+                        ui.is_search_slow = true;
+                    }
+                },
+            );
         }
     }
 
@@ -352,7 +413,9 @@ impl Ui {
             }
             if !ui.is_saving() {
                 let detail = ui.recall.selected_detail().cloned();
-                ui.reading.show(detail.as_deref());
+                if let Some(detail) = detail {
+                    ui.reading.show(&detail.summary);
+                }
             }
         });
     }

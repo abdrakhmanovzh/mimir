@@ -1,19 +1,18 @@
 use mimir_cli::profile::ProfileSummary;
 use mimir_cli::profile::draft::{AuthKind, ProfileDraft, ProfileKind};
 use mimir_platform::ProfileConfig;
-use rune::{El, TextEdit, Tx, col, row, spacer, text};
+use rune::{El, TextEdit, Tx, col, row, text};
 
-use super::classifier::save_bar;
-use super::page_heading;
+use super::{blurb, field_row, form_heading, heading};
 use crate::recall::Tone;
 use crate::route::SettingsSection;
 use crate::services::{SaveOutcome, SwitchOutcome};
 use crate::ui::icons;
 use crate::ui::state::{Looks, Ui};
-use crate::ui::theme::{self, COMPACT_HEIGHT, THUMB_INSET, THUMB_RADIUS, THUMB_SIZE};
+use crate::ui::theme::{self, COMPACT_HEIGHT, THUMB_INSET};
 use crate::ui::widgets::{
-    Emphasis, banner, button, icon_button, labeled, link, mark, panel, segment, segments, shelf,
-    spinner, status, surfaced, text_field,
+    Emphasis, LINK_INSET, Word, actions, button, group, icon_button, link, listed, segment,
+    segments, shelf, spinner, status, text_field,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -289,7 +288,7 @@ const fn form_of(ui: &mut Ui) -> Option<&mut ProfileForm> {
     ui.settings.profile_form.as_mut()
 }
 
-fn profile_details(l: &Looks, profile: &ProfileSummary) -> El {
+fn profile_details(l: &Looks, profile: &ProfileSummary, is_doomed: bool) -> El {
     let t = &l.theme;
     let mut title = row().gap(10.0).items_baseline().child(
         text(profile.name.clone())
@@ -307,122 +306,114 @@ fn profile_details(l: &Looks, profile: &ProfileSummary) -> El {
         .font(theme::meta())
         .color(t.soft),
     );
-    col()
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .gap(1.0)
-        .child(title)
+    let details = col().grow(1.0).shrink().min_w(0.0).gap(1.0).child(title);
+    if is_doomed {
+        return details.child(
+            text("Removes only this profile. Its server and data are not touched.")
+                .font(theme::meta())
+                .color(t.danger)
+                .truncate(),
+        );
+    }
+    details.child(
+        row()
+            .w_full()
+            .gap(14.0)
+            .child(
+                text(profile.url.clone())
+                    .font(theme::meta())
+                    .color(t.faint)
+                    .truncate()
+                    .shrink(),
+            )
+            .child(
+                text(profile.auth.clone())
+                    .font(theme::meta())
+                    .color(t.faint)
+                    .truncate()
+                    .shrink_by(2.0),
+            ),
+    )
+}
+
+fn doomed_controls(l: &Looks, name: &str) -> El {
+    let target = name.to_string();
+    row()
+        .gap(4.0)
+        .center_y()
         .child(
-            row()
-                .w_full()
-                .gap(14.0)
-                .child(
-                    text(profile.url.clone())
-                        .font(theme::meta())
-                        .color(t.faint)
-                        .truncate()
-                        .shrink(),
-                )
-                .child(
-                    text(profile.auth.clone())
-                        .font(theme::meta())
-                        .color(t.faint)
-                        .truncate()
-                        .shrink_by(2.0),
-                ),
+            button(
+                l,
+                &format!("profile-keep-{name}"),
+                "Cancel",
+                Emphasis::Ghost,
+            )
+            .h(COMPACT_HEIGHT)
+            .on_press(|ui: &mut Ui| ui.settings.profile_delete = None),
+        )
+        .child(
+            button(
+                l,
+                &format!("profile-delete-{name}"),
+                "Delete profile",
+                Emphasis::Danger,
+            )
+            .h(COMPACT_HEIGHT)
+            .on_press(move |ui: &mut Ui| ui.delete_profile(target.clone())),
+        )
+}
+
+fn profile_controls(l: &Looks, name: &str, is_active: bool, is_switching: bool) -> El {
+    let (used, edited, deleted) = (name.to_string(), name.to_string(), name.to_string());
+    let state = if is_switching {
+        spinner(l, 13.0).mr(LINK_INSET)
+    } else if is_active {
+        status(l, "In use", l.theme.success).mr(LINK_INSET)
+    } else {
+        link(l, &format!("profile-use-{name}"), "Use")
+            .on_press(move |ui: &mut Ui| ui.switch_profile(used.clone()))
+    };
+    row()
+        .gap(4.0)
+        .center_y()
+        .child(state)
+        .child(
+            link(l, &format!("profile-edit-{name}"), "Edit")
+                .on_press(move |ui: &mut Ui, tx: &mut Tx| ui.edit_profile(&edited, tx)),
+        )
+        .child(
+            link(l, &format!("profile-delete-{name}"), "Delete")
+                .mr(-LINK_INSET)
+                .on_press(move |ui: &mut Ui| ui.delete_profile(deleted.clone())),
         )
 }
 
 fn profile_row(ui: &Ui, l: &Looks, profile: &ProfileSummary) -> El {
-    let t = &l.theme;
     let name = profile.name.clone();
     let is_active = profile.name == ui.recall.profile;
     let is_switching = ui.switching_to.as_ref() == Some(&profile.name);
     let is_doomed = ui.settings.profile_delete.as_ref() == Some(&profile.name);
-    let details = profile_details(l, profile);
-    let mut actions = row().gap(4.0).center_y();
-    if is_switching {
-        actions = actions.child(spinner(l, 13.0).mr(8.0));
-    } else if is_active {
-        actions = actions.child(status(l, "In use", t.success).mr(10.0));
+    let details = profile_details(l, profile, is_doomed);
+    let controls = if is_doomed {
+        doomed_controls(l, &name)
     } else {
-        let target = name.clone();
-        actions = actions.child(
-            link(l, &format!("profile-use-{name}"), "Use")
-                .on_press(move |ui: &mut Ui| ui.switch_profile(target.clone())),
-        );
-    }
-    let target = name.clone();
-    actions = actions.child(
-        link(l, &format!("profile-edit-{name}"), "Edit")
-            .on_press(move |ui: &mut Ui, tx: &mut Tx| ui.edit_profile(&target, tx)),
-    );
-    let target = name.clone();
-    actions = actions.child(if is_doomed {
-        button(
-            l,
-            &format!("profile-delete-{name}"),
-            "Delete for good",
-            Emphasis::Danger,
-        )
-        .h(COMPACT_HEIGHT)
-        .on_press(move |ui: &mut Ui| ui.delete_profile(target.clone()))
-    } else {
-        icon_button(
-            l,
-            &format!("profile-delete-{name}"),
-            &icons::TRASH,
-            "Delete",
-        )
-        .on_press(move |ui: &mut Ui| ui.delete_profile(target.clone()))
-    });
-    surfaced(row(), &t.card)
+        profile_controls(l, &name, is_active, is_switching)
+    };
+    listed(l, row())
         .key(format!("profile-{name}"))
-        .w_full()
-        .padding(THUMB_INSET)
-        .pr(15.0)
+        .py(THUMB_INSET)
         .gap(14.0)
         .center_y()
-        .child(
-            row()
-                .size(THUMB_SIZE, THUMB_SIZE)
-                .center()
-                .radius(THUMB_RADIUS)
-                .fill(t.sunken)
-                .child(if is_active {
-                    mark(t.ink, t.accent, 22.0)
-                } else {
-                    mark(t.faint, t.faint, 22.0)
-                }),
-        )
         .child(details)
-        .child(actions)
+        .child(controls)
 }
 
 fn list(ui: &Ui, l: &Looks) -> El {
-    let mut page = col().w_full().gap(20.0).child(
-        row()
-            .w_full()
-            .gap(16.0)
-            .center_y()
-            .child(
-                page_heading(l, SettingsSection::Profiles)
-                    .grow(1.0)
-                    .shrink(),
-            )
-            .child(
-                button(l, "profile-add", "Add profile", Emphasis::Quiet)
-                    .on_press(|ui: &mut Ui, tx: &mut Tx| ui.add_profile(tx)),
-            ),
-    );
-    if ui.settings.profile_delete.is_some() {
-        page = page.child(banner(
-            l,
-            l.theme.danger,
-            "Press delete again to remove the profile. Its server and data are not touched.",
-        ));
-    }
+    let page = col().w_full().gap(24.0).child(heading([
+        blurb(l, SettingsSection::Profiles),
+        button(l, "profile-add", "Add profile", Emphasis::Quiet)
+            .on_press(|ui: &mut Ui, tx: &mut Tx| ui.add_profile(tx)),
+    ]));
     page.child(shelf(
         ui.profiles
             .iter()
@@ -431,21 +422,25 @@ fn list(ui: &Ui, l: &Looks) -> El {
 }
 
 fn local_fields(l: &Looks, form: &ProfileForm, page: El) -> El {
-    page.child(labeled(
+    page.child(field_row(
         l,
         "Bind address",
         Some("blank uses the default"),
-        text_field(l, "profile-bind", &form.bind, "127.0.0.1:7420", |ui| {
-            form_of(ui).map(|form| &mut form.bind)
-        }),
+        text_field(
+            l,
+            ("profile-bind", "Bind address"),
+            &form.bind,
+            "127.0.0.1:7420",
+            |ui| form_of(ui).map(|form| &mut form.bind),
+        ),
     ))
-    .child(labeled(
+    .child(field_row(
         l,
         "Data directory",
         Some("blank uses the default"),
         text_field(
             l,
-            "profile-data-dir",
+            ("profile-data-dir", "Data directory"),
             &form.data_dir,
             "/home/you/.local/share/mimir",
             |ui| form_of(ui).map(|form| &mut form.data_dir),
@@ -462,23 +457,27 @@ fn auth_fields(l: &Looks, form: &ProfileForm, mut page: El) -> El {
             } else {
                 "Paste the access token"
             };
-            page = page.child(labeled(
+            page = page.child(field_row(
                 l,
                 "Access token",
                 None,
-                text_field(l, "profile-token", &form.token, hint, |ui| {
-                    form_of(ui).map(|form| &mut form.token)
-                }),
+                text_field(
+                    l,
+                    ("profile-token", "Access token"),
+                    &form.token,
+                    hint,
+                    |ui| form_of(ui).map(|form| &mut form.token),
+                ),
             ));
         }
         AuthKind::TokenEnv => {
-            page = page.child(labeled(
+            page = page.child(field_row(
                 l,
                 "Environment variable",
                 Some("holds the token"),
                 text_field(
                     l,
-                    "profile-token-env",
+                    ("profile-token-env", "Environment variable"),
                     &form.token_env,
                     "MIMIR_TOKEN",
                     |ui| form_of(ui).map(|form| &mut form.token_env),
@@ -487,25 +486,25 @@ fn auth_fields(l: &Looks, form: &ProfileForm, mut page: El) -> El {
         }
         AuthKind::HeaderEnv => {
             page = page
-                .child(labeled(
+                .child(field_row(
                     l,
                     "Header name",
                     None,
                     text_field(
                         l,
-                        "profile-header-name",
+                        ("profile-header-name", "Header name"),
                         &form.header_name,
                         "X-Api-Key",
                         |ui| form_of(ui).map(|form| &mut form.header_name),
                     ),
                 ))
-                .child(labeled(
+                .child(field_row(
                     l,
                     "Environment variable",
                     Some("holds the header value"),
                     text_field(
                         l,
-                        "profile-header-env",
+                        ("profile-header-env", "Environment variable"),
                         &form.header_env,
                         "MIMIR_HEADER",
                         |ui| form_of(ui).map(|form| &mut form.header_env),
@@ -517,13 +516,13 @@ fn auth_fields(l: &Looks, form: &ProfileForm, mut page: El) -> El {
 }
 
 fn remote_fields(l: &Looks, form: &ProfileForm, mut page: El) -> El {
-    page = page.child(labeled(
+    page = page.child(field_row(
         l,
         "Server URL",
         None,
         text_field(
             l,
-            "profile-url",
+            ("profile-url", "Server URL"),
             &form.url,
             "https://mimir.example.com",
             |ui| form_of(ui).map(|form| &mut form.url),
@@ -545,47 +544,31 @@ fn remote_fields(l: &Looks, form: &ProfileForm, mut page: El) -> El {
             },
         )
     });
-    page = page.child(labeled(l, "Sign-in", None, segments(l, auths)));
+    page = page.child(field_row(l, "Sign-in", None, segments(l, "Sign-in", auths)));
     auth_fields(l, form, page)
 }
 
 fn form_view(l: &Looks, form: &ProfileForm) -> El {
-    let t = &l.theme;
     let title = form
         .original_name()
         .map_or_else(|| "New profile".to_string(), |name| format!("Edit {name}"));
-    let mut page = col().w_full().gap(20.0).child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(
-                icon_button(l, "profile-back", &icons::BACK, "Back to profiles")
-                    .on_press(|ui: &mut Ui| ui.leave_profile_form()),
-            )
-            .child(text(title).font(theme::display(20.0)).color(t.ink)),
-    );
-    match &form.check {
-        Check::Idle => {}
-        Check::Running => {
-            page = page.child(
-                row().gap(9.0).center_y().child(spinner(l, 14.0)).child(
-                    text("Testing the connection…")
-                        .font(theme::ui(13.0, 400.0))
-                        .color(t.soft),
-                ),
-            );
-        }
-        Check::Passed(message) => page = page.child(banner(l, t.success, message)),
-        Check::Failed(message) => page = page.child(banner(l, t.danger, message)),
-    }
-    let mut fields = panel(l, []).child(labeled(
+    let back = icon_button(l, "profile-back", &icons::BACK, "Back to profiles")
+        .on_press(|ui: &mut Ui| ui.leave_profile_form());
+    let page = col()
+        .w_full()
+        .gap(24.0)
+        .child(heading(form_heading(l, back, &title)));
+    let mut fields = group([]).child(field_row(
         l,
         "Name",
         None,
-        text_field(l, "profile-name", &form.name, "home, work, studio", |ui| {
-            form_of(ui).map(|form| &mut form.name)
-        }),
+        text_field(
+            l,
+            ("profile-name", "Name"),
+            &form.name,
+            "home, work, studio",
+            |ui| form_of(ui).map(|form| &mut form.name),
+        ),
     ));
     let kinds = [
         (ProfileKind::Remote, "Remote server"),
@@ -601,25 +584,36 @@ fn form_view(l: &Looks, form: &ProfileForm) -> El {
             },
         )
     });
-    fields = fields.child(labeled(l, "Kind", None, segments(l, kinds)));
+    fields = fields.child(field_row(l, "Kind", None, segments(l, "Kind", kinds)));
     fields = match form.kind {
         ProfileKind::Local => local_fields(l, form, fields),
         ProfileKind::Remote => remote_fields(l, form, fields),
     };
     page.child(fields)
-        .child(save_bar(
-            l,
-            form.is_saving,
-            [
-                button(l, "profile-cancel", "Cancel", Emphasis::Ghost)
-                    .on_press(|ui: &mut Ui| ui.leave_profile_form()),
-                button(l, "profile-test", "Test connection", Emphasis::Quiet)
-                    .on_press(|ui: &mut Ui| ui.test_profile()),
-                button(l, "profile-save", "Save", Emphasis::Primary)
-                    .on_press(|ui: &mut Ui| ui.save_profile()),
-            ],
-        ))
-        .child(row().child(spacer()))
+}
+
+pub fn footer(ui: &Ui, l: &Looks) -> Option<El> {
+    let form = ui.settings.profile_form.as_ref()?;
+    let t = &l.theme;
+    let word = match &form.check {
+        _ if form.is_saving => Word::Busy("Saving…"),
+        Check::Idle => Word::Silent,
+        Check::Running => Word::Busy("Testing the connection…"),
+        Check::Passed(message) => Word::Said(t.success, message),
+        Check::Failed(message) => Word::Said(t.danger, message),
+    };
+    Some(actions(
+        l,
+        word,
+        [
+            button(l, "profile-cancel", "Cancel", Emphasis::Ghost)
+                .on_press(|ui: &mut Ui| ui.leave_profile_form()),
+            button(l, "profile-test", "Test connection", Emphasis::Quiet)
+                .on_press(|ui: &mut Ui| ui.test_profile()),
+            button(l, "profile-save", "Save", Emphasis::Primary)
+                .on_press(|ui: &mut Ui| ui.save_profile()),
+        ],
+    ))
 }
 
 #[must_use]

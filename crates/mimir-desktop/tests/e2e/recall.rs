@@ -53,6 +53,13 @@ async fn latest_query_wins_and_every_page_is_reachable() {
         result_queries,
         [Some(String::new()), Some("zanzibar".to_string())]
     );
+
+    recall.send(RecallCommand::SetQuery("quokka zanz".to_string()));
+    let unfinished = wait_for(&recall, |state| {
+        state.results_query.as_deref() == Some("quokka zanz")
+    })
+    .await;
+    assert_eq!(selected_id(&unfinished), Some(wanted.as_str()));
 }
 
 #[tokio::test]

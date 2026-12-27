@@ -74,7 +74,7 @@ jobs:
 
           DESKTOP="mimir-desktop-${TAG}-${TARGET}"
           mkdir -p "stage/${DESKTOP}"
-          cp target/release/mimir target/release/mimir-server target/release/mimir-desktop LICENSE README.md "stage/${DESKTOP}/"
+          cp target/release/mimir target/release/mimir-server target/release/mimir-desktop LICENSE README.md crates/mimir-desktop/assets/fonts/OFL.txt "stage/${DESKTOP}/"
           if [ "${IS_LINUX}" = "true" ]; then
             cp packaging/mimir.desktop packaging/mimir.svg "stage/${DESKTOP}/"
           fi
@@ -96,7 +96,7 @@ jobs:
 
           $desktop = "mimir-desktop-$env:TAG-$env:TARGET"
           New-Item -ItemType Directory -Force -Path "stage/$desktop" | Out-Null
-          Copy-Item target/release/mimir.exe, target/release/mimir-server.exe, target/release/mimir-desktop.exe, LICENSE, README.md "stage/$desktop/"
+          Copy-Item target/release/mimir.exe, target/release/mimir-server.exe, target/release/mimir-desktop.exe, LICENSE, README.md, crates/mimir-desktop/assets/fonts/OFL.txt "stage/$desktop/"
           Compress-Archive -Path "stage/$desktop" -DestinationPath "dist/$desktop.zip"
       - uses: actions/upload-artifact@v7
         with:

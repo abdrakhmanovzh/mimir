@@ -16,15 +16,15 @@ use tempfile::TempDir;
 use crate::common::{FakeClipboard, select, start_recall_with_plugins, wait_for};
 
 const BUILTINS: [&str; 9] = [
-    "Capture Clipboard",
-    "Capture Screenshot",
+    "Capture the clipboard",
+    "Capture a region",
+    "Auto-tagging",
     "Profiles",
-    "AI Classifier Settings",
-    "Taxonomy Gardener",
+    "Gardener",
     "Plugins",
     "Trash",
-    "Refresh Vault",
-    "Quit Mimir",
+    "Refresh",
+    "Quit",
 ];
 
 const TOOLBOX: &str = r#"return { ["ui.commands"] = function(ctx)
@@ -138,7 +138,7 @@ async fn command_mode_lists_filters_and_navigates_despite_broken_plugins() {
     let filtered = settled(&palette, "cApTuRe").await;
     assert_eq!(
         titles(&filtered),
-        ["Capture Clipboard", "Capture Screenshot", "Save cApTuRe"]
+        ["Capture the clipboard", "Capture a region", "Save cApTuRe"]
     );
     palette.select_next();
     palette.select_next();

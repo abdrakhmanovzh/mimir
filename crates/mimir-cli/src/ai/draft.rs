@@ -67,7 +67,7 @@ impl KeyDraft<'_> {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct AiDraft {
     pub enabled: bool,
     pub protocol: String,
