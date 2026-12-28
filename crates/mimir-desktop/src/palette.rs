@@ -29,6 +29,7 @@ pub enum PaletteAction {
     Recall(RecallCommand),
     Navigate(Route),
     OpenGardener,
+    CheckForUpdates,
     Plugin(ClientCommandAction),
 }
 
@@ -38,6 +39,7 @@ pub enum CommandEffect {
     Recall(RecallCommand),
     Navigate(Route),
     OpenGardener,
+    CheckForUpdates,
     Search(String),
     Capture(CaptureSeed),
     Notify(String),
@@ -98,7 +100,7 @@ impl From<PluginCommand> for PaletteEntry {
 }
 
 #[must_use]
-pub fn builtins() -> [PaletteEntry; 9] {
+pub fn builtins() -> [PaletteEntry; 10] {
     let settings = |section| PaletteAction::Navigate(Route::Settings(section));
     [
         PaletteEntry::builtin(
@@ -135,6 +137,11 @@ pub fn builtins() -> [PaletteEntry; 9] {
             PaletteAction::Recall(RecallCommand::Refresh),
         )
         .about("Load the library again"),
+        PaletteEntry::builtin(
+            "check-updates",
+            "Check for updates",
+            PaletteAction::CheckForUpdates,
+        ),
         PaletteEntry::builtin("quit", "Quit", PaletteAction::Window(WindowCommand::Quit))
             .on("Ctrl+Q"),
     ]
@@ -419,6 +426,7 @@ async fn perform(action: PaletteAction, clipboard: &dyn Clipboard) -> MimirResul
         PaletteAction::Recall(command) => CommandEffect::Recall(command),
         PaletteAction::Navigate(route) => CommandEffect::Navigate(route),
         PaletteAction::OpenGardener => CommandEffect::OpenGardener,
+        PaletteAction::CheckForUpdates => CommandEffect::CheckForUpdates,
         PaletteAction::Plugin(action) => match action {
             ClientCommandAction::Copy { text } => {
                 clipboard.write_text(&text).await?;

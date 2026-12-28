@@ -31,7 +31,7 @@ The toolbar is 56px high and has the same ground as the page, without a line und
 
 - **Search** takes the place of the branch when it is clicked, on `/` or Ctrl+K, or when typing starts while browsing. Esc clears it and brings the branch back; so does leaving it empty. The result count is at its right end. Never repeat the query on the page, never show a spinner while typing and keep the previous results until new ones arrive. `Searching…` appears only after 600ms. Type `>` first to open the command palette, as the empty field says. A command shows its shortcut or its plugin at the right, and is named as its page or menu entry is.
 - **Filter** opens one panel with a column each for types, tags and collections. It stays open while filters are combined, keeps its size and never moves the page. While a filter is active the icon is gold with a dot under it, and its tooltip names the filters.
-- **More** holds the profile with its connection dot, region capture, Trash, Settings and the appearance.
+- **More** holds the profile with its connection dot, region capture, Trash, Settings and the appearance. When there is a newer release it has a dot under it, like Filter, and offers `Update to v0.4.0` below the profile, which reads `Updating…` while it is installed.
 
 When there is nothing to show, a short headline and one line of help stand in the middle: `Nothing matches`, `Nothing saved yet`, `Not connected`, `Trash is empty`.
 

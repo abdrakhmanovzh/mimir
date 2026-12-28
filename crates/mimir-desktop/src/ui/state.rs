@@ -6,6 +6,7 @@ use std::sync::atomic::AtomicBool;
 
 use mimir_cli::edit::{self, Details};
 use mimir_cli::profile::ProfileSummary;
+use mimir_platform::UpdateCheck;
 use mimir_protocol::{ItemSummary, UpdateItemRequest};
 use rune::{AppHandle, Image, ImageCache, TextEdit, Tx, Waker};
 use rune_kit::Kit;
@@ -33,6 +34,7 @@ pub struct Live {
     pub app: AppHandle<Ui>,
     pub saves: Arc<watch::Sender<usize>>,
     pub focused: Arc<AtomicBool>,
+    pub restarts: Arc<AtomicBool>,
 }
 
 impl Live {
@@ -256,6 +258,12 @@ impl Reading {
     }
 }
 
+#[derive(Default)]
+pub struct Updates {
+    pub available: Option<UpdateCheck>,
+    pub is_installing: bool,
+}
+
 pub struct Ui {
     pub live: Option<Live>,
     pub recall: RecallState,
@@ -271,6 +279,7 @@ pub struct Ui {
     pub settings: Settings,
     pub toast: Option<(u64, Toast)>,
     pub switching_to: Option<String>,
+    pub updates: Updates,
     pub images: Images,
     pub appearance: Appearance,
     pub dark: Looks,
@@ -309,6 +318,7 @@ impl Ui {
             settings: Settings::default(),
             toast: None,
             switching_to: None,
+            updates: Updates::default(),
             images: Images::default(),
             appearance: Appearance::System,
             dark: Looks::new(&Theme::dark()),

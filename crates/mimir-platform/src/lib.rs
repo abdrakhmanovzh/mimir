@@ -13,6 +13,7 @@ pub mod profile;
 pub mod screenshot;
 pub mod server;
 pub mod server_config;
+pub mod update;
 
 #[cfg(all(feature = "desktop", any(target_os = "linux", target_os = "macos")))]
 mod command;
@@ -39,3 +40,4 @@ pub use server_config::{
     TagDescription, default_server_config_path, load_ai_settings, load_gardener_settings,
     normalize_labels, save_ai_settings, save_gardener_settings, server_restart_fingerprint,
 };
+pub use update::{InstallKind, Release, UpdateCheck, Updater};

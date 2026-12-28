@@ -15,6 +15,7 @@ use super::sample;
 use super::shell;
 use super::state::{Live, Ui};
 use super::theme;
+use super::update;
 use crate::capture::CaptureDraft;
 use crate::palette::PaletteHandle;
 use crate::plugins::ClientPluginStatus;
@@ -43,6 +44,7 @@ pub struct LauncherSession {
     pub requests: WindowRequests,
     pub inbox: mpsc::UnboundedReceiver<WindowRequest>,
     pub shutdown: ShutdownHandle,
+    pub restarts: Arc<AtomicBool>,
     pub runtime: Handle,
 }
 
@@ -116,6 +118,7 @@ pub fn run(session: LauncherSession) -> MimirResult<()> {
         requests,
         inbox,
         shutdown,
+        restarts,
         runtime,
     } = session;
     let opens = initial == Some(WindowCommand::Show);
@@ -155,6 +158,7 @@ pub fn run(session: LauncherSession) -> MimirResult<()> {
         app: handle.clone(),
         saves: Arc::new(saves),
         focused: Arc::new(AtomicBool::new(false)),
+        restarts,
     };
     let desk = Desk {
         app: handle.clone(),
@@ -174,6 +178,7 @@ pub fn run(session: LauncherSession) -> MimirResult<()> {
         runtime.spawn(watch_recall(recall, handle.clone())),
         runtime.spawn(watch_palette(palette, handle.clone())),
         runtime.spawn(watch_profiles(profiles, handle.clone())),
+        runtime.spawn(update::check_on_startup(handle.clone())),
     ];
     match initial {
         Some(WindowCommand::Show) => desk.live.recall.send(RecallCommand::Refresh),

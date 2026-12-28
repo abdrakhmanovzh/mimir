@@ -31,6 +31,8 @@ pub enum PlatformError {
     Cancelled,
     #[error("failed to start mimir-server: {0}")]
     ServerStartup(String),
+    #[error("update failed: {0}")]
+    Update(String),
     #[error("unsupported: {0}")]
     Unsupported(String),
 }

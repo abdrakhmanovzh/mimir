@@ -66,6 +66,15 @@ Download a release archive from [GitHub Releases](https://github.com/abdrakhmano
 - `mimir-<tag>-<target>` — headless bundle (`mimir` + `mimir-server`)
 - `mimir-desktop-<tag>-<target>` — full bundle (`mimir` + `mimir-server` + `mimir-desktop`)
 
+Update an installed release with `mimir update`. It downloads the matching archive, checks it against `SHA256SUMS.txt`, replaces the binaries next to `mimir`, and restarts the desktop app if it was running:
+
+```sh
+mimir update --check
+mimir update
+```
+
+The desktop app also asks GitHub for a newer release when it starts, at most once a day, and offers it in the More menu. Set `MIMIR_NO_UPDATE_CHECK=1` to turn that off.
+
 ### Build from source
 
 Requires Rust (`edition = "2024"`) and a C/C++ compiler.

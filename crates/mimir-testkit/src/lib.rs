@@ -27,6 +27,8 @@ use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 
+pub mod releases;
+
 pub const MANAGED_SERVER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/managed-server.sh");
 pub const GARDEN_API_KEY: &str = "sk-garden";
 pub const TRUE_DESCRIPTION: &str = "The content is about baking bread";

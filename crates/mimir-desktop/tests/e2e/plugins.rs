@@ -15,7 +15,7 @@ use tempfile::TempDir;
 
 use crate::common::{FakeClipboard, select, start_recall_with_plugins, wait_for};
 
-const BUILTINS: [&str; 9] = [
+const BUILTINS: [&str; 10] = [
     "Capture the clipboard",
     "Capture a region",
     "Auto-tagging",
@@ -24,6 +24,7 @@ const BUILTINS: [&str; 9] = [
     "Plugins",
     "Trash",
     "Refresh",
+    "Check for updates",
     "Quit",
 ];
 
@@ -166,6 +167,7 @@ async fn command_mode_lists_filters_and_navigates_despite_broken_plugins() {
         ),
         ("trash", CommandEffect::Navigate(Route::Trash)),
         ("refresh", CommandEffect::Recall(RecallCommand::Refresh)),
+        ("updates", CommandEffect::CheckForUpdates),
         ("quit", CommandEffect::Window(WindowCommand::Quit)),
     ];
     for (input, expected) in built_in {

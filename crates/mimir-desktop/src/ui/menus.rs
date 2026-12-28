@@ -163,6 +163,18 @@ fn filters(ui: &Ui, l: &Looks) -> El {
     .padding(FACET_PAD)
 }
 
+fn update(ui: &Ui, l: &Looks) -> Option<El> {
+    let update = ui.updates.available.as_ref()?;
+    Some(if ui.updates.is_installing {
+        line(l, "update".to_string(), "Updating…", false).disabled(true)
+    } else {
+        let name = format!("Update to v{}", update.latest_version);
+        line(l, "update".to_string(), &name, false)
+            .child(dot(6.0, l.theme.accent))
+            .on_press(|ui: &mut Ui| ui.install_update())
+    })
+}
+
 fn app(ui: &Ui, l: &Looks) -> El {
     let (color, status) = connection(ui, l);
     let list = col()
@@ -176,6 +188,7 @@ fn app(ui: &Ui, l: &Looks) -> El {
                     ui.navigate(Route::Settings(SettingsSection::Profiles), tx);
                 }),
         )
+        .children(update(ui, l))
         .child(rule(l).my(4.0))
         .child(
             action(l, "capture-screenshot", "Capture a region", "Ctrl+Shift+S").on_press(

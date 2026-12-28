@@ -257,6 +257,7 @@ impl Ui {
             CommandEffect::Recall(command) => self.send(command),
             CommandEffect::Navigate(route) => self.navigate(route, tx),
             CommandEffect::OpenGardener => self.open_garden(tx),
+            CommandEffect::CheckForUpdates => self.check_for_updates(),
             CommandEffect::Capture(seed) => self.begin_capture(seed, tx),
             CommandEffect::Notify(message) => self.notify(Tone::Success, message),
             CommandEffect::Search(_) => {}

@@ -71,6 +71,8 @@ fn preview_lists_every_screen_of_the_desktop_app() {
         "nothing",
         "filters",
         "menu",
+        "menu-update",
+        "menu-updating",
         "capture",
         "trash",
         "settings",
@@ -284,6 +286,23 @@ fn search_and_notes_stay_reachable_from_focus_mode() {
     let noted = play("focus-menu", &[&click]);
     assert!(shows(&noted, "my-note"));
     assert!(!shows(&noted, "item-note"));
+}
+
+#[test]
+fn an_available_update_is_offered_in_the_more_menu() {
+    let texts = |elements: &[serde_json::Value]| -> Vec<String> {
+        elements
+            .iter()
+            .filter(|element| is_inside(element, "update"))
+            .filter_map(|element| Some(element["text"].as_str()?.to_string()))
+            .collect()
+    };
+    assert!(!shows(&play("menu", &[]), "update"));
+    let offered = play("menu-update", &[]);
+    assert_eq!(texts(&offered), ["Update to v0.4.0"]);
+    assert_eq!(texts(&play("menu-updating", &[])), ["Updating…"]);
+    let pressed = play("menu-update", &[&click(&offered, "update")]);
+    assert!(!shows(&pressed, "menu"));
 }
 
 #[test]

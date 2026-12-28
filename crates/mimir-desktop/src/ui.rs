@@ -15,6 +15,7 @@ mod shell;
 mod state;
 mod theme;
 mod trash;
+mod update;
 mod wall;
 mod widgets;
 

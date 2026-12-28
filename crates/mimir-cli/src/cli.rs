@@ -30,6 +30,7 @@ Commands:
   facets             Count the items, kinds, and tags in the vault
   mcp                Serve the vault to AI agents over MCP on standard input and output
   skill              Install the Mimir skills for AI agents such as Claude Code or Codex
+  update             Update Mimir to the latest release and restart the launcher
 
 The launcher commands, start to quit, wake the running mimir-desktop or start it;
 every other command works without a display.
@@ -166,10 +167,13 @@ Skill targets:
   --project                      Use the folders of the current project instead, e.g.
                                  ./.claude/skills; does not change --path
 
+Update settings:
+  --check                        Only tell whether a newer release exists
+
 Options:
   --note             Open the form to add a note before saving (capture commands)
   --json             Print JSON instead (ai, garden, collection, item, trash, plugins, facets,
-                     skill)
+                     skill, update)
   --config <path>    Use this desktop config file
   --profile <name>   Use this profile instead of the configured one
   --socket <path>    Use this IPC socket
@@ -281,6 +285,7 @@ const SKILL_PLACEMENT_FLAGS: [&str; 9] = [
     "--agents",
     "--path",
 ];
+const UPDATE_FLAGS: [&str; 2] = ["--check", "--json"];
 const TITLE_FLAGS: &str = "either --title or --clear-title";
 const NOTE_FLAGS: &str = "either --note or --clear-note";
 const DEFAULT_ITEM_LIMIT: u32 = 20;
@@ -322,7 +327,7 @@ impl Action {
         }
     }
 
-    const fn command(self) -> &'static str {
+    pub(crate) const fn command(self) -> &'static str {
         match self {
             Self::Start => "start",
             Self::Toggle => "toggle",
@@ -648,6 +653,12 @@ pub struct SkillOptions {
     pub json: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpdateOptions {
+    pub check_only: bool,
+    pub json: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Invocation {
     Help,
@@ -658,6 +669,7 @@ pub enum Invocation {
     Vault(VaultOptions),
     Mcp(McpOptions),
     Skill(SkillOptions),
+    Update(UpdateOptions),
 }
 
 #[derive(Default)]
@@ -770,6 +782,10 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Invocation, 
             let rest = rest.to_vec();
             parsed.into_skill_options(&rest).map(Invocation::Skill)
         }
+        Some((command, rest)) if command == "update" => {
+            let rest = rest.to_vec();
+            parsed.into_update_options(&rest).map(Invocation::Update)
+        }
         Some((command, rest))
             if matches!(
                 command.as_str(),
@@ -811,6 +827,7 @@ impl Arguments {
             "--cursor" => self.skill_targets.push(SkillTarget::Cursor),
             "--opencode" => self.skill_targets.push(SkillTarget::Opencode),
             "--agents" => self.skill_targets.push(SkillTarget::Agents),
+            "--check" => {}
             "--project" => self.skill_scope = SkillScope::Project,
             _ => return Ok(false),
         }
@@ -1186,6 +1203,17 @@ impl Arguments {
         Ok(McpOptions {
             config: self.config,
             profile: self.profile,
+        })
+    }
+
+    fn into_update_options(self, words: &[String]) -> Result<UpdateOptions, String> {
+        self.allow_flags(&UPDATE_FLAGS)?;
+        if let Some(extra) = words.first() {
+            return Err(format!("unexpected argument: {extra}"));
+        }
+        Ok(UpdateOptions {
+            check_only: self.flags.iter().any(|flag| flag == "--check"),
+            json: self.item.json,
         })
     }
 
@@ -2476,7 +2504,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_incomplete_plugin_facet_and_mcp_input() {
+    fn rejects_incomplete_plugin_facet_mcp_and_update_input() {
         for line in [
             "plugins list extra",
             "plugins enable",
@@ -2496,6 +2524,10 @@ mod tests {
             "plugins list --input 1",
             "plugins set p a=b --input 1",
             "facets extra",
+            "update now",
+            "update --check=yes",
+            "update --socket /s.sock",
+            "show --check",
             "facets --limit 5",
             "trash empty now",
             "trash empty --unset x",

@@ -6,6 +6,8 @@ mod mcp;
 mod profiles;
 mod skill;
 #[cfg(unix)]
+mod update;
+#[cfg(unix)]
 mod vault;
 
 #[cfg(unix)]

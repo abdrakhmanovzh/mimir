@@ -85,6 +85,10 @@ fn active_filters(ui: &Ui) -> Vec<String> {
     .collect()
 }
 
+fn active_dot(l: &Looks) -> El {
+    dot(5.0, l.theme.accent).absolute((TOOL - 5.0) / 2.0, TOOL - 6.0)
+}
+
 fn filter_tool(ui: &Ui, l: &Looks) -> El {
     let t = &l.theme;
     let names = active_filters(ui).join(", ");
@@ -94,10 +98,7 @@ fn filter_tool(ui: &Ui, l: &Looks) -> El {
         (format!("Filtered by {names}"), t.accent)
     };
     tool(l, "filters", glyph(&icons::SLIDERS, 20.0, color), &name)
-        .children(
-            (!names.is_empty())
-                .then(|| dot(5.0, t.accent).absolute((TOOL - 5.0) / 2.0, TOOL - 6.0)),
-        )
+        .children((!names.is_empty()).then(|| active_dot(l)))
         .on_press(menu_toggle(Menu::Filters))
 }
 
@@ -170,8 +171,19 @@ fn top_bar(ui: &Ui, l: &Looks, insets: ChromeInsets, width: f32) -> El {
         "Save the clipboard (Ctrl+Shift+N)",
     )
     .on_press(|ui: &mut Ui| ui.request(WindowCommand::Capture));
-    let more = tool(l, "app-menu", glyph(&icons::MORE, 18.0, ink), "More")
-        .on_press(menu_toggle(Menu::App));
+    let has_update = ui.updates.available.is_some();
+    let more = tool(
+        l,
+        "app-menu",
+        glyph(&icons::MORE, 18.0, ink),
+        if has_update {
+            "More (update available)"
+        } else {
+            "More"
+        },
+    )
+    .children(has_update.then(|| active_dot(l)))
+    .on_press(menu_toggle(Menu::App));
     let center = if ui.shows_search() {
         let room =
             width - 2.0 * (insets.leading.max(insets.trailing) + TOOL_INSET + 2.0 * TOOL + 24.0);
@@ -200,6 +212,14 @@ fn toast_message(ui: &Ui, l: &Looks) -> Option<(Color, String)> {
     }
     if let Some((_, toast)) = &ui.toast {
         return Some((t.tone(toast.tone), single_line(&toast.message)));
+    }
+    if let Some(update) = ui
+        .updates
+        .available
+        .as_ref()
+        .filter(|_| ui.updates.is_installing)
+    {
+        return Some((t.faint, format!("Updating to v{}…", update.latest_version)));
     }
     match &ui.recall.connection {
         ConnectionStatus::Error(problem) if ui.recall.results_query.is_some() => {

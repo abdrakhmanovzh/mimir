@@ -1,5 +1,6 @@
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use mimir_cli::cli::{Action, Invocation, LaunchOptions, parse_args};
 use mimir_cli::error::{MimirError, MimirResult};
@@ -13,7 +14,7 @@ use mimir_desktop::services::{
     CaptureDevices, InstantCapture, Services, WindowCommand, WindowRequests,
 };
 use mimir_desktop::ui::{self, LauncherSession};
-use mimir_platform::{Clipboard, Notifier, SystemScreenshot, paths};
+use mimir_platform::{Clipboard, Notifier, SystemScreenshot, Updater, paths};
 use tokio::runtime::{Builder, Runtime};
 use tracing_subscriber::EnvFilter;
 
@@ -125,6 +126,10 @@ fn run(options: LaunchOptions) -> MimirResult<()> {
 }
 
 fn launch(options: LaunchOptions) -> MimirResult<()> {
+    let relaunch = LaunchOptions {
+        action: Action::Show,
+        ..options.clone()
+    };
     let socket = options
         .socket
         .unwrap_or_else(paths::default_ipc_socket_path);
@@ -167,6 +172,7 @@ fn launch(options: LaunchOptions) -> MimirResult<()> {
     if let Some(capture) = instant_capture(options.action) {
         services.save_instantly(capture);
     }
+    let restarts = Arc::new(AtomicBool::new(false));
     let outcome = ui::run(LauncherSession {
         initial: initial_window(options.action),
         recall,
@@ -178,8 +184,12 @@ fn launch(options: LaunchOptions) -> MimirResult<()> {
         requests,
         inbox,
         shutdown: services.shutdown_handle(),
+        restarts: Arc::clone(&restarts),
         runtime: services.runtime(),
     });
     services.join();
+    if restarts.load(Ordering::Relaxed) {
+        Updater::from_env()?.launch_desktop(relaunch.to_args())?;
+    }
     outcome
 }

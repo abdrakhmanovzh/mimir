@@ -5,7 +5,7 @@ use std::process::{Command, ExitCode};
 use mimir_cli::ai::commands::run_ai_command;
 use mimir_cli::cli::{
     AiOptions, GardenOptions, Invocation, LaunchOptions, McpOptions, ProfileOptions, SkillOptions,
-    USAGE, VaultOptions, parse_args,
+    USAGE, UpdateOptions, VaultOptions, parse_args,
 };
 use mimir_cli::error::{MimirError, MimirResult};
 use mimir_cli::garden::commands::run_garden_command;
@@ -13,6 +13,7 @@ use mimir_cli::instance::{Wake, wake};
 use mimir_cli::mcp::run_mcp_command;
 use mimir_cli::profile::commands::run_profile_command;
 use mimir_cli::skill::run_skill_command;
+use mimir_cli::update::run_update_command;
 use mimir_cli::vault::run_vault_command;
 use mimir_platform::paths;
 use tokio::runtime::{Builder, Runtime};
@@ -48,6 +49,7 @@ fn main() -> ExitCode {
         Invocation::Vault(options) => manage_vault(options).map(|()| ExitCode::SUCCESS),
         Invocation::Mcp(options) => serve_mcp(options).map(|()| ExitCode::SUCCESS),
         Invocation::Skill(options) => manage_skills(options).map(|()| ExitCode::SUCCESS),
+        Invocation::Update(options) => update(options).map(|()| ExitCode::SUCCESS),
         Invocation::Help => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -91,6 +93,12 @@ fn manage_garden(options: GardenOptions) -> MimirResult<()> {
 fn manage_vault(options: VaultOptions) -> MimirResult<()> {
     let report =
         client_runtime()?.block_on(run_vault_command(options, &mut std::io::stdin().lock()))?;
+    println!("{report}");
+    Ok(())
+}
+
+fn update(options: UpdateOptions) -> MimirResult<()> {
+    let report = client_runtime()?.block_on(run_update_command(options))?;
     println!("{report}");
     Ok(())
 }

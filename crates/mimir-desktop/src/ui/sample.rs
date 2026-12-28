@@ -10,7 +10,7 @@ use mimir_cli::presentation;
 use mimir_cli::profile::ProfileSummary;
 use mimir_cli::profile::draft::AuthKind;
 use mimir_client_sdk::UploadFile;
-use mimir_platform::{AiClassifierSettings, GardenerSettings};
+use mimir_platform::{AiClassifierSettings, GardenerSettings, Release, UpdateCheck};
 use mimir_plugin_rt::{
     ClientPreviewOutput, PluginPreview, PreviewBlock, PreviewKeyValue, PreviewTone,
 };
@@ -107,6 +107,17 @@ pub const SCENES: &[Scene] = &[
     }),
     ("menu", |ui| {
         stage(ui, Appearance::Dark);
+        ui.menu = Some(Menu::App);
+    }),
+    ("menu-update", |ui| {
+        stage(ui, Appearance::Dark);
+        ui.updates.available = Some(update());
+        ui.menu = Some(Menu::App);
+    }),
+    ("menu-updating", |ui| {
+        stage(ui, Appearance::Light);
+        ui.updates.available = Some(update());
+        ui.updates.is_installing = true;
         ui.menu = Some(Menu::App);
     }),
     ("focus-menu", |ui| {
@@ -257,6 +268,21 @@ pub const SCENES: &[Scene] = &[
 #[must_use]
 pub fn empty() -> Ui {
     Ui::new(None, Vec::new())
+}
+
+fn update() -> UpdateCheck {
+    UpdateCheck {
+        current_version: "0.3.0".to_string(),
+        latest_version: "0.4.0".to_string(),
+        is_available: true,
+        release: Release {
+            latest_tag: "v0.4.0".to_string(),
+            release_url: String::new(),
+            asset_name: String::new(),
+            asset_url: String::new(),
+            checksums_url: String::new(),
+        },
+    }
 }
 
 struct Sketch<'a> {

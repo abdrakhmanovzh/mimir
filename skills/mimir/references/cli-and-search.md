@@ -116,6 +116,7 @@ Settings for `add` and `edit`:
 
 - `mcp` serves the vault over MCP on standard input and output. It accepts `--config` and `--profile`.
 - `skill list`, `skill print [name]`, `skill install`, and `skill uninstall` manage the agent skills bundled with the CLI. They work offline.
+- `update` installs the latest release over the current one and restarts the desktop app if it is running. `update --check` only tells whether there is one. Both accept `--json`. Ask the user before installing.
 - `start`, `toggle`, `show`, `hide`, `capture`, `capture-screenshot`, and `quit` control the desktop app and need `mimir-desktop`. Bare `mimir` is `show`, so do not run it to look for help; use `mimir --help`.
 
 ## Search filters
