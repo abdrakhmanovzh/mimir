@@ -1305,7 +1305,7 @@ dependencies = [
 
 [[package]]
 name = "mimir-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1327,7 +1327,7 @@ dependencies = [
 
 [[package]]
 name = "mimir-client-sdk"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "bytes",
@@ -1348,7 +1348,7 @@ dependencies = [
 
 [[package]]
 name = "mimir-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1361,7 +1361,7 @@ dependencies = [
 
 [[package]]
 name = "mimir-desktop"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1388,7 +1388,7 @@ dependencies = [
 
 [[package]]
 name = "mimir-platform"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ashpd",
  "async-trait",
@@ -1414,7 +1414,7 @@ dependencies = [
 
 [[package]]
 name = "mimir-plugin-rt"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1437,7 +1437,7 @@ dependencies = [
 
 [[package]]
 name = "mimir-protocol"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1445,7 +1445,7 @@ dependencies = [
 
 [[package]]
 name = "mimir-server"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1472,7 +1472,7 @@ dependencies = [
 
 [[package]]
 name = "mimir-storage"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1490,7 +1490,7 @@ dependencies = [
 
 [[package]]
 name = "mimir-testkit"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "flate2",
