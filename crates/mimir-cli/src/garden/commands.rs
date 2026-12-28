@@ -9,6 +9,7 @@ use super::{
 };
 use crate::ai::SavedKey;
 use crate::ai::commands::changed_key;
+use crate::ai::draft::filled;
 use crate::cli::{GardenChange, GardenCommand, GardenOptions};
 use crate::connection::ServerConnection;
 use crate::error::{MimirError, MimirResult};
@@ -96,6 +97,10 @@ fn changed_settings(
     Ok(SettingsChange {
         settings: GardenerSettings {
             enabled: change.enabled.unwrap_or(current.enabled),
+            llm_plugin: match change.llm_plugin {
+                Some(plugin) => filled(&plugin),
+                None => current.llm_plugin.clone(),
+            },
             base_url,
             model: change.model.unwrap_or_else(|| current.model.clone()),
             api_key: None,
@@ -113,11 +118,19 @@ fn status(saved: &SavedGardener, profile: &str) -> String {
     } else {
         "disabled"
     };
+    let source = settings.llm_plugin.as_ref().map_or_else(
+        || {
+            format!(
+                "Base URL   {}\nModel      {}\nAPI key    {}",
+                hide_password(&settings.base_url),
+                settings.model,
+                SavedKey::from(saved).summary(),
+            )
+        },
+        |plugin| format!("LLM plugin {plugin}"),
+    );
     format!(
-        "Gardener   {state}\nBase URL   {}\nModel      {}\nAPI key    {}\nMax items  {}\nProfile    {profile}",
-        hide_password(&settings.base_url),
-        settings.model,
-        SavedKey::from(saved).summary(),
+        "Gardener   {state}\n{source}\nMax items  {}\nProfile    {profile}",
         settings.max_items,
     )
 }

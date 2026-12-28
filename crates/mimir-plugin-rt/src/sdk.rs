@@ -339,6 +339,9 @@ export type MimirSdk = {
         update: (id: string, patch: ItemUpdateOptions) -> ItemSummary,
         reprocess: (id: string, plugin_id: string?) -> ItemSummary,
     },
+    plugins: {
+        action: (plugin_id: string, action: string, input: any?) -> any?,
+    },
 }
 
 local mimir: MimirSdk = (nil :: any)

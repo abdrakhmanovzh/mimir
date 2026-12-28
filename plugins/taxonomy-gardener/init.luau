@@ -348,15 +348,33 @@ local function request_completion(prompt, api_key)
 	return response.body
 end
 
-local function parse_completion(body)
+local function completion_content(body)
 	local choice = entries(entries(decode_json(body)).choices)[1]
-	local content = entries(entries(choice).message).content
+	return entries(entries(choice).message).content
+end
+
+local function parse_answer(content)
 	if type(content) ~= "string" then
 		error("gardener model returned no message content", 0)
 	end
 	local answer = string.gsub(content, "^%s*<think>.-</think>", "")
 	local object = string.match(answer, "{.*}")
 	return object and decode_json(object) or error("gardener model did not return a JSON object", 0)
+end
+
+local function ask_plugin(llm_plugin, prompt)
+	local reply = entries(mimir.plugins.action(llm_plugin, "complete", {
+		system = INSTRUCTIONS,
+		prompt = prompt,
+		temperature = 0.2,
+		json = true,
+	}))
+	return parse_answer(reply.text), non_empty(reply.model) or llm_plugin
+end
+
+local function ask_endpoint(prompt)
+	local body = request_completion(prompt, resolve_api_key())
+	return parse_answer(completion_content(body)), mimir.config.model
 end
 
 local function tag_name(value)
@@ -449,17 +467,22 @@ end
 
 function ACTIONS.propose(ctx)
 	local batch = read_batch()
-	local answer = {}
 	local taxonomy = read_taxonomy(ctx)
+	local llm_plugin = non_empty(mimir.config.llm_plugin)
+	local answer, model = {}, llm_plugin or mimir.config.model
 	if batch.count > 0 then
-		local api_key = resolve_api_key()
-		answer = parse_completion(request_completion(build_prompt(taxonomy, batch), api_key))
+		local prompt = build_prompt(taxonomy, batch)
+		if llm_plugin then
+			answer, model = ask_plugin(llm_plugin, prompt)
+		else
+			answer, model = ask_endpoint(prompt)
+		end
 	end
 
 	return {
 		analyzed_count = batch.count,
 		untagged_count = #batch.untagged,
-		model = mimir.config.model,
+		model = model,
 		new_tags = new_tags(answer, taxonomy, batch),
 		improved_tags = improved_tags(answer, taxonomy),
 		new_collections = new_collections(answer, taxonomy, batch),

@@ -10,6 +10,7 @@ mod extractor;
 mod facets;
 mod gardener;
 mod items;
+mod llm;
 mod maintenance;
 mod pipeline;
 mod plugins;

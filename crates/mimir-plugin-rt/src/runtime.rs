@@ -15,7 +15,7 @@ use thiserror::Error;
 
 use crate::bindings::{
     HookScope, build_base64_table, build_blobs_table, build_html_table, build_http_table,
-    build_image_table, build_items_table, build_json_table,
+    build_image_table, build_items_table, build_json_table, build_plugins_table,
 };
 use crate::client_ui::{
     ClientCommand, ClientCommandsContext, ClientPreviewOutput, PluginCommand, PluginPreview,
@@ -99,10 +99,15 @@ struct LoadedPlugin {
     enabled: bool,
 }
 
-pub struct PluginRegistry {
-    config: RuntimeConfig,
+#[derive(Clone)]
+pub(crate) struct PluginEngine {
+    config: Arc<RuntimeConfig>,
     host: Arc<dyn HostBridge>,
-    plugins: HashMap<String, LoadedPlugin>,
+    plugins: Arc<HashMap<String, LoadedPlugin>>,
+}
+
+pub struct PluginRegistry {
+    engine: PluginEngine,
     ordered_enabled: Vec<String>,
 }
 
@@ -121,8 +126,10 @@ impl PluginRegistry {
         host: Arc<dyn HostBridge>,
     ) -> (Self, Vec<(String, PluginError)>) {
         let (discovered, mut failures) = discover_manifests(&config);
+        let engine = PluginEngine::without_plugins(config, host);
 
-        let enabled_filter: Option<HashSet<&str>> = config
+        let enabled_filter: Option<HashSet<&str>> = engine
+            .config
             .enabled
             .as_ref()
             .map(|list| list.iter().map(String::as_str).collect());
@@ -134,7 +141,7 @@ impl PluginRegistry {
                 .is_none_or(|set| set.contains(id.as_str()));
 
             let plugin = if is_enabled {
-                match prepare_plugin(loaded, &host, &config) {
+                match prepare_plugin(loaded, &engine) {
                     Ok(plugin) => plugin,
                     Err(err) => {
                         failures.push((id, err));
@@ -166,23 +173,25 @@ impl PluginRegistry {
         let ordered_enabled = enabled_entries.into_iter().map(|(_, id)| id).collect();
 
         let registry = Self {
-            config,
-            host,
-            plugins,
+            engine: PluginEngine {
+                plugins: Arc::new(plugins),
+                ..engine
+            },
             ordered_enabled,
         };
         (registry, failures)
     }
 
     pub fn reload(&mut self) -> PluginResult<()> {
-        let fresh = self.reloaded()?;
-        self.plugins = fresh.plugins;
-        self.ordered_enabled = fresh.ordered_enabled;
+        *self = self.reloaded()?;
         Ok(())
     }
 
     pub fn reloaded(&self) -> PluginResult<Self> {
-        Self::load(self.config.clone(), Arc::clone(&self.host))
+        Self::load(
+            RuntimeConfig::clone(&self.engine.config),
+            Arc::clone(&self.engine.host),
+        )
     }
 
     pub fn reload_with(
@@ -193,30 +202,36 @@ impl PluginRegistry {
         let config = RuntimeConfig {
             enabled,
             plugin_configs,
-            ..self.config.clone()
+            ..RuntimeConfig::clone(&self.engine.config)
         };
-        Self::load(config, Arc::clone(&self.host))
+        Self::load(config, Arc::clone(&self.engine.host))
     }
 
     #[must_use]
-    pub const fn runtime_config(&self) -> &RuntimeConfig {
-        &self.config
+    pub fn runtime_config(&self) -> &RuntimeConfig {
+        &self.engine.config
     }
 
     #[must_use]
     pub fn list_plugins(&self) -> Vec<PluginInfo> {
-        let mut list: Vec<PluginInfo> = self.plugins.values().map(|p| self.info_of(p)).collect();
+        let mut list: Vec<PluginInfo> = self
+            .engine
+            .plugins
+            .values()
+            .map(|p| self.info_of(p))
+            .collect();
         list.sort_by(|a, b| a.id.cmp(&b.id));
         list
     }
 
     #[must_use]
     pub fn plugin_info(&self, id: &str) -> Option<PluginInfo> {
-        self.plugins.get(id).map(|p| self.info_of(p))
+        self.engine.plugins.get(id).map(|p| self.info_of(p))
     }
 
     pub fn validate_config(&self, id: &str, overrides: &Map<String, Value>) -> PluginResult<()> {
-        self.plugins
+        self.engine
+            .plugins
             .get(id)
             .ok_or_else(|| PluginError::NotFound(id.to_string()))?
             .loaded
@@ -226,9 +241,12 @@ impl PluginRegistry {
     fn info_of(&self, plugin: &LoadedPlugin) -> PluginInfo {
         let config = match plugin.config.as_ref() {
             Value::Object(resolved) if plugin.enabled => resolved.clone(),
-            _ => plugin
-                .loaded
-                .effective_config(self.config.plugin_configs.get(&plugin.loaded.manifest.id)),
+            _ => plugin.loaded.effective_config(
+                self.engine
+                    .config
+                    .plugin_configs
+                    .get(&plugin.loaded.manifest.id),
+            ),
         };
         plugin.loaded.to_plugin_info(plugin.enabled, &config)
     }
@@ -243,7 +261,8 @@ impl PluginRegistry {
         self.ordered_enabled
             .iter()
             .filter(|id| {
-                self.plugins
+                self.engine
+                    .plugins
                     .get(*id)
                     .is_some_and(|p| p.enabled && p.loaded.has_hook(hook))
             })
@@ -256,7 +275,7 @@ impl PluginRegistry {
         plugin_id: &str,
         request: &AuthRequest,
     ) -> PluginResult<Option<Actor>> {
-        let plugin = self.get_enabled_plugin(plugin_id)?;
+        let plugin = self.engine.get_enabled_plugin(plugin_id)?;
         if !plugin.loaded.has_permission(Permission::AuthProvide) {
             return Err(PluginError::PermissionDenied {
                 plugin: plugin_id.to_string(),
@@ -270,34 +289,38 @@ impl PluginRegistry {
             });
         }
 
-        self.invoke_hook(
-            plugin,
-            HookName::AuthResolve,
-            HookScope {
-                owner_id: None,
-                item_id: None,
-                deadline: Instant::now() + self.config.sync_timeout,
-                http_timeout: self.config.http_timeout,
-            },
-            request,
-        )
-        .await
+        self.engine
+            .invoke_hook(
+                plugin,
+                HookName::AuthResolve,
+                HookScope {
+                    owner_id: None,
+                    item_id: None,
+                    deadline: Instant::now() + self.engine.config.sync_timeout,
+                    http_timeout: self.engine.config.http_timeout,
+                    call_stack: &[],
+                },
+                request,
+            )
+            .await
     }
 
     pub async fn run_ingest_before(&self, mut draft: IngestDraft) -> PluginResult<IngestDraft> {
         let expected_owner = draft.owner_id.clone();
 
         for plugin_id in self.plugins_for_hook(HookName::ItemIngestBefore) {
-            let plugin = self.get_enabled_plugin(&plugin_id)?;
+            let plugin = self.engine.get_enabled_plugin(&plugin_id)?;
             let updated: Option<IngestDraft> = self
+                .engine
                 .invoke_hook(
                     plugin,
                     HookName::ItemIngestBefore,
                     HookScope {
                         owner_id: Some(&expected_owner),
                         item_id: None,
-                        deadline: Instant::now() + self.config.sync_timeout,
-                        http_timeout: self.config.http_timeout,
+                        deadline: Instant::now() + self.engine.config.sync_timeout,
+                        http_timeout: self.engine.config.http_timeout,
+                        call_stack: &[],
                     },
                     &draft,
                 )
@@ -327,23 +350,25 @@ impl PluginRegistry {
             JobStage::Classify => HookName::ItemClassify,
             JobStage::Post => HookName::ItemPost,
         };
-        let plugin = self.get_enabled_plugin(plugin_id)?;
+        let plugin = self.engine.get_enabled_plugin(plugin_id)?;
         if !plugin.loaded.has_hook(hook) {
             return Ok(None);
         }
 
-        self.invoke_hook(
-            plugin,
-            hook,
-            HookScope {
-                owner_id: Some(&ctx.item.owner_id),
-                item_id: Some(&ctx.item.id),
-                deadline: Instant::now() + self.config.async_timeout,
-                http_timeout: self.config.http_timeout,
-            },
-            ctx,
-        )
-        .await
+        self.engine
+            .invoke_hook(
+                plugin,
+                hook,
+                HookScope {
+                    owner_id: Some(&ctx.item.owner_id),
+                    item_id: Some(&ctx.item.id),
+                    deadline: Instant::now() + self.engine.config.async_timeout,
+                    http_timeout: self.engine.config.http_timeout,
+                    call_stack: &[],
+                },
+                ctx,
+            )
+            .await
     }
 
     pub async fn run_action_hook(
@@ -352,28 +377,14 @@ impl PluginRegistry {
         owner_id: &str,
         ctx: &PluginActionContext,
     ) -> PluginResult<Value> {
-        let plugin = self.get_enabled_plugin(plugin_id)?;
-        if !plugin.loaded.has_hook(HookName::PluginAction) {
-            return Err(PluginError::Manifest {
-                plugin: plugin_id.to_string(),
-                message: "plugin does not declare plugin.action hook".to_string(),
-            });
-        }
-
-        let result: Option<Value> = self
-            .invoke_hook(
-                plugin,
-                HookName::PluginAction,
-                HookScope {
-                    owner_id: Some(owner_id),
-                    item_id: None,
-                    deadline: Instant::now() + self.config.action_timeout,
-                    http_timeout: self.config.action_timeout,
-                },
-                ctx,
-            )
-            .await?;
-        Ok(result.unwrap_or_default())
+        let scope = HookScope {
+            owner_id: Some(owner_id),
+            item_id: None,
+            deadline: Instant::now() + self.engine.config.action_timeout,
+            http_timeout: self.engine.config.action_timeout,
+            call_stack: &[],
+        };
+        self.engine.run_action(plugin_id, ctx, scope).await
     }
 
     pub async fn run_deleted_hooks(
@@ -388,18 +399,20 @@ impl PluginRegistry {
         let mut errors = Vec::new();
 
         for plugin_id in self.plugins_for_hook(HookName::ItemDeleted) {
-            let Ok(plugin) = self.get_enabled_plugin(&plugin_id) else {
+            let Ok(plugin) = self.engine.get_enabled_plugin(&plugin_id) else {
                 continue;
             };
             let res: PluginResult<Option<Value>> = self
+                .engine
                 .invoke_hook(
                     plugin,
                     HookName::ItemDeleted,
                     HookScope {
                         owner_id: Some(owner_id),
                         item_id: None,
-                        deadline: Instant::now() + self.config.async_timeout,
-                        http_timeout: self.config.http_timeout,
+                        deadline: Instant::now() + self.engine.config.async_timeout,
+                        http_timeout: self.engine.config.http_timeout,
+                        call_stack: &[],
                     },
                     &payload,
                 )
@@ -416,18 +429,20 @@ impl PluginRegistry {
         let mut errors = Vec::new();
 
         for plugin_id in self.plugins_for_hook(HookName::ItemUpdated) {
-            let Ok(plugin) = self.get_enabled_plugin(&plugin_id) else {
+            let Ok(plugin) = self.engine.get_enabled_plugin(&plugin_id) else {
                 continue;
             };
             let res: PluginResult<Option<Value>> = self
+                .engine
                 .invoke_hook(
                     plugin,
                     HookName::ItemUpdated,
                     HookScope {
                         owner_id: Some(&ctx.item.owner_id),
                         item_id: Some(&ctx.item.id),
-                        deadline: Instant::now() + self.config.async_timeout,
-                        http_timeout: self.config.http_timeout,
+                        deadline: Instant::now() + self.engine.config.async_timeout,
+                        http_timeout: self.engine.config.http_timeout,
+                        call_stack: &[],
                     },
                     ctx,
                 )
@@ -525,7 +540,7 @@ impl PluginRegistry {
         A: Serialize + Sync,
         R: DeserializeOwned,
     {
-        let plugin = self.get_enabled_plugin(plugin_id)?;
+        let plugin = self.engine.get_enabled_plugin(plugin_id)?;
         if !plugin.loaded.has_permission(permission) {
             return Err(PluginError::PermissionDenied {
                 plugin: plugin_id.to_string(),
@@ -535,10 +550,11 @@ impl PluginRegistry {
         let scope = HookScope {
             owner_id: item.map(|item| item.summary.owner_id.as_str()),
             item_id: item.map(|item| item.summary.id.as_str()),
-            deadline: Instant::now() + self.config.sync_timeout,
-            http_timeout: self.config.http_timeout,
+            deadline: Instant::now() + self.engine.config.sync_timeout,
+            http_timeout: self.engine.config.http_timeout,
+            call_stack: &[],
         };
-        let output: Option<Value> = self.invoke_hook(plugin, hook, scope, arg).await?;
+        let output: Option<Value> = self.engine.invoke_hook(plugin, hook, scope, arg).await?;
         output
             .map(serde_json::from_value)
             .transpose()
@@ -547,6 +563,52 @@ impl PluginRegistry {
                 hook: hook.as_str().to_string(),
                 message: e.to_string(),
             })
+    }
+}
+
+impl PluginEngine {
+    fn without_plugins(config: RuntimeConfig, host: Arc<dyn HostBridge>) -> Self {
+        Self {
+            config: Arc::new(config),
+            host,
+            plugins: Arc::default(),
+        }
+    }
+
+    pub(crate) async fn run_nested_action(
+        &self,
+        plugin_id: &str,
+        ctx: &PluginActionContext,
+        caller: HookScope<'_>,
+    ) -> PluginResult<Value> {
+        let now = Instant::now();
+        let deadline = caller.deadline.min(now + self.config.action_timeout);
+        let scope = HookScope {
+            item_id: None,
+            deadline,
+            http_timeout: deadline.saturating_duration_since(now),
+            ..caller
+        };
+        self.run_action(plugin_id, ctx, scope).await
+    }
+
+    async fn run_action(
+        &self,
+        plugin_id: &str,
+        ctx: &PluginActionContext,
+        scope: HookScope<'_>,
+    ) -> PluginResult<Value> {
+        let plugin = self.get_enabled_plugin(plugin_id)?;
+        if !plugin.loaded.has_hook(HookName::PluginAction) {
+            return Err(PluginError::Manifest {
+                plugin: plugin_id.to_string(),
+                message: "plugin does not declare plugin.action hook".to_string(),
+            });
+        }
+        let result: Option<Value> = self
+            .invoke_hook(plugin, HookName::PluginAction, scope, ctx)
+            .await?;
+        Ok(result.unwrap_or_default())
     }
 
     fn get_enabled_plugin(&self, plugin_id: &str) -> PluginResult<&LoadedPlugin> {
@@ -573,7 +635,7 @@ impl PluginRegistry {
         let plugin_id = &plugin.loaded.manifest.id;
         let hook_name = hook.as_str();
 
-        let lua = build_sandboxed_vm(plugin, &self.host, &self.config, scope)?;
+        let lua = build_sandboxed_vm(plugin, self, scope)?;
 
         let hooks_table = load_hooks_table(&lua, plugin)?;
         let Some(func) = hooks_table
@@ -676,21 +738,16 @@ const fn target_matches(plugin_target: PluginTarget, host_target: PluginTarget) 
     )
 }
 
-fn prepare_plugin(
-    loaded: LoadedManifest,
-    host: &Arc<dyn HostBridge>,
-    config: &RuntimeConfig,
-) -> PluginResult<LoadedPlugin> {
-    let overrides = config.plugin_configs.get(&loaded.manifest.id);
+fn prepare_plugin(loaded: LoadedManifest, engine: &PluginEngine) -> PluginResult<LoadedPlugin> {
+    let overrides = engine.config.plugin_configs.get(&loaded.manifest.id);
     let resolved_config = loaded.resolve_config(overrides)?;
-    prepare_with_config(loaded, resolved_config, host, config).map(|(plugin, _)| plugin)
+    prepare_with_config(loaded, resolved_config, engine).map(|(plugin, _)| plugin)
 }
 
 fn prepare_with_config(
     loaded: LoadedManifest,
     resolved_config: Value,
-    host: &Arc<dyn HostBridge>,
-    config: &RuntimeConfig,
+    engine: &PluginEngine,
 ) -> PluginResult<(LoadedPlugin, Vec<String>)> {
     let source = loaded.source.read()?;
     let bytecode = compile_source(&loaded.manifest.id, &source)?;
@@ -700,7 +757,7 @@ fn prepare_with_config(
         config: Arc::new(resolved_config),
         enabled: true,
     };
-    let functions = verify_plugin_loads(&plugin, host, config)?;
+    let functions = verify_plugin_loads(&plugin, engine)?;
     Ok((plugin, functions))
 }
 
@@ -716,18 +773,15 @@ fn compile_source(plugin_id: &str, source: &str) -> PluginResult<Vec<u8>> {
         .map_err(|e| map_lua_err(plugin_id, "init", &e))
 }
 
-fn verify_plugin_loads(
-    plugin: &LoadedPlugin,
-    host: &Arc<dyn HostBridge>,
-    config: &RuntimeConfig,
-) -> PluginResult<Vec<String>> {
+fn verify_plugin_loads(plugin: &LoadedPlugin, engine: &PluginEngine) -> PluginResult<Vec<String>> {
     let scope = HookScope {
         owner_id: None,
         item_id: None,
-        deadline: Instant::now() + config.sync_timeout,
-        http_timeout: config.http_timeout,
+        deadline: Instant::now() + engine.config.sync_timeout,
+        http_timeout: engine.config.http_timeout,
+        call_stack: &[],
     };
-    let lua = build_sandboxed_vm(plugin, host, config, scope)?;
+    let lua = build_sandboxed_vm(plugin, engine, scope)?;
     let table = load_hooks_table(&lua, plugin)?;
     let mut functions = Vec::new();
     for pair in table.pairs::<LuaValue, LuaValue>() {
@@ -750,9 +804,9 @@ pub fn check_plugin_dir(dir: &Path) -> PluginResult<PluginInfo> {
         .map(|(key, spec)| (key.clone(), placeholder_value(spec.field_type)))
         .collect();
     let resolved = loaded.resolve_config(Some(&placeholders))?;
-    let host: Arc<dyn HostBridge> = Arc::new(DefaultHostBridge);
-    let (plugin, functions) =
-        prepare_with_config(loaded, resolved, &host, &RuntimeConfig::default())?;
+    let engine =
+        PluginEngine::without_plugins(RuntimeConfig::default(), Arc::new(DefaultHostBridge));
+    let (plugin, functions) = prepare_with_config(loaded, resolved, &engine)?;
     for hook in &plugin.loaded.manifest.hooks {
         if !functions.iter().any(|name| name == hook.as_str()) {
             return Err(PluginError::Manifest {
@@ -799,12 +853,11 @@ fn load_hooks_table(lua: &Lua, plugin: &LoadedPlugin) -> PluginResult<Table> {
 
 fn build_sandboxed_vm(
     plugin: &LoadedPlugin,
-    host: &Arc<dyn HostBridge>,
-    config: &RuntimeConfig,
+    engine: &PluginEngine,
     scope: HookScope<'_>,
 ) -> PluginResult<Lua> {
     let plugin_id = &plugin.loaded.manifest.id;
-    build_sandboxed_vm_inner(plugin, host, config, scope).map_err(|e| PluginError::Runtime {
+    build_sandboxed_vm_inner(plugin, engine, scope).map_err(|e| PluginError::Runtime {
         plugin: plugin_id.clone(),
         message: e.to_string(),
     })
@@ -812,12 +865,11 @@ fn build_sandboxed_vm(
 
 fn build_sandboxed_vm_inner(
     plugin: &LoadedPlugin,
-    host: &Arc<dyn HostBridge>,
-    config: &RuntimeConfig,
+    engine: &PluginEngine,
     scope: HookScope<'_>,
 ) -> mlua::Result<Lua> {
     let lua = Lua::new_with(StdLib::ALL_SAFE, LuaOptions::default())?;
-    lua.set_memory_limit(config.memory_limit_bytes)?;
+    lua.set_memory_limit(engine.config.memory_limit_bytes)?;
 
     let deadline = scope.deadline;
     lua.set_interrupt(move |_| {
@@ -828,7 +880,7 @@ fn build_sandboxed_vm_inner(
         }
     });
 
-    let mimir_table = build_mimir_global(&lua, plugin, host, config, scope)?;
+    let mimir_table = build_mimir_global(&lua, plugin, engine, scope)?;
     let globals = lua.globals();
     globals.set("require", LuaValue::Nil)?;
     globals.set("mimir", mimir_table)?;
@@ -840,11 +892,11 @@ fn build_sandboxed_vm_inner(
 fn build_mimir_global(
     lua: &Lua,
     plugin: &LoadedPlugin,
-    host: &Arc<dyn HostBridge>,
-    config: &RuntimeConfig,
+    engine: &PluginEngine,
     scope: HookScope<'_>,
 ) -> mlua::Result<Table> {
     let plugin_id = plugin.loaded.manifest.id.as_str();
+    let host = &engine.host;
     let mimir = lua.create_table()?;
 
     mimir.set("plugin_id", plugin_id)?;
@@ -870,7 +922,7 @@ fn build_mimir_global(
     )?;
     mimir.set(
         "http",
-        build_http_table(lua, &plugin.loaded, host, config, scope)?,
+        build_http_table(lua, &plugin.loaded, host, &engine.config, scope)?,
     )?;
     mimir.set("json", build_json_table(lua)?)?;
     mimir.set("base64", build_base64_table(lua)?)?;
@@ -883,6 +935,10 @@ fn build_mimir_global(
     mimir.set(
         "items",
         build_items_table(lua, &plugin.loaded, host, scope)?,
+    )?;
+    mimir.set(
+        "plugins",
+        build_plugins_table(lua, &plugin.loaded, engine, scope)?,
     )?;
 
     Ok(mimir)

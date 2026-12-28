@@ -408,6 +408,7 @@ fn access(permission: &str) -> &str {
         "auth.provide" => "handles sign-in",
         "env.read" => "reads environment variables",
         "kv" => "keeps its own data",
+        "plugins.call" => "runs other plugins",
         other => other,
     }
 }

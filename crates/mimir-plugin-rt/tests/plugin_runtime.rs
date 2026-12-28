@@ -9,7 +9,10 @@ use mimir_plugin_rt::{
     PluginError, PluginRegistry, PluginResult, PluginTarget, RuntimeConfig, check_plugin_dir,
     generate_luau_sdk,
 };
-use mimir_protocol::{Actor, ActorRole, ItemStatus, ItemSummary, JobStage, Visibility};
+use mimir_protocol::{
+    Actor, ActorRole, CollectionKind, CollectionSummary, ItemStatus, ItemSummary, JobStage,
+    Visibility,
+};
 use mlua::Lua;
 use mlua::chunk::ChunkMode;
 use serde_json::{Map, Value, json};
@@ -779,6 +782,7 @@ fn check_plugin_dir_accepts_bundled_plugins_and_rejects_broken_ones() {
         "extractor-web",
         "classifier-system1",
         "taxonomy-gardener",
+        "llm-openai",
     ] {
         let info = check_plugin_dir(&workspace_plugins_dir().join(id))
             .unwrap_or_else(|e| panic!("{id}: {e}"));
@@ -933,4 +937,241 @@ async fn precompiled_plugins_reload_with_updated_config_and_hide_secrets() {
         )
     );
     assert_eq!(secrets(&updated).2, vec!["password".to_string()]);
+}
+
+const RELAY_SOURCE: &str = r#"
+local function follow(route, action, input)
+    local target = table.remove(route, 1)
+    if #route > 0 then
+        return mimir.plugins.action(target, "relay", { route = route, action = action, input = input })
+    end
+    return mimir.plugins.action(target, action, input)
+end
+
+local ACTIONS = {}
+
+function ACTIONS.relay(ctx)
+    return follow(ctx.input.route, ctx.input.action, ctx.input.input)
+end
+
+function ACTIONS.echo(ctx)
+    mimir.kv.set("called", true)
+    return {
+        plugin = mimir.plugin_id,
+        input = ctx.input,
+        has_input = ctx.input ~= nil,
+        collections = #ctx.collections,
+    }
+end
+
+function ACTIONS.nothing()
+    return nil
+end
+
+function ACTIONS.spin()
+    while true do end
+end
+
+return {
+    ["plugin.action"] = function(ctx)
+        return ACTIONS[ctx.action](ctx)
+    end,
+    ["item.classify"] = function()
+        local ok, problem = pcall(mimir.plugins.action, "bravo", "spin")
+        return { title = if ok then "finished" else tostring(problem) }
+    end,
+    ["auth.resolve"] = function()
+        return mimir.plugins.action("bravo", "echo")
+    end,
+}
+"#;
+
+fn relay_config(root: &Path) -> RuntimeConfig {
+    let plugins = [
+        ("alpha", &["plugin.action", "item.classify"][..], true),
+        ("bravo", &["plugin.action"], true),
+        ("charlie", &["plugin.action"], true),
+        ("delta", &["plugin.action"], true),
+        ("echo", &["plugin.action"], true),
+        ("gate", &["auth.resolve"], true),
+        ("loner", &["plugin.action"], false),
+        ("sleeper", &["plugin.action"], true),
+    ];
+    for (id, hooks, can_call) in plugins {
+        let mut permissions = vec!["kv", "items.enrich", "auth.provide"];
+        permissions.extend(can_call.then_some("plugins.call"));
+        let manifest = json!({
+            "id": id,
+            "name": id,
+            "version": "0.1.0",
+            "target": "server",
+            "hooks": hooks,
+            "permissions": permissions,
+        });
+        write_plugin(root, id, &manifest.to_string(), RELAY_SOURCE);
+    }
+    let enabled = plugins.map(|(id, _, _)| id.to_string());
+    RuntimeConfig {
+        plugin_dirs: vec![root.to_path_buf()],
+        enabled: Some(enabled.into_iter().filter(|id| id != "sleeper").collect()),
+        ..RuntimeConfig::default()
+    }
+}
+
+fn relay(route: &[&str], action: &str, input: &Value) -> PluginActionContext {
+    let input = json!({ "route": route, "action": action, "input": input });
+    action_context("relay", input)
+}
+
+#[tokio::test]
+async fn plugins_call_the_actions_of_other_plugins_as_the_same_owner() {
+    let dir = tempdir().unwrap();
+    let host = Arc::new(MockHost::with_env(&[]));
+    let registry = PluginRegistry::load(
+        relay_config(dir.path()),
+        Arc::clone(&host) as Arc<dyn HostBridge>,
+    )
+    .unwrap();
+    let mut request = relay(
+        &["bravo", "charlie", "delta"],
+        "echo",
+        &json!({ "ids": [1, 2] }),
+    );
+    request.collections = vec![CollectionSummary {
+        id: "c-1".into(),
+        owner_id: "alice".into(),
+        name: "Shelf".into(),
+        kind: CollectionKind::Manual,
+        query: None,
+        visibility: Visibility::Private,
+        created_at: 0,
+        updated_at: 0,
+    }];
+
+    let echoed = registry
+        .run_action_hook("alpha", "alice", &request)
+        .await
+        .unwrap();
+    assert_eq!(
+        echoed,
+        json!({
+            "plugin": "delta",
+            "input": { "ids": [1, 2] },
+            "has_input": true,
+            "collections": 0,
+        })
+    );
+    assert_eq!(
+        host.kv_get("delta", "alice", "called").await.unwrap(),
+        Some(json!(true))
+    );
+
+    let call = |action| relay(&["bravo"], action, &Value::Null);
+    let bare = registry
+        .run_action_hook("alpha", "alice", &call("echo"))
+        .await
+        .unwrap();
+    assert_eq!(bare["has_input"], json!(false));
+    let nothing = registry
+        .run_action_hook("alpha", "alice", &call("nothing"))
+        .await
+        .unwrap();
+    assert_eq!(nothing, Value::Null);
+}
+
+#[tokio::test]
+async fn plugin_calls_reject_missing_rights_bad_targets_cycles_and_deep_chains() {
+    let dir = tempdir().unwrap();
+    let registry =
+        PluginRegistry::load(relay_config(dir.path()), Arc::new(MockHost::with_env(&[]))).unwrap();
+
+    let denied = registry
+        .run_action_hook("loner", "alice", &relay(&["bravo"], "echo", &Value::Null))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &denied,
+            PluginError::PermissionDenied { plugin, permission }
+                if plugin == "loner" && permission == "plugins.call"
+        ),
+        "{denied}"
+    );
+
+    let cases: [(&[&str], &str, &str); 8] = [
+        (&["ghost"], "echo", "plugin not found: ghost"),
+        (&["sleeper"], "echo", "plugin not found: sleeper (disabled)"),
+        (&["gate"], "echo", "does not declare plugin.action"),
+        (&[" "], "echo", "requires a plugin id and an action"),
+        (&["bravo"], " ", "requires a plugin id and an action"),
+        (&["alpha"], "echo", "plugin call cycle: alpha -> alpha"),
+        (
+            &["bravo", "alpha"],
+            "echo",
+            "plugin call cycle: alpha -> bravo -> alpha",
+        ),
+        (
+            &["bravo", "charlie", "delta", "echo"],
+            "echo",
+            "limited to 4 plugins: alpha -> bravo -> charlie -> delta -> echo",
+        ),
+    ];
+    for (route, action, expected) in cases {
+        let error = registry
+            .run_action_hook("alpha", "alice", &relay(route, action, &Value::Null))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, PluginError::Runtime { plugin, .. } if plugin == "alpha"),
+            "{error}"
+        );
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+
+    let unowned = registry
+        .resolve_auth("gate", &AuthRequest::default())
+        .await
+        .unwrap_err();
+    assert!(
+        unowned.to_string().contains("requires an owner scope"),
+        "{unowned}"
+    );
+}
+
+#[tokio::test]
+async fn plugin_calls_never_outlive_the_deadline_of_the_caller() {
+    let dir = tempdir().unwrap();
+    let short = Duration::from_millis(100);
+    let long = Duration::from_secs(60);
+    let load = |async_timeout, action_timeout| {
+        let config = RuntimeConfig {
+            async_timeout,
+            action_timeout,
+            ..relay_config(dir.path())
+        };
+        PluginRegistry::load(config, Arc::new(MockHost::with_env(&[]))).unwrap()
+    };
+    let context = sample_hook_context();
+    let started = std::time::Instant::now();
+
+    let late = load(short, long)
+        .run_enrichment_hook("alpha", JobStage::Classify, &context)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&late, PluginError::Timeout { plugin, .. } if plugin == "alpha"),
+        "{late}"
+    );
+
+    let capped = load(long, short)
+        .run_enrichment_hook("alpha", JobStage::Classify, &context)
+        .await
+        .unwrap()
+        .unwrap();
+    let title = capped.title.unwrap();
+    assert!(
+        title.contains("plugin bravo timed out during plugin.action"),
+        "{title}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
 }

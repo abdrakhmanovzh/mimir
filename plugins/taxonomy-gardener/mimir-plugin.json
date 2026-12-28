@@ -6,8 +6,12 @@
   "entry": "init.luau",
   "priority": 60,
   "hooks": ["plugin.action"],
-  "permissions": ["items.read", "env.read", "network", "network.local"],
+  "permissions": ["items.read", "env.read", "network", "network.local", "plugins.call"],
   "config_schema": {
+    "llm_plugin": {
+      "type": "string",
+      "default": ""
+    },
     "base_url": {
       "type": "string",
       "default": "https://generativelanguage.googleapis.com/v1beta/openai"

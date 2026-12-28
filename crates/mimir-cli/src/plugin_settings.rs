@@ -103,6 +103,7 @@ pub fn gardener_settings(plugin: &PluginInfo) -> SavedGardener {
     Saved {
         settings: GardenerSettings {
             enabled: plugin.enabled,
+            llm_plugin: config.text("llm_plugin"),
             base_url: config.text("base_url").unwrap_or(defaults.base_url),
             model: config.text("model").unwrap_or(defaults.model),
             api_key: None,
@@ -168,6 +169,7 @@ pub fn classifier_request(change: &SettingsChange<AiClassifierSettings>) -> Upda
 pub fn gardener_request(change: &SettingsChange<GardenerSettings>) -> UpdatePluginRequest {
     let settings = &change.settings;
     let mut config = Map::new();
+    config.insert("llm_plugin".into(), json!(settings.llm_plugin));
     config.insert("base_url".into(), json!(settings.base_url.trim()));
     config.insert("model".into(), json!(settings.model.trim()));
     config.insert("max_items".into(), json!(settings.max_items));
@@ -228,7 +230,9 @@ pub fn validate_classifier(settings: &AiClassifierSettings) -> Result<(), String
 }
 
 pub fn validate_gardener(settings: &GardenerSettings) -> Result<(), String> {
-    validate_endpoint(&settings.base_url, &settings.model)?;
+    if settings.llm_plugin.is_none() {
+        validate_endpoint(&settings.base_url, &settings.model)?;
+    }
     if !(1..=MAX_GARDENER_ITEMS).contains(&settings.max_items) {
         return Err(format!(
             "Max items must be from 1 to {MAX_GARDENER_ITEMS}, not {}",

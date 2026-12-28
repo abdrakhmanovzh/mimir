@@ -9,19 +9,20 @@ use mimir_protocol::{ErrorResponse, PluginActionResponse};
 use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
 
-use crate::common::{TestApp, TestAppBuilder, detail, id_of};
+use crate::common::{TestApp, TestAppBuilder, TestPlugin, detail, id_of};
 
 const CLASSIFIER: &str = "classifier-system1";
 const GARDENER: &str = "taxonomy-gardener";
+pub const OPENAI: &str = "llm-openai";
 const PROPOSE: &str = "/v1/plugins/taxonomy-gardener/actions/propose";
-const COMPLETIONS: &str = "/v1/chat/completions";
+pub const COMPLETIONS: &str = "/v1/chat/completions";
 const SYSTEM_ONE: &str = "/v1/systemone";
-const API_KEY: &str = "sk-garden";
+pub const API_KEY: &str = "sk-garden";
 
-struct Call {
-    path: String,
-    authorization: Option<String>,
-    body: Value,
+pub struct Call {
+    pub path: String,
+    pub authorization: Option<String>,
+    pub body: Value,
 }
 
 #[derive(Clone)]
@@ -30,13 +31,13 @@ struct Script {
     calls: Arc<Mutex<Vec<Call>>>,
 }
 
-struct Model {
+pub struct Model {
     addr: SocketAddr,
     script: Script,
 }
 
 impl Model {
-    async fn start() -> Self {
+    pub async fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let script = Script {
@@ -51,20 +52,20 @@ impl Model {
         Self { addr, script }
     }
 
-    fn base_url(&self) -> String {
+    pub fn base_url(&self) -> String {
         format!("http://{}/v1", self.addr)
     }
 
-    fn reply_with(&self, status: StatusCode, body: impl Into<String>) {
+    pub fn reply_with(&self, status: StatusCode, body: impl Into<String>) {
         *self.script.reply.lock().unwrap() = (status, body.into());
     }
 
-    fn complete_with(&self, content: &str) {
+    pub fn complete_with(&self, content: &str) {
         let reply = json!({ "choices": [{ "message": { "content": content } }] });
         self.reply_with(StatusCode::OK, reply.to_string());
     }
 
-    fn take_calls(&self) -> Vec<Call> {
+    pub fn take_calls(&self) -> Vec<Call> {
         std::mem::take(&mut *self.script.calls.lock().unwrap())
     }
 
@@ -99,8 +100,8 @@ async fn propose(app: &TestApp, input: Value) -> Value {
     response.json::<PluginActionResponse>().result
 }
 
-async fn failure(app: &TestApp, path: &str) -> String {
-    let response = app.post(path, json!({})).await;
+pub async fn failure(app: &TestApp, path: &str, input: Value) -> String {
+    let response = app.post(path, json!({ "input": input })).await;
     assert_eq!(response.status, StatusCode::INTERNAL_SERVER_ERROR);
     response.json::<ErrorResponse>().message
 }
@@ -313,12 +314,17 @@ async fn propose_reports_model_failures_without_leaking_the_key() {
         ),
     ] {
         model.reply_with(status, body);
-        let message = failure(&app, PROPOSE).await;
+        let message = failure(&app, PROPOSE, Value::Null).await;
         assert!(message.contains(expected), "{message}");
         assert!(!message.contains(API_KEY), "{message}");
     }
 
-    let unknown = failure(&app, "/v1/plugins/taxonomy-gardener/actions/prune").await;
+    let unknown = failure(
+        &app,
+        "/v1/plugins/taxonomy-gardener/actions/prune",
+        Value::Null,
+    )
+    .await;
     assert!(
         unknown.contains("unknown gardener action \"prune\""),
         "{unknown}"
@@ -487,5 +493,111 @@ async fn propose_shows_the_classifier_mistakes_the_person_corrected() {
             plain.get("auto_tags")
         ]),
         json!([[], [], null])
+    );
+}
+
+fn delegate_to(llm_plugin: &str) -> TestAppBuilder {
+    let config = json!({ "llm_plugin": llm_plugin, "model": "unused", "api_key_env": "UNSET" });
+    TestApp::builder()
+        .builtin(GARDENER)
+        .plugin_config(GARDENER, config.as_object().unwrap().clone())
+}
+
+#[tokio::test]
+async fn propose_asks_the_model_of_the_chosen_llm_plugin() {
+    let model = Model::start().await;
+    let provider = json!({
+        "base_url": model.base_url(),
+        "model": "thinker-2",
+        "api_key": API_KEY,
+    });
+    let app = delegate_to(OPENAI)
+        .builtin(OPENAI)
+        .plugin_config(OPENAI, provider.as_object().unwrap().clone())
+        .build()
+        .await;
+    let item = id_of(&app.create_text("sourdough starter", &[]).await);
+    let answer = json!({ "new_tags": [tag("baking", &[&item])] });
+    model.complete_with(&format!("<think>{{bread}}</think>\n{answer}"));
+
+    let proposal = propose(&app, json!({ "tags": ["rust"] })).await;
+    assert_eq!(
+        json!([
+            proposal["model"],
+            proposal["new_tags"][0]["name"],
+            proposal["new_tags"][0]["matching_item_ids"],
+        ]),
+        json!(["thinker-2", "baking", [item]])
+    );
+    let calls = model.take_calls();
+    assert_eq!(calls.len(), 1);
+    let Call {
+        authorization,
+        body,
+        ..
+    } = &calls[0];
+    assert_eq!(authorization.as_deref(), Some("Bearer sk-garden"));
+    assert_eq!(
+        json!([body["model"], body["response_format"], body["temperature"]]),
+        json!(["thinker-2", { "type": "json_object" }, 0.2])
+    );
+    assert_eq!(prompt_of(&calls[0])["tags"], json!(["rust"]));
+
+    model.reply_with(StatusCode::UNAUTHORIZED, format!("bad key {API_KEY}"));
+    let rejected = failure(&app, PROPOSE, Value::Null).await;
+    assert!(
+        rejected.contains("the model returned HTTP 401: bad key [redacted]"),
+        "{rejected}"
+    );
+    assert!(!rejected.contains(API_KEY), "{rejected}");
+}
+
+#[tokio::test]
+async fn propose_accepts_any_plugin_that_implements_complete() {
+    let custom = TestPlugin {
+        id: "llm-custom",
+        manifest: json!({
+            "id": "llm-custom",
+            "name": "Test LLM",
+            "version": "0.1.0",
+            "target": "server",
+            "hooks": ["plugin.action"],
+        }),
+        source: r#"
+return {
+    ["plugin.action"] = function(ctx)
+        assert(ctx.action == "complete" and ctx.input.json and #ctx.input.system > 0)
+        local item = mimir.json.decode(ctx.input.prompt).untagged_items[1]
+        if item.snippet == "stay silent" then
+            return {}
+        end
+        return {
+            text = mimir.json.encode({
+                new_collections = { { name = "Kitchen", matching_item_ids = { item.id } } },
+            }),
+        }
+    end,
+}
+"#,
+    };
+    let app = delegate_to("llm-custom").plugin(custom).build().await;
+    let item = id_of(&app.create_text("sourdough starter", &[]).await);
+
+    let proposal = propose(&app, Value::Null).await;
+    assert_eq!(proposal["model"], json!("llm-custom"));
+    assert_eq!(
+        proposal["new_collections"],
+        json!([{ "name": "Kitchen", "reason": "", "matching_item_ids": [item] }])
+    );
+
+    app.create_text("stay silent", &[]).await;
+    let silent = failure(&app, PROPOSE, Value::Null).await;
+    assert!(silent.contains("returned no message content"), "{silent}");
+
+    let disabled = delegate_to(OPENAI).reuse_storage(&app).build().await;
+    let unavailable = failure(&disabled, PROPOSE, Value::Null).await;
+    assert!(
+        unavailable.contains("plugin not found: llm-openai (disabled)"),
+        "{unavailable}"
     );
 }

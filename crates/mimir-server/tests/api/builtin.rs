@@ -77,6 +77,7 @@ async fn bundled_plugins_serve_without_any_plugin_directory() {
             "auth-token",
             "classifier-system1",
             "extractor-web",
+            "llm-openai",
             "taxonomy-gardener"
         ]
     );

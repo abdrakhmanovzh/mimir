@@ -22,7 +22,7 @@ Contents: [manifest](#manifest) · [config schema and secrets](#config-schema-an
 
 - Unknown top-level fields are ignored without a warning, so check the spelling.
 - When two plugins share an `id`, the last one found wins. A plugin on disk replaces a bundled one completely.
-- Bundled priorities: `auth-none` and `auth-token` 10, `classifier-system1` 50, `taxonomy-gardener` 60, `extractor-web` 80.
+- Bundled priorities: `auth-none` and `auth-token` 10, `classifier-system1` 50, `taxonomy-gardener` and `llm-openai` 60, `extractor-web` 80.
 - `allowed_hosts` takes bare hosts. `example.com` also covers its subdomains, `*.example.com` covers only subdomains, and an IP address matches exactly. Entries with a scheme, port, or path never match.
 
 ## Config schema and secrets
@@ -68,6 +68,7 @@ end
 | `items.write` | `mimir.items.create`, `update`, and `reprocess` |
 | `blobs.read`, `blobs.write` | `mimir.blobs.read`, `mimir.blobs.write` |
 | `kv` | `mimir.kv` |
+| `plugins.call` | `mimir.plugins.action` for any enabled plugin |
 | `env.read` | `mimir.env.get` for any variable |
 | `network` | `mimir.http` to public addresses |
 | `network.local` | `mimir.http` to public, loopback, and private addresses |
@@ -90,7 +91,7 @@ end
 | `ui.commands` | `ClientCommandsContext` | List of commands or `nil` | 200 ms | Logged |
 | `ui.preview` | `ItemDetail` | `ClientPreviewOutput` or `nil` | 200 ms | Logged |
 
-- **`auth.resolve`**: only the plugin named by `[auth].plugin` is called. Header names are lowercase. Compare secrets with `mimir.crypto.constant_time_eq`. `mimir.kv`, `blobs`, and `items` are not available.
+- **`auth.resolve`**: only the plugin named by `[auth].plugin` is called. Header names are lowercase. Compare secrets with `mimir.crypto.constant_time_eq`. `mimir.kv`, `blobs`, `items`, and `plugins` are not available.
 - **`item.ingest.before`**: return the whole draft; an omitted optional field is cleared. `owner_id` cannot change. `error("reason")` rejects the capture. `nil` keeps the draft.
 - **Stages** run in the order extract, classify, post. Plugins in one stage cannot see each other's output from that stage; later stages can. A failed stage is tried 3 times by default. A plugin that returned `nil` runs again on a retry.
 - **`item.updated`** runs after a person, a client, or `mimir.items.update` changes an item, not after pipeline work. `previous` has the editable fields before the change.
@@ -191,6 +192,8 @@ mimir.items.get(id: string) -> ItemDetail?
 mimir.items.create(options: ItemCreateOptions) -> ItemSummary
 mimir.items.update(id: string, patch: ItemUpdateOptions) -> ItemSummary
 mimir.items.reprocess(id: string, plugin_id: string?) -> ItemSummary
+
+mimir.plugins.action(plugin_id: string, action: string, input: any?) -> any?
 ```
 
 - Failures raise errors. Use `pcall`, and convert a caught error with `tostring`.
@@ -201,8 +204,9 @@ mimir.items.reprocess(id: string, plugin_id: string?) -> ItemSummary
 - **image**: reads PNG, JPEG, WebP, and GIF. `thumbnail` takes `max_width`, `max_height` (default 512), and `format` (`png` by default, `jpeg`, or `webp`), and returns `bytes`, `format`, `mime_type`, `width`, and `height`.
 - **blobs**: `write` takes `mime_type`, `bytes`, and optional `role` (`preview` by default, `archive`, or `attachment`), `filename`, `width`, and `height`. It works only in `item.extract`, `item.classify`, and `item.post`. Check `byte_size` before `read`.
 - **items**: `search` takes the search syntax of the vault. `limit` is 50 by default and at most 100. `create` needs `source_url` or `raw_text`. `update` takes `user_note`, `user_title`, `user_category`, `user_tags`, and `removed_tags`, and changes only the fields you pass.
+- **plugins**: runs `plugin.action` of another enabled plugin for the same owner, with that plugin's own permissions and config, an empty `collections`, and the time the caller has left. Cycles and chains of more than 4 plugins raise an error. To ask a language model, call `complete` on an `llm-*` plugin such as `llm-openai` with `{ prompt, system?, model?, temperature?, json? }`; it returns `{ text, model }`.
 
-`mimir.kv`, `http`, `html`, `image`, `blobs`, and `items` are asynchronous. Call them like normal functions inside a hook. They fail at the top level of the script and in coroutines you create.
+`mimir.kv`, `http`, `html`, `image`, `blobs`, `items`, and `plugins` are asynchronous. Call them like normal functions inside a hook. They fail at the top level of the script and in coroutines you create.
 
 ## Sandbox and limits
 
@@ -221,7 +225,7 @@ mimir.items.reprocess(id: string, plugin_id: string?) -> ItemSummary
 
 ## Client plugins
 
-Set `"target": "client"` and declare `ui.commands` or `ui.preview` as both hook and permission. Mimir Desktop loads them from `~/.config/mimir/plugins` and enables all of them unless `[plugins].enabled` in `~/.config/mimir/desktop.toml` lists some. `mimir.kv`, `blobs`, and `items` are not available.
+Set `"target": "client"` and declare `ui.commands` or `ui.preview` as both hook and permission. Mimir Desktop loads them from `~/.config/mimir/plugins` and enables all of them unless `[plugins].enabled` in `~/.config/mimir/desktop.toml` lists some. `mimir.kv`, `blobs`, and `items` are not available, and `mimir.plugins` cannot reach server plugins.
 
 ```lua
 return {

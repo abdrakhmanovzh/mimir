@@ -87,8 +87,9 @@ Changes apply live and are saved on the server. `plugins set` reads each value b
 
 `garden status`, `garden enable`, `garden disable`, `garden configure`, and `garden run` manage the `taxonomy-gardener` plugin. Settings for `garden configure`:
 
-`--enable`, `--disable`, `--url`, `--model`, `--api-key`, `--api-key-stdin`, `--api-key-env`, `--clear-api-key`, `--max-items <1..100>`
+`--enable`, `--disable`, `--url`, `--model`, `--api-key`, `--api-key-stdin`, `--api-key-env`, `--clear-api-key`, `--llm-plugin <plugin-id>`, `--max-items <1..100>`
 
+- `--llm-plugin llm-openai` asks the model of that plugin instead of `--url`; enable the plugin too. `--llm-plugin=` goes back to `--url`.
 - `garden run` reviews recent items and prints a proposal without changing anything.
 - `garden run --apply` runs a review and accepts every suggestion.
 - `garden run --apply --reprocess` also classifies the matching items again.
@@ -172,6 +173,7 @@ Settings for `add` and `edit`:
 | `extractor-web` | Yes | Fetches links and reads titles, summaries, text, and previews |
 | `classifier-system1` | No | Sets the kind and tags, and files items into matching manual collections |
 | `taxonomy-gardener` | No | Proposes better tags and collections on demand |
+| `llm-openai` | No | Answers prompts from other plugins through an OpenAI-compatible endpoint |
 
 ### Actions
 
@@ -180,6 +182,8 @@ Settings for `add` and `edit`:
 **`classifier-system1` `reset_feedback`** takes `{"tag":"web"}` to forget one tag, or no input to forget everything. It returns `{"reset":"web"}` or `{"reset":"all"}`.
 
 **`taxonomy-gardener` `propose`** takes the current `{"tags":[...],"tag_descriptions":{...}}` of the classifier. It returns `analyzed_count`, `untagged_count`, `model`, `new_tags`, `improved_tags`, and `new_collections`, and changes nothing. Prefer `mimir garden run`, which fills in the input.
+
+**`llm-openai` `complete`** takes `{"prompt":"..."}` and optional `system`, `model`, `temperature`, and `json`. It returns `text` and `model`.
 
 An action only runs while its plugin is enabled.
 

@@ -103,6 +103,7 @@ impl AiClassifierSettings {
 #[derive(Clone, PartialEq, Eq)]
 pub struct GardenerSettings {
     pub enabled: bool,
+    pub llm_plugin: Option<String>,
     pub base_url: String,
     pub model: String,
     pub api_key: Option<String>,
@@ -114,6 +115,7 @@ impl Default for GardenerSettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            llm_plugin: None,
             base_url: DEFAULT_GARDENER_BASE_URL.to_string(),
             model: DEFAULT_GARDENER_MODEL.to_string(),
             api_key: None,
@@ -127,6 +129,7 @@ impl fmt::Debug for GardenerSettings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GardenerSettings")
             .field("enabled", &self.enabled)
+            .field("llm_plugin", &self.llm_plugin)
             .field("base_url", &self.base_url)
             .field("model", &self.model)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
@@ -138,7 +141,9 @@ impl fmt::Debug for GardenerSettings {
 
 impl GardenerSettings {
     fn validate(&self) -> Result<(), String> {
-        validate_endpoint("gardener", &self.base_url, &self.model)?;
+        if self.llm_plugin.is_none() {
+            validate_endpoint("gardener", &self.base_url, &self.model)?;
+        }
         if !(1..=MAX_GARDENER_ITEMS).contains(&self.max_items) {
             return Err(format!(
                 "gardener max_items must be from 1 to {MAX_GARDENER_ITEMS}, got {}",
@@ -242,6 +247,7 @@ pub fn load_gardener_settings(path: &Path) -> PlatformResult<GardenerSettings> {
     let defaults = GardenerSettings::default();
     Ok(GardenerSettings {
         enabled: plugin.enabled,
+        llm_plugin: plugin.text("llm_plugin"),
         base_url: plugin.text("base_url").unwrap_or(defaults.base_url),
         model: plugin.text("model").unwrap_or(defaults.model),
         api_key: plugin.text("api_key"),
@@ -254,6 +260,13 @@ pub fn load_gardener_settings(path: &Path) -> PlatformResult<GardenerSettings> {
 }
 
 pub fn save_gardener_settings(path: &Path, settings: &GardenerSettings) -> PlatformResult<()> {
+    let settings = GardenerSettings {
+        llm_plugin: settings
+            .llm_plugin
+            .clone()
+            .filter(|plugin| !plugin.trim().is_empty()),
+        ..settings.clone()
+    };
     settings
         .validate()
         .map_err(|message| invalid_config(path, message))?;
@@ -263,6 +276,7 @@ pub fn save_gardener_settings(path: &Path, settings: &GardenerSettings) -> Platf
         write_texts(
             config,
             [
+                ("llm_plugin", settings.llm_plugin.as_deref()),
                 ("base_url", Some(settings.base_url.as_str())),
                 ("model", Some(settings.model.as_str())),
                 ("api_key", settings.api_key.as_deref()),

@@ -28,9 +28,13 @@ use crate::ui::widgets::{
     segments, settings_word, shelf, text_field, toggle_row,
 };
 
+const LLM_PLUGIN_PREFIX: &str = "llm-";
+const ACTION_HOOK: &str = "plugin.action";
+
 pub struct GardenerForm {
     saved: SavedGardener,
     pub enabled: bool,
+    pub llm_plugin: String,
     pub key: KeyKind,
     pub base_url: TextEdit,
     pub model: TextEdit,
@@ -48,6 +52,7 @@ impl GardenerForm {
         Self {
             saved,
             enabled: draft.enabled,
+            llm_plugin: draft.llm_plugin,
             key: draft.key,
             base_url: TextEdit::new(draft.base_url),
             model: TextEdit::new(draft.model),
@@ -62,6 +67,7 @@ impl GardenerForm {
     fn draft(&self) -> GardenerDraft {
         GardenerDraft {
             enabled: self.enabled,
+            llm_plugin: self.llm_plugin.clone(),
             base_url: self.base_url.text.clone(),
             model: self.model.text.clone(),
             max_items: self.max_items.text.clone(),
@@ -82,6 +88,11 @@ impl GardenerForm {
         self.model.replace_text(draft.model);
         self.api_key.replace_text(draft.api_key);
         self.key = draft.key;
+        self.problem = None;
+    }
+
+    pub fn choose_llm_plugin(&mut self, llm_plugin: String) {
+        self.llm_plugin = llm_plugin;
         self.problem = None;
     }
 
@@ -510,14 +521,44 @@ fn ready(l: &Looks, review: &Review) -> El {
         .child(shelf(rows))
 }
 
+fn installed_plugins(ui: &Ui) -> &[PluginInfo] {
+    ui.recall
+        .plugins
+        .ready()
+        .map_or(&[], |plugins| plugins.as_slice())
+}
+
+fn plugin_name<'a>(ui: &'a Ui, plugin_id: &'a str) -> &'a str {
+    find_plugin(installed_plugins(ui), plugin_id).map_or(plugin_id, |plugin| &plugin.name)
+}
+
+fn llm_plugin_ids<'a>(ui: &'a Ui, form: &'a GardenerForm) -> Vec<&'a str> {
+    let mut ids: Vec<&str> = installed_plugins(ui)
+        .iter()
+        .filter(|plugin| {
+            plugin.id.starts_with(LLM_PLUGIN_PREFIX)
+                && plugin.hooks.iter().any(|hook| hook == ACTION_HOOK)
+        })
+        .map(|plugin| plugin.id.as_str())
+        .collect();
+    let saved = form.saved.settings.llm_plugin.as_deref();
+    for id in [saved.unwrap_or_default(), &form.llm_plugin] {
+        if !id.is_empty() && !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
 fn review(ui: &Ui, l: &Looks, form: &GardenerForm) -> El {
+    let settings = &form.saved.settings;
+    let llm_plugin = settings.llm_plugin.as_deref();
     match &ui.settings.garden {
         Garden::Idle => {
-            let settings = &form.saved.settings;
             let detail = if settings.enabled {
                 format!(
                     "{} reads up to {} and suggests tags and collections.",
-                    settings.model,
+                    llm_plugin.map_or(settings.model.as_str(), |id| plugin_name(ui, id)),
                     counted(
                         usize::try_from(settings.max_items).unwrap_or(usize::MAX),
                         "recent item",
@@ -539,7 +580,11 @@ fn review(ui: &Ui, l: &Looks, form: &GardenerForm) -> El {
             .child(review_heading(
                 l,
                 Some("The review failed"),
-                "Check the model and API key below, then try again.".to_string(),
+                if llm_plugin.is_some() {
+                    "Check the LLM plugin in Settings → Plugins, then try again.".to_string()
+                } else {
+                    "Check the model and API key below, then try again.".to_string()
+                },
             ))
             .child(banner(l, l.theme.danger, reason)),
         Garden::Ready(review) => ready(l, review),
@@ -568,6 +613,131 @@ fn provider_picker(l: &Looks, form: &GardenerForm) -> El {
         })
         .collect::<Vec<_>>();
     labeled(l, "Provider", None, segments(l, "Provider", presets))
+}
+
+fn source_picker(ui: &Ui, l: &Looks, form: &GardenerForm) -> El {
+    let options = [""]
+        .into_iter()
+        .chain(llm_plugin_ids(ui, form))
+        .map(|id| {
+            let (key, name) = if id.is_empty() {
+                ("direct", "Direct")
+            } else {
+                (id, plugin_name(ui, id))
+            };
+            let llm_plugin = id.to_string();
+            segment(
+                l,
+                &format!("gardener-source-{key}"),
+                name,
+                id == form.llm_plugin,
+            )
+            .on_press(move |ui: &mut Ui| {
+                if let Some(form) = form_of(ui) {
+                    form.choose_llm_plugin(llm_plugin.clone());
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    labeled(l, "LLM source", None, segments(l, "LLM source", options))
+}
+
+fn llm_plugin_note(ui: &Ui, l: &Looks, plugin_id: &str) -> El {
+    let quiet = |note: String| {
+        text(note)
+            .font(theme::ui(13.0, 400.0).lh(19.5))
+            .color(l.theme.soft)
+            .wrap_anywhere()
+    };
+    let warning = |note: String| banner(l, l.theme.warning, &note);
+    match find_plugin(installed_plugins(ui), plugin_id) {
+        Some(plugin) if plugin.enabled => quiet(format!(
+            "{} is on. Configure it in Settings → Plugins.",
+            plugin.name
+        )),
+        Some(plugin) => warning(format!(
+            "{} is off. Turn it on in Settings → Plugins before you run a review.",
+            plugin.name
+        )),
+        None if ui.recall.plugins.ready().is_none() => {
+            quiet(format!("Configure {plugin_id} in Settings → Plugins."))
+        }
+        None => warning(format!("This server has no {plugin_id} plugin.")),
+    }
+    .key("gardener-llm-note")
+}
+
+fn items_field(l: &Looks, form: &GardenerForm) -> El {
+    labeled(
+        l,
+        "Items to read",
+        None,
+        text_field(
+            l,
+            ("gardener-max-items", "Items to read"),
+            &form.max_items,
+            "50",
+            |ui| form_of(ui).map(|form| &mut form.max_items),
+        ),
+    )
+}
+
+fn direct_fields(l: &Looks, form: &GardenerForm) -> [El; 4] {
+    let summary = SavedKey::from(&form.saved).summary();
+    [
+        provider_picker(l, form),
+        labeled(
+            l,
+            "Base URL",
+            None,
+            text_field(
+                l,
+                ("gardener-base-url", "Base URL"),
+                &form.base_url,
+                "https://…/v1",
+                |ui| form_of(ui).map(|form| &mut form.base_url),
+            ),
+        ),
+        row()
+            .w_full()
+            .gap(16.0)
+            .child(col().grow(2.0).shrink().min_w(0.0).child(labeled(
+                l,
+                "Model",
+                None,
+                text_field(
+                    l,
+                    ("gardener-model", "Model"),
+                    &form.model,
+                    "model name",
+                    |ui| form_of(ui).map(|form| &mut form.model),
+                ),
+            )))
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .child(items_field(l, form)),
+            ),
+        key_fields(
+            l,
+            "gardener",
+            form.key,
+            &summary,
+            |ui, kind| {
+                if let Some(form) = form_of(ui) {
+                    form.key = kind;
+                    form.problem = None;
+                }
+            },
+            (&form.api_key, &form.api_key_env),
+            (
+                |ui| form_of(ui).map(|form| &mut form.api_key),
+                |ui| form_of(ui).map(|form| &mut form.api_key_env),
+            ),
+        ),
+    ]
 }
 
 fn enabled_switch(l: &Looks, form: &GardenerForm) -> El {
@@ -604,67 +774,13 @@ pub fn view(ui: &Ui, l: &Looks) -> El {
         Some("Nothing changes on its own."),
         [review(ui, l, form)],
     ));
-    let summary = SavedKey::from(&form.saved).summary();
-    let model = [
-        enabled_switch(l, form),
-        provider_picker(l, form),
-        labeled(
-            l,
-            "Base URL",
-            None,
-            text_field(
-                l,
-                ("gardener-base-url", "Base URL"),
-                &form.base_url,
-                "https://…/v1",
-                |ui| form_of(ui).map(|form| &mut form.base_url),
-            ),
-        ),
-        row()
-            .w_full()
-            .gap(16.0)
-            .child(col().grow(2.0).shrink().min_w(0.0).child(labeled(
-                l,
-                "Model",
-                None,
-                text_field(
-                    l,
-                    ("gardener-model", "Model"),
-                    &form.model,
-                    "model name",
-                    |ui| form_of(ui).map(|form| &mut form.model),
-                ),
-            )))
-            .child(col().grow(1.0).shrink().min_w(0.0).child(labeled(
-                l,
-                "Items to read",
-                None,
-                text_field(
-                    l,
-                    ("gardener-max-items", "Items to read"),
-                    &form.max_items,
-                    "50",
-                    |ui| form_of(ui).map(|form| &mut form.max_items),
-                ),
-            ))),
-        key_fields(
-            l,
-            "gardener",
-            form.key,
-            &summary,
-            |ui, kind| {
-                if let Some(form) = form_of(ui) {
-                    form.key = kind;
-                    form.problem = None;
-                }
-            },
-            (&form.api_key, &form.api_key_env),
-            (
-                |ui| form_of(ui).map(|form| &mut form.api_key),
-                |ui| form_of(ui).map(|form| &mut form.api_key_env),
-            ),
-        ),
-    ];
+    let mut model = vec![enabled_switch(l, form), source_picker(ui, l, form)];
+    if form.llm_plugin.is_empty() {
+        model.extend(direct_fields(l, form));
+    } else {
+        model.push(llm_plugin_note(ui, l, &form.llm_plugin));
+        model.push(items_field(l, form));
+    }
     page.child(part(
         l,
         "Model",

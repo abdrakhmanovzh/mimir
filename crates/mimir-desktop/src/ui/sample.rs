@@ -185,6 +185,11 @@ pub const SCENES: &[Scene] = &[
         stage(ui, Appearance::Dark);
         ui.route = Route::Settings(SettingsSection::Gardener);
     }),
+    ("gardener-llm", |ui| {
+        stage(ui, Appearance::Dark);
+        ui.route = Route::Settings(SettingsSection::Gardener);
+        ui.settings.gardener = Some(gardener(Some("llm-openai")));
+    }),
     ("gardener-working", |ui| {
         stage(ui, Appearance::Light);
         ui.route = Route::Settings(SettingsSection::Gardener);
@@ -242,6 +247,7 @@ pub const SCENES: &[Scene] = &[
     ("long-trash", |ui| overfill(ui, "trash")),
     ("long-settings", |ui| overfill(ui, "settings")),
     ("long-gardener", |ui| overfill(ui, "gardener")),
+    ("long-gardener-llm", |ui| overfill(ui, "gardener-llm")),
     ("long-profiles", |ui| overfill(ui, "profiles")),
     ("long-profile-form", |ui| overfill(ui, "profile-form")),
     ("long-plugins", |ui| overfill(ui, "plugins")),
@@ -724,6 +730,20 @@ fn plugins() -> Vec<PluginInfo> {
             &["item.enrich"],
             &["blobs.read"],
         ),
+        plugin(
+            "llm-openai",
+            "OpenAI-Compatible LLM",
+            true,
+            &["plugin.action"],
+            &["env.read", "network"],
+        ),
+        plugin(
+            "llm-local",
+            "Local LLM",
+            false,
+            &["plugin.action"],
+            &["network.local"],
+        ),
     ]
 }
 
@@ -1076,17 +1096,7 @@ fn stage(ui: &mut Ui, appearance: Appearance) {
         },
         has_saved_api_key: true,
     }));
-    ui.settings.gardener = Some(GardenerForm::new(Saved {
-        settings: GardenerSettings {
-            enabled: true,
-            base_url: "https://api.openai.com/v1".to_string(),
-            model: "gpt-6-luna".to_string(),
-            api_key: None,
-            api_key_env: Some("MIMIR_GARDENER_KEY".to_string()),
-            max_items: 60,
-        },
-        has_saved_api_key: false,
-    }));
+    ui.settings.gardener = Some(gardener(None));
     ui.images.attach(Arc::new(|| {}));
     let state = ui.recall.clone();
     ui.images.sync(&state);
@@ -1171,6 +1181,21 @@ fn capture(ui: &mut Ui) {
     ui.toast = Some((0, Toast::new(Tone::Success, "Saved")));
     ui.recall.pending_delete = None;
     ui.send(RecallCommand::Refresh);
+}
+
+fn gardener(llm_plugin: Option<&str>) -> GardenerForm {
+    GardenerForm::new(Saved {
+        settings: GardenerSettings {
+            enabled: true,
+            llm_plugin: llm_plugin.map(str::to_string),
+            base_url: "https://api.openai.com/v1".to_string(),
+            model: "gpt-6-luna".to_string(),
+            api_key: None,
+            api_key_env: Some("MIMIR_GARDENER_KEY".to_string()),
+            max_items: 60,
+        },
+        has_saved_api_key: false,
+    })
 }
 
 fn review() -> Garden {

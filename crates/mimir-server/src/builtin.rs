@@ -17,5 +17,6 @@ pub fn bundled_plugins() -> Vec<EmbeddedPlugin> {
         bundled!("extractor-web"),
         bundled!("classifier-system1"),
         bundled!("taxonomy-gardener"),
+        bundled!("llm-openai"),
     ]
 }

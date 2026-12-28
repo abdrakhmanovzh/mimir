@@ -598,6 +598,7 @@ fn gardener_settings_edit_only_the_gardener_and_stay_private() {
     let read = || -> toml::Table { fs::read_to_string(&path).unwrap().parse().unwrap() };
     let gardener = GardenerSettings {
         enabled: true,
+        llm_plugin: None,
         base_url: "https://api.example.com/v1".into(),
         model: "thinker-1".into(),
         api_key: Some("sk-secret".into()),
@@ -662,6 +663,19 @@ fn gardener_settings_edit_only_the_gardener_and_stay_private() {
         assert_eq!(load_gardener_settings(&path).unwrap(), settings);
         assert_eq!(load_ai_settings(&path).unwrap(), classifier);
     }
+
+    let delegated = GardenerSettings {
+        llm_plugin: Some("llm-openai".into()),
+        ..load_gardener_settings(&path).unwrap()
+    };
+    save_gardener_settings(&path, &delegated).unwrap();
+    assert_eq!(load_gardener_settings(&path).unwrap(), delegated);
+    let direct = GardenerSettings {
+        llm_plugin: Some(" ".into()),
+        ..delegated
+    };
+    save_gardener_settings(&path, &direct).unwrap();
+    assert_eq!(read(), expected);
 }
 
 #[test]

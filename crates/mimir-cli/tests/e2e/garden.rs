@@ -71,3 +71,58 @@ async fn garden_run_starts_and_stops_the_local_server_when_none_is_running() {
         "the server started for the command is still running"
     );
 }
+
+#[tokio::test]
+async fn garden_run_uses_the_llm_plugin_until_it_is_cleared() {
+    let vault = GardenVault::new().await;
+    vault.enable_classifier().await;
+    let direct = vault.enable_gardener().await;
+    let server = LiveServer::serve(ServerSetup {
+        bind: vault.bind.clone(),
+        auth_plugin: "auth-none".into(),
+        enabled: vec![
+            "auth-none".into(),
+            "classifier-system1".into(),
+            "taxonomy-gardener".into(),
+            "llm-openai".into(),
+        ],
+        plugin_configs: BTreeMap::from([(
+            "llm-openai".to_string(),
+            serde_json::Map::from_iter([
+                ("base_url".to_string(), vault.models.clone().into()),
+                ("model".to_string(), "delegate".into()),
+            ]),
+        )]),
+        data_dir: None,
+        runs_jobs: false,
+        token: None,
+        config_path: Some(vault.server_config()),
+    })
+    .await;
+    server.create_text("sourdough starter").await;
+
+    let delegated = vault
+        .run("garden configure --enable --llm-plugin llm-openai", "")
+        .await
+        .unwrap();
+    assert!(delegated.contains("LLM plugin llm-openai"), "{delegated}");
+    for unused in ["Base URL", "Model", "API key"] {
+        assert!(!delegated.contains(unused), "{delegated}");
+    }
+    let saved = load_gardener_settings(&vault.server_config()).unwrap();
+    assert_eq!(saved.llm_plugin.as_deref(), Some("llm-openai"));
+    let proposed = vault.run("garden run", "").await.unwrap();
+    assert!(proposed.contains("with delegate"), "{proposed}");
+
+    let command = format!(
+        "garden configure --llm-plugin= --url {} --model thinker",
+        vault.models
+    );
+    let restored = vault.run(&command, "").await.unwrap();
+    assert!(!restored.contains("LLM plugin"), "{restored}");
+    assert!(direct.contains("Base URL") && restored.contains("Base URL"));
+    let saved = load_gardener_settings(&vault.server_config()).unwrap();
+    assert_eq!(saved.llm_plugin, None);
+    let proposed = vault.run("garden run", "").await.unwrap();
+    assert!(proposed.contains("with thinker"), "{proposed}");
+}

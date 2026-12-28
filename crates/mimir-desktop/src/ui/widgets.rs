@@ -357,6 +357,7 @@ pub fn segments(l: &Looks, name: &str, options: impl IntoIterator<Item = El>) ->
         .role("radiogroup")
         .label(name)
         .self_start()
+        .max_w_frac(1.0)
         .padding(SEGMENT_INSET)
         .gap(2.0)
         .radius(CONTROL_RADIUS)
@@ -373,15 +374,18 @@ pub fn segment(l: &Looks, key: &str, name: &str, is_active: bool) -> El {
         .checked(is_active)
         .key(key)
         .h(SEGMENT_HEIGHT)
+        .max_w_frac(1.0)
         .px(10.0)
         .center()
         .radius(SEGMENT_RADIUS)
         .focus_ring(RING_WIDTH, 1.0, t.ring())
-        .child(text(name).font(theme::ui(13.0, 500.0)).color(if is_active {
-            t.ink
-        } else {
-            t.soft
-        }));
+        .child(
+            text(name)
+                .font(theme::ui(13.0, 500.0))
+                .color(if is_active { t.ink } else { t.soft })
+                .truncate()
+                .shrink(),
+        );
     if is_active {
         option = option.fill(t.selected);
     } else {

@@ -83,6 +83,8 @@ Garden commands:
 
 Garden settings:
   --enable, --disable            Turn the gardener on or off
+  --llm-plugin <plugin-id>       Ask the model of this plugin, e.g. llm-openai, instead of --url;
+                                 \"\" goes back to --url
   --url <url>                    OpenAI-compatible endpoint, e.g. https://api.openai.com/v1
   --model <model>                Reasoning model, e.g. gemini-2.5-flash
   --api-key, --api-key-stdin, --api-key-env, --clear-api-key
@@ -211,7 +213,7 @@ const AI_SETTING_FLAGS: [&str; 15] = [
 
 const GARDEN_FLAGS: [&str; 3] = ["--config", "--profile", "--json"];
 const GARDEN_RUN_FLAGS: [&str; 5] = ["--config", "--profile", "--json", "--apply", "--reprocess"];
-const GARDEN_SETTING_FLAGS: [&str; 12] = [
+const GARDEN_SETTING_FLAGS: [&str; 13] = [
     "--config",
     "--profile",
     "--json",
@@ -223,6 +225,7 @@ const GARDEN_SETTING_FLAGS: [&str; 12] = [
     "--api-key-stdin",
     "--api-key-env",
     "--clear-api-key",
+    "--llm-plugin",
     "--max-items",
 ];
 
@@ -463,6 +466,7 @@ pub struct AiOptions {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GardenChange {
     pub enabled: Option<bool>,
+    pub llm_plugin: Option<String>,
     pub base_url: Option<String>,
     pub model: Option<String>,
     pub api_key: Option<ApiKeySource>,
@@ -658,6 +662,7 @@ pub enum Invocation {
 
 #[derive(Default)]
 struct GardenArguments {
+    llm_plugin: Option<String>,
     max_items: Option<u32>,
     applies: bool,
     reprocesses: bool,
@@ -738,7 +743,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Invocation, 
         } else {
             let value = inline
                 .or_else(|| args.next_if(|next| !next.starts_with("--")))
-                .filter(|value| flag == "--tags" || !value.is_empty());
+                .filter(|value| matches!(flag, "--tags" | "--llm-plugin") || !value.is_empty());
             parsed.set_value(flag, value)?;
         }
         parsed.flags.push(flag.to_string());
@@ -896,6 +901,7 @@ impl Arguments {
                     .map_err(|_| format!("{value:?} is not a number from 0 to 1, e.g. 0.85"))?;
                 self.ai.tag_threshold = Some(threshold);
             }
+            "--llm-plugin" => self.garden.llm_plugin = Some(value.trim().to_string()),
             "--max-items" => {
                 let max_items = value
                     .parse()
@@ -1088,6 +1094,7 @@ impl Arguments {
             ["configure"] => {
                 let change = GardenChange {
                     enabled: self.ai.enabled,
+                    llm_plugin: self.garden.llm_plugin,
                     base_url: self.url,
                     model: self.ai.model,
                     api_key: self.ai.api_key,
@@ -1877,6 +1884,12 @@ mod tests {
                 ..change.clone()
             })
         };
+        let delegated = |plugin: &str| {
+            GardenCommand::Configure(GardenChange {
+                llm_plugin: Some(plugin.into()),
+                ..change.clone()
+            })
+        };
         let run = |applies, reprocesses| GardenCommand::Run {
             applies,
             reprocesses,
@@ -1890,12 +1903,15 @@ mod tests {
                 "configure --enable --url http://a.b/v1 --model m --api-key-env KEY --max-items=12",
                 GardenCommand::Configure(GardenChange {
                     enabled: Some(true),
+                    llm_plugin: None,
                     base_url: Some("http://a.b/v1".into()),
                     model: Some("m".into()),
                     api_key: Some(ApiKeySource::Env("KEY".into())),
                     max_items: Some(12),
                 }),
             ),
+            ("configure --llm-plugin llm-openai", delegated("llm-openai")),
+            ("configure --llm-plugin=", delegated("")),
             ("run", run(false, false)),
             ("run --apply", run(true, false)),
             ("run --reprocess --apply", run(true, true)),
@@ -2326,6 +2342,8 @@ mod tests {
             "garden enable --max-items 5",
             "garden configure",
             "garden configure --apply",
+            "garden configure --llm-plugin",
+            "garden enable --llm-plugin llm-openai",
             "garden configure --max-items",
             "garden configure --max-items -1",
             "garden configure --protocol openai",

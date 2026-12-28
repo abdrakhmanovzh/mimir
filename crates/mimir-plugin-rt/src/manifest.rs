@@ -51,6 +51,8 @@ pub enum Permission {
     NetworkLocal,
     #[serde(rename = "kv")]
     Kv,
+    #[serde(rename = "plugins.call")]
+    PluginsCall,
     #[serde(rename = "ui.commands")]
     UiCommands,
     #[serde(rename = "ui.preview")]
@@ -71,6 +73,7 @@ impl Permission {
             Self::Network => "network",
             Self::NetworkLocal => "network.local",
             Self::Kv => "kv",
+            Self::PluginsCall => "plugins.call",
             Self::UiCommands => "ui.commands",
             Self::UiPreview => "ui.preview",
         }

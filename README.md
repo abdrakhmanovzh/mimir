@@ -40,6 +40,7 @@ All content extraction, preview generation, auto-tagging, and taxonomy maintenan
 - `extractor-web` — fetches links, extracts titles/summaries/cover images, and generates image thumbnails.
 - `classifier-system1` — optional AI classifier that tags incoming items and adapts per-tag thresholds from your tag edits (`item.updated`).
 - `taxonomy-gardener` — optional on-demand review that inspects your vault and corrections to propose cleaner tags and smart collections.
+- `llm-openai` — optional LLM provider for OpenAI-compatible endpoints that other plugins, such as `taxonomy-gardener`, can call.
 - `auth-none` / `auth-token` — pluggable request authentication (`auth-none` for local use, `auth-token` for self-hosted servers).
 
 <details>

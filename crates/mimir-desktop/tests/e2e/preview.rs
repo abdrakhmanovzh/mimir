@@ -348,6 +348,37 @@ fn unsaved_gardener_settings_are_saved_before_suggestions_can_be_applied() {
 }
 
 #[test]
+fn choosing_an_llm_plugin_replaces_the_direct_model_settings() {
+    let play = |events: &[&str]| play_at("gardener-llm", events, "1100x1000");
+    let says = |elements: &[serde_json::Value], words: &str| {
+        elements
+            .iter()
+            .filter_map(|element| element["text"].as_str())
+            .any(|text| text.contains(words))
+    };
+    let direct = ["gardener-provider-Ollama", "gardener-base-url"];
+    let delegated = play(&[]);
+    assert!(says(&delegated, "OpenAI-Compatible LLM reads up to 60"));
+    assert!(says(&delegated, "OpenAI-Compatible LLM is on"));
+    assert!(!says(&delegated, "gpt-6-luna"));
+    for key in direct {
+        assert!(!shows(&delegated, key), "{key}");
+    }
+    for key in ["gardener-enabled", "gardener-max-items", "garden-run"] {
+        assert!(shows(&delegated, key), "{key}");
+    }
+
+    let off = play(&[&click(&delegated, "gardener-source-llm-local")]);
+    assert!(says(&off, "Local LLM is off") && shows(&off, "gardener-save"));
+
+    let back = play(&[&click(&delegated, "gardener-source-direct")]);
+    assert!(!shows(&back, "gardener-llm-note") && shows(&back, "gardener-save"));
+    for key in direct {
+        assert!(shows(&back, key), "{key}");
+    }
+}
+
+#[test]
 fn typing_a_new_secret_replaces_a_requested_removal() {
     let resting = play("plugin-form", &[]);
     let remove = click(&resting, "plugin-forget-2");

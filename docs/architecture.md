@@ -36,7 +36,8 @@ mimir/
 │   ├── auth-token/         (Bearer token auth for personal VPS hosting)
 │   ├── extractor-web/      (URL sniffer, readability extraction, media metadata, thumbnails)
 │   ├── classifier-system1/ (System 1 decision classifier: kind, tags, collections)
-│   └── taxonomy-gardener/  (System 2 gardener: proposes tags, descriptions, and collections)
+│   ├── taxonomy-gardener/  (System 2 gardener: proposes tags, descriptions, and collections)
+│   └── llm-openai/         (LLM provider for OpenAI-compatible endpoints, called by other plugins)
 └── docs/
     ├── architecture.md
     └── plugins.md
@@ -371,6 +372,7 @@ Every host API call checks the calling plugin's manifest permissions at runtime.
 | Server | `network` | Outbound HTTP to public addresses via `mimir.http` (supports optional `allowed_hosts` restriction) |
 | Server | `network.local` | Everything `network` grants, plus loopback, LAN, and other private addresses |
 | Server | `kv` | Per-plugin persistent key-value storage |
+| Server | `plugins.call` | Run the `plugin.action` hook of other enabled plugins via `mimir.plugins.action` |
 | Client | `ui.commands` | Register launcher commands and quick capture actions |
 | Client | `ui.preview` | Register custom item preview renderers for specific `detected_kind` values |
 
@@ -397,7 +399,7 @@ flowchart LR
 - **`item.post(ctx)`**: Async job stage. Runs after classification for archivers, external sync, or notifications.
 - **`item.updated(ctx)`**: Async notification after a user or client edit (`PATCH /v1/items/:id`, a merged duplicate-URL capture, or `mimir.items.update`). Receives the updated `item`, its `enrichments`, and the `previous` user-editable fields, so learners, sync plugins, and audit logs can react to exactly what changed. The server reads the previous state only when an enabled plugin declares the hook, and pipeline status changes never trigger it.
 - **`item.deleted(ctx)`**: Async cleanup notification.
-- **`plugin.action(ctx)`**: Runs on demand through `POST /v1/plugins/:id/actions/:action`, outside the item pipeline. Receives `{ action, input, collections }` in the calling actor's owner scope and returns any JSON value. Server plugins only.
+- **`plugin.action(ctx)`**: Runs on demand through `POST /v1/plugins/:id/actions/:action`, outside the item pipeline. Receives `{ action, input, collections }` in the calling actor's owner scope and returns any JSON value. Other plugins can run it through `mimir.plugins.action`. Server plugins only.
 
 ### Host Primitives (`mimir` Global in Luau)
 
@@ -466,9 +468,19 @@ The plugin builds each request with `mimir.json` and `mimir.base64`, sends it wi
 
 **Learning from corrections also lives in Luau.** The classifier declares `item.updated` and compares `previous` with the edited item. Removing a tag it applied raises that tag's threshold, adding a tag it scored too low lowers it, and re-adding a tag it applied confirms it. The learned thresholds are kept in the plugin's `mimir.kv` and read once per classification. Every knob is in `config_schema`: `learn_from_feedback`, `learning_rate`, `min_learned_threshold`, `max_learned_threshold`, manual `tag_thresholds` that always win, `kind_descriptions`, and `send_url_preview_image`, which also sends a saved page's cover image to the model. The `feedback_status` and `reset_feedback` actions inspect and clear what it learned.
 
+### Plugin-to-Plugin Calls & LLM Providers
+
+`mimir.plugins.action(plugin_id, action, input)` runs another plugin's `plugin.action` hook and returns its result, so a feature plugin can use a service without containing its protocol or credentials. `PluginRegistry` dispatches the call itself, on the same snapshot of loaded plugins as the caller, so it needs no host bridge and a reload never mixes versions within one call.
+
+- The caller needs `plugins.call` and an owner scope. The target must be enabled and declare `plugin.action`, and runs in its own VM with its own permissions, config, and key-value storage.
+- The target inherits the owner and the caller's remaining deadline, capped at the 90 s action limit. It gets no current item and no `collections`.
+- The registry tracks the chain of calling plugins. It rejects a call to a plugin that is already in the chain, and chains of more than 4 plugins.
+
+LLM providers build on this. A plugin whose id starts with `llm-` handles the action `complete`: it takes `{ prompt, system?, model?, temperature?, json? }` and returns `{ text, model }`. The bundled `llm-openai` does this for OpenAI-compatible endpoints, and a user plugin can do it for any other service or sign-in. The contract is described in `docs/plugins.md`.
+
 ### System 2 Taxonomy Gardener
 
-The classifier can only pick from the tags it is given. `taxonomy-gardener` improves those tags: on request, it sends a batch of recent items to a reasoning model behind an OpenAI-compatible `/chat/completions` endpoint and proposes new tags, sharper descriptions for existing tags, and new manual collections. It is off by default and never runs in the item pipeline.
+The classifier can only pick from the tags it is given. `taxonomy-gardener` improves those tags: on request, it sends a batch of recent items to a reasoning model and proposes new tags, sharper descriptions for existing tags, and new manual collections. It is off by default and never runs in the item pipeline. The model is behind the plugin's own OpenAI-compatible `/chat/completions` endpoint, or behind the LLM provider plugin named by `llm_plugin`.
 
 1. **Propose**: `mimir garden run` or the launcher's gardener (Ctrl+Shift+G) calls the plugin's `propose` action with the current tags and `tag_descriptions`. Items without tags are sent as `untagged_items`, so the model sees which subjects the tags miss. Items the person corrected also show the classifier's `auto_tags`, the `missed_tags` and `rejected_auto_tags`, and a `corrections` summary of false positives, false negatives, and confirmed tags, so the model sharpens the descriptions of the tags that misfire. The plugin validates the model's answer before it returns it.
 2. **Review**: The launcher lists every suggestion with a checkbox. The CLI prints them and changes nothing without `--apply`.
@@ -584,6 +596,7 @@ The views are built from Rune's own elements with the tokens in `theme.rs`; `run
   - **Plugins** (`Settings → Plugins`, or `Plugins` in the command palette): The server's plugins from `GET /v1/plugins`, with their version, hooks, and permissions. Each plugin has an on/off switch (the server rejects disabling the active auth plugin). `Configure` opens the classifier or gardener settings, or, for any other plugin with a config schema, a form built from that schema: switches, text, numbers, comma-separated lists, and JSON objects. Secret fields stay masked, show "Saved (leave blank to keep)" when set, and have Keep / Remove. Only changed fields are sent, through `PATCH /v1/plugins/:id`, and apply live on local and remote profiles alike. Below them, the client plugins loaded by the desktop app, with their status and any load error.
 - **Taxonomy Gardener (Ctrl+Shift+G, `Settings → Gardener`, or `Gardener` in the command palette)**:
   - One page holds the review card and, below it, the gardener's model settings. `Run gardener` saves any changes, enables the plugin if needed, and starts a review. The classifier and gardener forms read their settings from `GET /v1/plugins` and save them with `PATCH /v1/plugins/:id`, so they work on remote profiles and never restart the server. Applying a review updates the classifier's `tags` and `tag_descriptions` the same way.
+  - `LLM source` picks `Direct`, with its own provider, address, model, and key, or an installed `llm-*` plugin. A chosen plugin replaces those fields with a note that says whether it is on, or a warning when it is off or missing; it is set up under `Settings → Plugins`.
   - Review: each suggestion has a checkbox. `Apply` applies the checked ones, `Apply and reprocess` (Ctrl+Enter) also reprocesses the matching items, and `Run again` (Ctrl+R) starts over.
 
 ---
@@ -599,6 +612,7 @@ All built-in plugins use the exact same `mimir-plugin-rt` interface as third-par
 | `extractor-web` | Server | 2 | HEAD/GET content sniffing (direct image/PDF vs HTML), OpenGraph, readability extraction, thumbnail generation. X, YouTube, and Reddit links are read through the site's oEmbed endpoint first and fall back to the page when that fails; `oembed_base_urls` (`twitter`, `youtube`, `reddit`) points them at other endpoints |
 | `classifier-system1` | Server | 2 | System 1 classification in one decision call: kind, tags above a per-tag probability threshold, and filing into matching manual collections. Sends images, screenshots, and web page cover images to the model and falls back to text when it rejects them. Learns per-tag thresholds from the person's tag corrections. Generates no text, so titles and summaries come only from extractors |
 | `taxonomy-gardener` | Server | 4 | On-demand System 2 review of recent items: proposes new tags, sharper tag descriptions, and new manual collections for a person to accept |
+| `llm-openai` | Server | 4 | LLM provider for other plugins: answers the `complete` action through any OpenAI-compatible `/chat/completions` endpoint |
 | `auth-accounts` | Server | 4 | Multi-user accounts, password/passkey/OAuth sessions, JWT/cookie validation |
 | `archiver-web` | Server | 4 | Stores local readable snapshot/assets to protect against link rot |
 | `share-links` | Server | 4 | Public/unlisted share URLs and RSS/JSON feeds for shared items and collections |
@@ -645,6 +659,18 @@ base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
 model = "gemini-2.5-flash"
 api_key_env = "GEMINI_API_KEY"
 max_items = 40
+```
+
+To use an LLM provider plugin instead, enable it as well and name it in `llm_plugin`. The gardener's own endpoint settings are then unused. `mimir garden configure --llm-plugin llm-openai` sets it, and `--llm-plugin ""` clears it:
+
+```toml
+[plugins.config.taxonomy-gardener]
+llm_plugin = "llm-openai"
+
+[plugins.config.llm-openai]
+base_url = "https://api.openai.com/v1"
+model = "gpt-4.1-mini"
+api_key_env = "OPENAI_API_KEY"
 ```
 
 ---

@@ -12,13 +12,16 @@ use crate::error::PluginError;
 use crate::host::{
     BlobWriteRequest, DEFAULT_ITEMS_SEARCH_LIMIT, HostBridge, HttpPolicy, HttpRequest,
     ItemCreateRequest, ItemUpdateRequest, ItemsSearchRequest, MAX_ITEMS_SEARCH_LIMIT,
+    PluginActionContext,
 };
 use crate::html;
 use crate::image_ops::{
     self, DEFAULT_THUMBNAIL_DIMENSION, MAX_THUMBNAIL_DIMENSION, ThumbnailFormat, ThumbnailOptions,
 };
 use crate::manifest::{LoadedManifest, Permission};
-use crate::runtime::{HostTrap, RuntimeConfig, lua_serialize_options};
+use crate::runtime::{HostTrap, PluginEngine, RuntimeConfig, lua_serialize_options};
+
+const MAX_PLUGIN_ACTION_DEPTH: usize = 4;
 
 #[derive(Debug, Clone, Copy)]
 pub struct HookScope<'a> {
@@ -26,6 +29,7 @@ pub struct HookScope<'a> {
     pub item_id: Option<&'a str>,
     pub deadline: Instant,
     pub http_timeout: Duration,
+    pub call_stack: &'a [String],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -418,6 +422,81 @@ pub fn build_items_table(
     table.set("update", update_fn)?;
     table.set("reprocess", reprocess_fn)?;
     Ok(table)
+}
+
+pub fn build_plugins_table(
+    lua: &Lua,
+    manifest: &LoadedManifest,
+    engine: &PluginEngine,
+    scope: HookScope<'_>,
+) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    let access = Access::of(manifest, Permission::PluginsCall);
+    let engine = engine.clone();
+    let owner_id: Option<Arc<str>> = scope.owner_id.map(Arc::from);
+    let call_stack: Arc<[String]> = scope
+        .call_stack
+        .iter()
+        .chain([&manifest.manifest.id])
+        .cloned()
+        .collect();
+    let (deadline, http_timeout) = (scope.deadline, scope.http_timeout);
+
+    let action_fn = lua.create_async_function(
+        move |lua, (plugin_id, action, input): (String, String, LuaValue)| {
+            let engine = engine.clone();
+            let owner_id = owner_id.clone();
+            let call_stack = Arc::clone(&call_stack);
+            async move {
+                access.ensure()?;
+                let owner_id = require_scope(owner_id, "plugins.action requires an owner scope")?;
+                validate_plugin_call(&call_stack, &plugin_id, &action)?;
+                let input: Option<Value> = lua.from_value(input)?;
+                let ctx = PluginActionContext {
+                    action,
+                    input: input.unwrap_or_default(),
+                    collections: Vec::new(),
+                };
+                let caller = HookScope {
+                    owner_id: Some(&owner_id),
+                    item_id: None,
+                    deadline,
+                    http_timeout,
+                    call_stack: &call_stack,
+                };
+                match engine.run_nested_action(&plugin_id, &ctx, caller).await {
+                    Ok(Value::Null) => Ok(LuaValue::Nil),
+                    Ok(result) => lua.to_value_with(&result, lua_serialize_options()),
+                    Err(PluginError::Timeout { .. }) if Instant::now() >= deadline => {
+                        Err(mlua::Error::external(HostTrap::Timeout))
+                    }
+                    Err(err) => Err(host_error(&err)),
+                }
+            }
+        },
+    )?;
+    table.set("action", action_fn)?;
+    Ok(table)
+}
+
+fn validate_plugin_call(call_stack: &[String], plugin_id: &str, action: &str) -> mlua::Result<()> {
+    let reject = |message: String| Err(mlua::Error::RuntimeError(message));
+    if plugin_id.trim().is_empty() || action.trim().is_empty() {
+        return reject("plugins.action requires a plugin id and an action".to_string());
+    }
+    if call_stack.iter().any(|caller| caller == plugin_id) {
+        return reject(format!(
+            "plugin call cycle: {} -> {plugin_id}",
+            call_stack.join(" -> ")
+        ));
+    }
+    if call_stack.len() >= MAX_PLUGIN_ACTION_DEPTH {
+        return reject(format!(
+            "plugin calls are limited to {MAX_PLUGIN_ACTION_DEPTH} plugins: {} -> {plugin_id}",
+            call_stack.join(" -> ")
+        ));
+    }
+    Ok(())
 }
 
 fn item_create_request(options: &Table) -> mlua::Result<ItemCreateRequest> {

@@ -2,11 +2,12 @@ use mimir_platform::{GardenerSettings, MAX_GARDENER_ITEMS};
 
 use super::{GardenerPreset, matching_gardener_preset};
 use crate::ai::draft::{KeyDraft, KeyKind, filled};
-use crate::plugin_settings::{SavedGardener, SettingsChange};
+use crate::plugin_settings::{KeyChange, SavedGardener, SettingsChange};
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct GardenerDraft {
     pub enabled: bool,
+    pub llm_plugin: String,
     pub base_url: String,
     pub model: String,
     pub max_items: String,
@@ -20,6 +21,7 @@ impl From<&SavedGardener> for GardenerDraft {
         let settings = &saved.settings;
         Self {
             enabled: settings.enabled,
+            llm_plugin: settings.llm_plugin.clone().unwrap_or_default(),
             base_url: settings.base_url.clone(),
             model: settings.model.clone(),
             max_items: settings.max_items.to_string(),
@@ -52,17 +54,23 @@ impl GardenerDraft {
         self,
         saved: &SavedGardener,
     ) -> Result<SettingsChange<GardenerSettings>, String> {
+        if let Some(llm_plugin) = filled(&self.llm_plugin) {
+            return Ok(SettingsChange {
+                settings: GardenerSettings {
+                    enabled: self.enabled,
+                    llm_plugin: Some(llm_plugin),
+                    base_url: saved.settings.base_url.clone(),
+                    model: saved.settings.model.clone(),
+                    api_key: None,
+                    api_key_env: None,
+                    max_items: self.max_items()?,
+                },
+                key: KeyChange::Keep,
+            });
+        }
         let base_url = filled(&self.base_url).ok_or("Enter the base URL")?;
         let model = filled(&self.model).ok_or("Enter the model name")?;
-        let max_items = self
-            .max_items
-            .trim()
-            .parse()
-            .ok()
-            .filter(|count| (1..=MAX_GARDENER_ITEMS).contains(count))
-            .ok_or_else(|| {
-                format!("Enter how many items to read, from 1 to {MAX_GARDENER_ITEMS}")
-            })?;
+        let max_items = self.max_items()?;
         let key = KeyDraft {
             kind: self.key,
             api_key: &self.api_key,
@@ -72,6 +80,7 @@ impl GardenerDraft {
         Ok(SettingsChange {
             settings: GardenerSettings {
                 enabled: self.enabled,
+                llm_plugin: None,
                 base_url,
                 model,
                 api_key: None,
@@ -81,13 +90,22 @@ impl GardenerDraft {
             key,
         })
     }
+
+    fn max_items(&self) -> Result<u32, String> {
+        self.max_items
+            .trim()
+            .parse()
+            .ok()
+            .filter(|count| (1..=MAX_GARDENER_ITEMS).contains(count))
+            .ok_or_else(|| format!("Enter how many items to read, from 1 to {MAX_GARDENER_ITEMS}"))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::garden::GARDENER_PRESETS;
-    use crate::plugin_settings::{KeyChange, Saved};
+    use crate::plugin_settings::Saved;
 
     type Edit<'a> = &'a dyn Fn(&mut GardenerDraft);
 
@@ -95,6 +113,7 @@ mod tests {
         Saved {
             settings: GardenerSettings {
                 enabled: true,
+                llm_plugin: None,
                 base_url: "https://api.openai.com/v1".into(),
                 model: "gpt-4.1".into(),
                 api_key: None,
@@ -108,7 +127,7 @@ mod tests {
     #[test]
     fn edited_fields_become_a_change_and_a_blank_key_stays_with_its_server() {
         let saved = saved();
-        let cases: [(Edit<'_>, Result<SettingsChange<GardenerSettings>, &str>); 8] = [
+        let cases: [(Edit<'_>, Result<SettingsChange<GardenerSettings>, &str>); 10] = [
             (
                 &|_| {},
                 Ok(SettingsChange {
@@ -129,6 +148,28 @@ mod tests {
                     },
                     key: KeyChange::Env("GARDEN_KEY".into()),
                 }),
+            ),
+            (
+                &|draft| {
+                    draft.llm_plugin = " llm-openai ".into();
+                    draft.base_url = "https://openrouter.ai/api/v1".into();
+                    draft.model.clear();
+                    draft.key = KeyKind::Env;
+                },
+                Ok(SettingsChange {
+                    settings: GardenerSettings {
+                        llm_plugin: Some("llm-openai".into()),
+                        ..saved.settings.clone()
+                    },
+                    key: KeyChange::Keep,
+                }),
+            ),
+            (
+                &|draft| {
+                    draft.llm_plugin = "llm-openai".into();
+                    draft.max_items = "0".into();
+                },
+                Err("from 1 to 100"),
             ),
             (
                 &|draft| draft.base_url = "https://openrouter.ai/api/v1".into(),
