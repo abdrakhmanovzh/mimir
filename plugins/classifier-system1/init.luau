@@ -3,7 +3,7 @@ local MAX_COLLECTIONS = 64
 local MAX_READ_IMAGE_BYTES = 16 * 1024 * 1024
 local MAX_IMAGE_BYTES = 6 * 1024 * 1024
 local MAX_RESIZED_IMAGE_BYTES = 2 * 1024 * 1024
-local MAX_IMAGE_EDGE = 1600
+local MAX_IMAGE_EDGE = 1024
 local MAX_ERROR_CHARS = 300
 local REDACTED = "[redacted]"
 local FEEDBACK_KEY = "feedback_v1"
@@ -222,7 +222,7 @@ local function find_image(blobs, role, max_bytes)
 	return nil
 end
 
-local function prepare_original_image(blob)
+local function prepare_image(blob)
 	local ok, resized = pcall(mimir.image.thumbnail, blob.bytes, {
 		max_width = MAX_IMAGE_EDGE,
 		max_height = MAX_IMAGE_EDGE,
@@ -240,7 +240,7 @@ end
 local function read_preview(blobs)
 	local preview = find_image(blobs, "preview", MAX_IMAGE_BYTES)
 	local blob = preview and mimir.blobs.read(preview.id)
-	return blob and { mime_type = blob.mime_type, data = blob.bytes }
+	return blob and prepare_image(blob)
 end
 
 local function read_image(ctx)
@@ -251,7 +251,7 @@ local function read_image(ctx)
 	local original = find_image(ctx.blobs, "original", MAX_READ_IMAGE_BYTES)
 	if original then
 		local blob = mimir.blobs.read(original.id)
-		local prepared = blob and prepare_original_image(blob)
+		local prepared = blob and prepare_image(blob)
 		if prepared then
 			return prepared
 		end
@@ -602,8 +602,10 @@ local function decide(state, questions, image)
 	local protocol = select_protocol(mimir.config.protocol)
 	local api_key = resolve_api_key()
 	local response = request_decision(protocol, api_key, state, questions, image)
+	local image_fallback = nil
 	if image and IMAGE_REJECTIONS[response.status] then
 		local reason = describe_failure(response, api_key)
+		image_fallback = reason
 		mimir.log.warn(`model {mimir.config.model} rejected the image, classifying from text only: {reason}`)
 		response = request_decision(protocol, api_key, state, questions)
 	end
@@ -611,7 +613,10 @@ local function decide(state, questions, image)
 		error(describe_failure(response, api_key), 0)
 	end
 	local ok, answers = pcall(parse_answers, response.body, questions)
-	return if ok then answers else error(safe_text(tostring(answers), api_key), 0)
+	if ok then
+		return answers, image_fallback
+	end
+	return error(safe_text(tostring(answers), api_key), 0)
 end
 
 local function unit_number(value)
@@ -949,7 +954,7 @@ return {
 		end
 
 		local learned = learned_feedback()
-		local answers = decide(state, questions, read_image(ctx))
+		local answers, image_fallback = decide(state, questions, read_image(ctx))
 		local kind = answers.detected_kind or {}
 		local category = answers.category or {}
 
@@ -963,6 +968,7 @@ return {
 				model = mimir.config.model,
 				protocol = mimir.config.protocol,
 				scores = collect_scores(answers),
+				image_fallback = image_fallback,
 			},
 		}
 	end,

@@ -220,6 +220,16 @@ async fn capture(app: &TestApp, body: Value) -> ItemDetail {
     detail(app, &id_of(&response.value())).await
 }
 
+fn assert_jpeg_asset(call: &Call) {
+    assert_eq!(call.body["state"]["images"], json!(["image-1"]));
+    let asset = &call.body["assets"]["image-1"];
+    assert_eq!(asset["format"], "jpg");
+    let bytes = STANDARD
+        .decode(asset["data_base64"].as_str().unwrap())
+        .unwrap();
+    assert!(bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
+}
+
 fn enrichment<'a>(item: &'a ItemDetail, plugin_id: &str) -> &'a EnrichmentRecord {
     item.enrichments
         .iter()
@@ -269,7 +279,7 @@ async fn extracted_article_is_decided_in_one_call_and_filed_into_matching_collec
             &json!("jev-latest")
         )
     );
-    assert_eq!(call.body["state"]["images"], json!(["image-1"]));
+    assert_jpeg_asset(&call);
     let state = call.body["state"]["text"].as_str().unwrap();
     for signal in ["Glacier Field Notes", "thylacine survey", "article"] {
         assert!(state.contains(signal), "missing {signal}");
@@ -534,15 +544,9 @@ async fn screenshot_is_attached_and_rejected_images_fall_back_to_text() {
     let call = &calls[0];
     assert_eq!(call.header("authorization"), Some("Bearer sk-vision"));
     assert_eq!(call.header("typesafe-danger-zone-images"), Some("true"));
-    assert_eq!(call.body["state"]["images"], json!(["image-1"]));
+    assert_jpeg_asset(call);
     let text = call.body["state"]["text"].as_str().unwrap();
     assert!(text.contains("Screenshot 1.png"));
-    let asset = &call.body["assets"]["image-1"];
-    assert_eq!(asset["format"], "jpg");
-    let decoded = STANDARD
-        .decode(asset["data_base64"].as_str().unwrap())
-        .unwrap();
-    assert!(decoded.starts_with(&[0xFF, 0xD8, 0xFF]));
     assert_eq!(item.summary.resolved_kind, "screenshot");
 
     for status in [
@@ -568,6 +572,10 @@ async fn screenshot_is_attached_and_rejected_images_fall_back_to_text() {
             (ItemStatus::Ready, "image"),
             "{status}"
         );
+        let fallback = enrichment(&text_only, CLASSIFIER).data["image_fallback"]
+            .as_str()
+            .unwrap();
+        assert!(fallback.contains("no image input"), "{fallback}");
     }
 
     upstream.reply_with([
