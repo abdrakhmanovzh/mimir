@@ -4,13 +4,13 @@ use std::io::{Cursor, Write as _};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use axum::response::Redirect;
 use axum::routing::get;
-use axum::{Json, Router};
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use zip::ZipWriter;
@@ -25,7 +25,8 @@ pub struct ReleaseServer {
 
 #[derive(Clone)]
 struct Published {
-    description: Value,
+    tag: String,
+    redirect_to: String,
     assets: Arc<BTreeMap<String, Vec<u8>>>,
     checks: Arc<AtomicUsize>,
 }
@@ -34,25 +35,16 @@ impl ReleaseServer {
     pub async fn start(tag: &str, assets: BTreeMap<String, Vec<u8>>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let listed: Vec<_> = assets
-            .keys()
-            .map(|name| {
-                json!({ "name": name, "browser_download_url": format!("{url}/download/{name}") })
-            })
-            .collect();
         let checks = Arc::new(AtomicUsize::new(0));
         let published = Published {
-            description: json!({
-                "tag_name": tag,
-                "html_url": format!("{url}/tag/{tag}"),
-                "assets": listed,
-            }),
+            tag: tag.to_string(),
+            redirect_to: format!("{url}/tag/{tag}"),
             assets: Arc::new(assets),
             checks: Arc::clone(&checks),
         };
         let router = Router::new()
             .route("/latest", get(latest))
-            .route("/download/{name}", get(download))
+            .route("/download/{tag}/{name}", get(download))
             .with_state(published);
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         Self { url, checks }
@@ -64,15 +56,18 @@ impl ReleaseServer {
     }
 }
 
-async fn latest(State(published): State<Published>) -> Json<Value> {
+async fn latest(State(published): State<Published>) -> Redirect {
     published.checks.fetch_add(1, Ordering::Relaxed);
-    Json(published.description)
+    Redirect::temporary(&published.redirect_to)
 }
 
 async fn download(
     State(published): State<Published>,
-    Path(name): Path<String>,
+    Path((tag, name)): Path<(String, String)>,
 ) -> Result<Vec<u8>, StatusCode> {
+    if tag != published.tag {
+        return Err(StatusCode::NOT_FOUND);
+    }
     published
         .assets
         .get(&name)

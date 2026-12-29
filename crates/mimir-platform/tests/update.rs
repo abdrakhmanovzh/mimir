@@ -218,7 +218,7 @@ async fn an_update_adds_no_menu_entry_and_reads_windows_archives() {
     let install = Install::new(&server.url);
 
     let mut update = install.updater.check_for_update().await.unwrap();
-    update.release.asset_url = format!("{}/download/{name}", server.url);
+    update.release.asset_url = format!("{}/download/{TAG}/{name}", server.url);
     update.release.asset_name = name;
     install.updater.install_update(&update).await.unwrap();
 
@@ -265,7 +265,7 @@ async fn untrustworthy_releases_leave_the_install_untouched() {
         let server = ReleaseServer::start(TAG, listed).await;
         let install = Install::new(&server.url);
         let mut update = install.updater.check_for_update().await.unwrap();
-        update.release.asset_url = format!("{}/download/{name}", server.url);
+        update.release.asset_url = format!("{}/download/{TAG}/{name}", server.url);
         update.release.asset_name.clone_from(name);
 
         let rejected = install.updater.install_update(&update).await.unwrap_err();

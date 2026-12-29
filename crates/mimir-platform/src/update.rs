@@ -7,17 +7,18 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use flate2::read::GzDecoder;
-use reqwest::header::ACCEPT;
-use reqwest::{Client, RequestBuilder, Response};
+use reqwest::header::LOCATION;
+use reqwest::{Client, RequestBuilder, Response, StatusCode, redirect};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
+use url::Url;
 use zip::ZipArchive;
 
 use crate::error::{PlatformError, PlatformResult};
 use crate::paths::{default_config_dir, default_data_dir};
 
-const RELEASES_API: &str = "https://api.github.com/repos/abdrakhmanovzh/mimir/releases";
+const RELEASES_URL: &str = "https://github.com/abdrakhmanovzh/mimir/releases";
 const RELEASES_API_ENV: &str = "MIMIR_UPDATE_URL";
 const NO_CHECK_ENV: &str = "MIMIR_NO_UPDATE_CHECK";
 const CACHE_FILENAME: &str = "update-check.json";
@@ -61,19 +62,6 @@ struct CachedCheck {
     release: Release,
 }
 
-#[derive(Deserialize)]
-struct LatestRelease {
-    tag_name: String,
-    html_url: String,
-    assets: Vec<Asset>,
-}
-
-#[derive(Deserialize)]
-struct Asset {
-    name: String,
-    browser_download_url: String,
-}
-
 #[derive(Debug, Clone)]
 pub struct Updater {
     pub api_base: String,
@@ -99,7 +87,7 @@ impl Updater {
             api_base: std::env::var(RELEASES_API_ENV)
                 .ok()
                 .filter(|url| !url.is_empty())
-                .unwrap_or_else(|| RELEASES_API.to_string()),
+                .unwrap_or_else(|| RELEASES_URL.to_string()),
             current_version: env!("CARGO_PKG_VERSION").to_string(),
             install_dir: executable,
             cache_path: default_config_dir().join(CACHE_FILENAME),
@@ -126,34 +114,36 @@ impl Updater {
     }
 
     pub async fn check_for_update(&self) -> PlatformResult<UpdateCheck> {
-        let request = self
-            .client()?
-            .get(format!("{}/latest", self.api_base.trim_end_matches('/')))
-            .header(ACCEPT, "application/vnd.github+json")
-            .timeout(CHECK_TIMEOUT);
-        let found: LatestRelease =
-            serde_json::from_slice(&fetch(request, MAX_METADATA_BYTES).await?).map_err(|err| {
-                PlatformError::Update(format!("unexpected release description: {err}"))
-            })?;
+        let base = self.api_base.trim_end_matches('/');
+        let latest_url = format!("{base}/latest");
+        let probe = self.probe_client()?;
+        let response = probe
+            .head(&latest_url)
+            .timeout(CHECK_TIMEOUT)
+            .send()
+            .await
+            .map_err(|err| request_failed(&err))?;
+        let release_url = resolve_redirect(&latest_url, &response)?;
+        let latest_tag = tag_from_release_url(&release_url)?;
 
-        let asset_name = self.asset_name(&found.tag_name)?;
-        let url_of = |name: &str| {
-            let asset = found.assets.iter().find(|asset| asset.name == name);
-            asset.map(|asset| asset.browser_download_url.clone())
-        };
-        let (asset_url, checksums_url) = match (url_of(&asset_name), url_of(CHECKSUMS)) {
-            (Some(asset_url), Some(checksums_url)) => (asset_url, checksums_url),
-            _ if is_newer(&found.tag_name, &self.current_version) => {
+        let asset_name = self.asset_name(&latest_tag)?;
+        let asset_url = format!("{base}/download/{latest_tag}/{asset_name}");
+        let checksums_url = format!("{base}/download/{latest_tag}/{CHECKSUMS}");
+        let (asset_url, checksums_url) = if is_newer(&latest_tag, &self.current_version) {
+            let has_asset = asset_exists(&probe, &asset_url).await?;
+            let has_checksums = asset_exists(&probe, &checksums_url).await?;
+            if !(has_asset && has_checksums) {
                 return Err(PlatformError::Update(format!(
-                    "{} does not offer {asset_name} with its {CHECKSUMS}; see {}",
-                    found.tag_name, found.html_url
+                    "{latest_tag} does not offer {asset_name} with its {CHECKSUMS}; see {release_url}"
                 )));
             }
-            _ => Default::default(),
+            (asset_url, checksums_url)
+        } else {
+            Default::default()
         };
         let release = Release {
-            latest_tag: found.tag_name,
-            release_url: found.html_url,
+            latest_tag,
+            release_url,
             asset_name,
             asset_url,
             checksums_url,
@@ -216,13 +206,24 @@ impl Updater {
     }
 
     fn client(&self) -> PlatformResult<Client> {
+        self.client_builder()
+            .build()
+            .map_err(|err| request_failed(&err))
+    }
+
+    fn probe_client(&self) -> PlatformResult<Client> {
+        self.client_builder()
+            .redirect(redirect::Policy::none())
+            .build()
+            .map_err(|err| request_failed(&err))
+    }
+
+    fn client_builder(&self) -> reqwest::ClientBuilder {
         Client::builder()
             .user_agent(format!("mimir/{}", self.current_version))
             .https_only(!self.api_base.starts_with("http://"))
             .connect_timeout(CHECK_TIMEOUT)
             .read_timeout(STALL_TIMEOUT)
-            .build()
-            .map_err(|err| request_failed(&err))
     }
 
     fn compare(&self, release: Release) -> UpdateCheck {
@@ -393,6 +394,68 @@ fn is_newer(latest: &str, current: &str) -> bool {
             latest > current || (latest == current && is_prerelease)
         }
         _ => false,
+    }
+}
+
+fn resolve_redirect(latest_url: &str, response: &Response) -> PlatformResult<String> {
+    if !response.status().is_redirection() {
+        return Err(PlatformError::Update(format!(
+            "expected a redirect from {latest_url}, got HTTP {}",
+            response.status()
+        )));
+    }
+    let location = response
+        .headers()
+        .get(LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| {
+            PlatformError::Update(format!("missing redirect location from {latest_url}"))
+        })?;
+    let base = Url::parse(latest_url)
+        .map_err(|err| PlatformError::Update(format!("invalid release url {latest_url}: {err}")))?;
+    base.join(location)
+        .map(String::from)
+        .map_err(|err| PlatformError::Update(format!("invalid redirect {location}: {err}")))
+}
+
+fn tag_from_release_url(release_url: &str) -> PlatformResult<String> {
+    let parsed = Url::parse(release_url).map_err(|err| {
+        PlatformError::Update(format!("invalid release url {release_url}: {err}"))
+    })?;
+    let mut segments = parsed
+        .path_segments()
+        .into_iter()
+        .flatten()
+        .filter(|segment| !segment.is_empty());
+    let mut previous = None;
+    let mut tag = None;
+    for segment in &mut segments {
+        if previous == Some("tag") {
+            tag = Some(segment.to_string());
+            break;
+        }
+        previous = Some(segment);
+    }
+    tag.ok_or_else(|| {
+        PlatformError::Update(format!(
+            "unexpected release redirect without a tag: {release_url}"
+        ))
+    })
+}
+
+async fn asset_exists(client: &Client, url: &str) -> PlatformResult<bool> {
+    let response = client
+        .head(url)
+        .timeout(CHECK_TIMEOUT)
+        .send()
+        .await
+        .map_err(|err| request_failed(&err))?;
+    match response.status() {
+        status if status.is_success() || status.is_redirection() => Ok(true),
+        StatusCode::NOT_FOUND => Ok(false),
+        status => Err(PlatformError::Update(format!(
+            "HTTP status error ({status}) for url ({url})"
+        ))),
     }
 }
 
